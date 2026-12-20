@@ -208,11 +208,11 @@ export function recovery({
 
   return async (body: string, playlistUrl: string, signal?: AbortSignal | null) => {
     const current = ++generation;
-    const native = alignLive(body, timeline, changed);
     const detection = detectAds(body);
     const now = Date.now();
 
     if (detection.kind === 'none') {
+      const native = alignLive(body, timeline, changed);
       const end = lastSequence(native);
       if (end !== undefined) {
         if (lastSeq !== end) advancedAt = now;
@@ -227,6 +227,7 @@ export function recovery({
     }
 
     if (detection.kind === 'marked_live') {
+      const native = alignLive(body, timeline, changed);
       // Ad metadata over live segments (CSAI or pre-announced break): strip ad markers
       // without registering live prefetch URLs as blanks so playback never starves pre-break.
       const cleaned = stripAdMarkers(native);
@@ -248,13 +249,14 @@ export function recovery({
     }
 
     // Once the ad break has ended and clean live segments are trailing in the rolling
-    // window, trim the stale leading ad segments immediately instead of staying in
-    // backup/blank mode for another 30+ seconds while old ad segments scroll off.
+    // window, trim stale leading ad segments FIRST and then alignLive so #EXT-X-MEDIA-SEQUENCE
+    // matches #EXT-X-TWITCH-LIVE-SEQUENCE (which identifies the first live segment, not ad #0).
     if (
       detection.trailingLiveOnly &&
-      ((!activeBackup && !archiveState) || detection.liveSegments >= 2)
+      ((!activeBackup && !archiveState) || detection.liveSegments >= 3)
     ) {
-      const trimmed = blankAdSegments(native, playlistUrl, onBlankUri);
+      const trimmedRaw = blankAdSegments(body, playlistUrl, onBlankUri);
+      const trimmed = alignLive(trimmedRaw, timeline, changed);
       const end = lastSequence(trimmed);
       if (end !== undefined) {
         if (lastSeq !== end) advancedAt = now;
@@ -265,6 +267,12 @@ export function recovery({
       }
       return trimmed;
     }
+
+    // Do not seed timeline.offset from a dirty pre-roll starting at mseq=0 (ad #0),
+    // where EXT-X-TWITCH-LIVE-SEQUENCE identifies the first live segment rather than index 0.
+    const isZeroBasedAd = /^#EXT-X-MEDIA-SEQUENCE:0(?:\r?$)/m.test(body);
+    const native =
+      timeline.offset !== undefined || !isZeroBasedAd ? alignLive(body, timeline, changed) : body;
 
     // SSAI ad break detected.
     lastAd = now;

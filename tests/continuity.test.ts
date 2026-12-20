@@ -144,6 +144,73 @@ test('accepts a clean backup up to 2 segments behind native CDN edge instead of 
   assert.equal(events.at(-1)?.source, 'backup');
 });
 
+test('trailingLiveOnly aligns to EXT-X-TWITCH-LIVE-SEQUENCE after trimming leading ads instead of jumping forward and dropping backward', async () => {
+  const { state, poll } = setup();
+  // Backup serves live seq 7568..7570 while native starts with a pre-roll at mseq=0 (no live seq).
+  state.read = async () =>
+    [
+      '#EXTM3U',
+      '#EXT-X-MEDIA-SEQUENCE:7568',
+      '#EXT-X-TWITCH-LIVE-SEQUENCE:7568',
+      '#EXTINF:2,live',
+      `${cdn}7568.ts`,
+      '#EXTINF:2,live',
+      `${cdn}7569.ts`,
+      '#EXTINF:2,live',
+      `${cdn}7570.ts`,
+    ].join('\n');
+
+  const preroll = [
+    '#EXTM3U',
+    '#EXT-X-MEDIA-SEQUENCE:0',
+    '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad"',
+    '#EXTINF:2,Amazon|ad',
+    `${cdn}ad0.ts`,
+    '#EXTINF:2,Amazon|ad',
+    `${cdn}ad1.ts`,
+  ].join('\n');
+  const duringAd = await poll(preroll);
+  assert.match(duringAd, /#EXT-X-MEDIA-SEQUENCE:7568/);
+
+  // Pre-roll ends: native has 2 leading ad segments + 3 trailing live segments at lseq=7569, mseq=0.
+  const trailingLive = [
+    '#EXTM3U',
+    '#EXT-X-MEDIA-SEQUENCE:0',
+    '#EXT-X-TWITCH-LIVE-SEQUENCE:7569',
+    '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad"',
+    '#EXTINF:2,Amazon|ad',
+    `${cdn}ad0.ts`,
+    '#EXTINF:2,Amazon|ad',
+    `${cdn}ad1.ts`,
+    '#EXTINF:2,live',
+    `${cdn}7569.ts`,
+    '#EXTINF:2,live',
+    `${cdn}7570.ts`,
+    '#EXTINF:2,live',
+    `${cdn}7571.ts`,
+  ].join('\n');
+  const afterTrim = await poll(trailingLive);
+  assert.match(afterTrim, /#EXT-X-MEDIA-SEQUENCE:7569/);
+  assert.ok(!afterTrim.includes('ad0.ts'));
+
+  // Leading ads scroll off: clean native has mseq=2, lseq=7569 — sequence stays at 7569 (no backward drop!).
+  const cleanNative = [
+    '#EXTM3U',
+    '#EXT-X-MEDIA-SEQUENCE:2',
+    '#EXT-X-TWITCH-LIVE-SEQUENCE:7569',
+    '#EXTINF:2,live',
+    `${cdn}7569.ts`,
+    '#EXTINF:2,live',
+    `${cdn}7570.ts`,
+    '#EXTINF:2,live',
+    `${cdn}7571.ts`,
+    '#EXTINF:2,live',
+    `${cdn}7572.ts`,
+  ].join('\n');
+  const resumed = await poll(cleanNative);
+  assert.match(resumed, /#EXT-X-MEDIA-SEQUENCE:7569/);
+});
+
 test('findLiveCatchUpTarget snaps severely drifted live playback near the live edge without disturbing normal buffers', () => {
   const ranges = (pairs: [number, number][]): TimeRanges => ({
     length: pairs.length,

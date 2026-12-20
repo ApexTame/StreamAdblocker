@@ -137,11 +137,11 @@ export function filterPlaylists(
 
     const stream = streamFromUrl(url);
     if (stream) {
-      if (isWhitelisted(stream.id)) return request(input, init);
+      const whitelisted = isWhitelisted(stream.id);
 
       // Strip parent_domains when using embed page tokens so Usher accepts the master request.
       let nextInput = input;
-      if (url.searchParams.has('parent_domains')) {
+      if (!whitelisted && url.searchParams.has('parent_domains')) {
         const cleaned = new URL(raw);
         cleaned.searchParams.delete('parent_domains');
         nextInput = input instanceof Request ? new Request(cleaned.href, input) : cleaned.href;
@@ -156,7 +156,7 @@ export function filterPlaylists(
       if (!body?.startsWith('#EXTM3U')) return response;
 
       if (stream.pbp) {
-        getPool(stream.id).registerPbpMaster(body, response.url || raw);
+        if (!whitelisted) getPool(stream.id).registerPbpMaster(body, response.url || raw);
         return response;
       }
 
@@ -167,7 +167,7 @@ export function filterPlaylists(
         if (!isPlaylistHost(media.hostname) || media.hostname === url.hostname) continue;
         remember(playlistKey(media), stream.id, variant, masterUrl);
       }
-      pool.prewarm();
+      if (!whitelisted) pool.prewarm();
       return response;
     }
 
