@@ -12,12 +12,13 @@ import {
   type Variant,
 } from './hls.ts';
 
-const RECOVERY_DEADLINE_MS = 3800;
-const HD_PROBE_DEADLINE_MS = 1600;
-const HD_UPGRADE_INTERVAL_MS = 6000;
+const RECOVERY_DEADLINE_MS = 2200;
+const HD_PROBE_DEADLINE_MS = 1000;
+const HD_UPGRADE_INTERVAL_MS = 10_000;
 const HD_UPGRADE_DEADLINE_MS = 1800;
 const HD_UPGRADE_MAX_AGE_MS = 3000;
 const ADVANCE_STALL_MS = 4500;
+const BACKUP_SWITCH_LAG_SEGS = 2;
 
 function lastSequence(text: string): number | undefined {
   const first = /^#EXT-X-MEDIA-SEQUENCE:(\d+)/m.exec(text);
@@ -131,12 +132,17 @@ export function recovery({
     }
   }
 
+  function isFreshForSwitch(aligned: string): boolean {
+    const end = lastSequence(aligned);
+    return lastSeq === undefined || end === undefined || end >= lastSeq - BACKUP_SWITCH_LAG_SEGS;
+  }
+
   function acceptBackup(found: BackupResult): string | undefined {
     const clean = resolveMedia(found.body, found.variant.url);
     if (!clean) return;
 
     const aligned = alignLive(clean, timeline, true);
-    if (!isAdvancing(aligned)) return;
+    if (!isFreshForSwitch(aligned)) return;
 
     activeBackup = found.variant;
     archiveState = undefined;
@@ -222,8 +228,8 @@ export function recovery({
 
     if (detection.kind === 'marked_live') {
       // Ad metadata over live segments (CSAI or pre-announced break): strip ad markers
-      // and trailing ad prefetch/part lines without swapping away from live video.
-      const cleaned = stripAdMarkers(native, onBlankUri, playlistUrl);
+      // without registering live prefetch URLs as blanks so playback never starves pre-break.
+      const cleaned = stripAdMarkers(native);
 
       if (detection.stitched || detection.activeMarker) {
         lastAd = now;

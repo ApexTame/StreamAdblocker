@@ -430,14 +430,14 @@ test('prefers anonymous HD live, keeps real-time 480p ahead of delayed archive, 
   assert.equal(events.at(-1)?.quality, '480p');
 
   // 3. After the upgrade interval while HD live is still dirty, never "upgrade" live 480p into delayed archive.
-  now.mock.mockImplementation(() => 26_500);
+  now.mock.mockImplementation(() => 30_500);
   state.pbpSeq = 12;
   assert.equal(await (await fetch(media)).text(), windowAt(12));
   assert.equal(events.at(-1)?.source, 'backup');
   assert.equal(events.at(-1)?.quality, '480p');
 
   // 4. Once HD live turns clean, automatically upgrades from 480p back to HD live without page refresh.
-  now.mock.mockImplementation(() => 33_000);
+  now.mock.mockImplementation(() => 41_000);
   state.pbpSeq = 13;
   state.hdAuthDirty = false;
   await (await fetch(media)).text();

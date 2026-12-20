@@ -42,7 +42,7 @@ const BACKUP_CANDIDATES: readonly BackupCandidate[] = [
   },
 ];
 
-const MASTER_TTL_MS = 10 * 60 * 1000;
+const MASTER_TTL_MS = 4 * 60 * 1000;
 const ARCHIVE_TTL_MS = 15 * 60 * 1000;
 const ARCHIVE_MISS_TTL_MS = 2 * 60 * 1000;
 const COOLDOWN_MS = 10_000;

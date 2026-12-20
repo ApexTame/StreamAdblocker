@@ -50,8 +50,8 @@ function installTwitchPage(): void {
 
   let whitelist = new Set<string>();
   let recoveryChannel: string | undefined;
-  let recoveryBlocking = false;
-  let recoveryTouchedAt = 0;
+  let needsPostBreakCatchUp = false;
+  let catchUpUntil = 0;
 
   const isBypassed = (channel: string) => whitelist.has(channel) || subscribedChannels.has(channel);
   const currentChannelBypassed = () => {
@@ -76,13 +76,20 @@ function installTwitchPage(): void {
 
   function reportActivity(activity: Activity): void {
     if (activity.source && activity.source !== 'embed') hermes.clear(false);
-    if (activity.state === 'blocking' && activity.source !== 'embed') {
+    // Only schedule one-shot post-break live catch-up after delayed archive or blank fallbacks,
+    // never during active playback or normal real-time live backups (seeking IVS causes buffering).
+    if (
+      activity.state === 'blocking' &&
+      (activity.source === 'archive' || activity.source === 'blank')
+    ) {
       recoveryChannel = activity.id;
-      recoveryBlocking = true;
-      recoveryTouchedAt = Date.now();
+      needsPostBreakCatchUp = true;
+      catchUpUntil = 0;
     } else if (activity.state === 'idle' && activity.id === recoveryChannel) {
-      recoveryBlocking = false;
-      recoveryTouchedAt = Date.now();
+      if (needsPostBreakCatchUp) {
+        catchUpUntil = Date.now() + 10_000;
+        needsPostBreakCatchUp = false;
+      }
     }
     shield.report(activity);
     window.postMessage({ twitchAdblockerActivity: activity }, location.origin);
@@ -275,7 +282,10 @@ function installTwitchPage(): void {
     shouldCatchUp: () => {
       const channel = channelFromUrl(location.href);
       if (!channel || channel !== recoveryChannel || isBypassed(channel)) return false;
-      return recoveryBlocking || Date.now() - recoveryTouchedAt < 15_000;
+      return catchUpUntil > Date.now();
+    },
+    onCatchUp: () => {
+      catchUpUntil = 0;
     },
   });
   window.addEventListener('popstate', hermes.syncRoute);

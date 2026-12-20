@@ -4,9 +4,9 @@ const MOVED_S = 0.05;
 const MIN_GAP_S = 0.05;
 const MAX_GAP_S = 30;
 const NUDGE_S = 0.05;
-const MAX_LIVE_DRIFT_S = 8;
-const TARGET_LIVE_BUFFER_S = 2;
-const CATCHUP_COOLDOWN_MS = 4000;
+const MAX_LIVE_DRIFT_S = 18;
+const TARGET_LIVE_BUFFER_S = 4;
+const CATCHUP_COOLDOWN_MS = 10_000;
 
 export function findGapTarget(buffered: TimeRanges, currentTime: number): number | undefined {
   for (let i = 0; i < buffered.length; i++) {
@@ -23,8 +23,9 @@ export function findGapTarget(buffered: TimeRanges, currentTime: number): number
   return undefined;
 }
 
-// Jumps a drifted live video back near its buffered live edge after an ad-break transition
-// or stall, keeping a small playback buffer so it does not immediately rebuffer.
+// Jumps a severely drifted live video (>18s behind its own buffer, e.g. after emergency
+// archive or blank fallback ends) back near the live edge while keeping a 4s buffer so
+// Twitch's MSE player does not immediately enter a rebuffering loop.
 export function findLiveCatchUpTarget(
   buffered: TimeRanges,
   currentTime: number,
@@ -40,10 +41,11 @@ export function findLiveCatchUpTarget(
 
 export interface ContinuityOptions {
   shouldCatchUp?: () => boolean;
+  onCatchUp?: () => void;
 }
 
-// Nudges a playing <video> past tiny MSE buffer holes and catches up drifted live buffers
-// during/after ad-break switches so playback stays continuous and near the live edge.
+// Nudges a playing <video> past tiny MSE buffer holes and performs one-shot post-break
+// live catch-up if severe buffer drift accumulated during an archive/blank fallback.
 export function startGapJumper(options: ContinuityOptions = {}) {
   const seen = new WeakMap<HTMLVideoElement, { time: number; ticks: number }>();
   const lastCatchUp = new WeakMap<HTMLVideoElement, number>();
@@ -68,6 +70,7 @@ export function startGapJumper(options: ContinuityOptions = {}) {
             lastCatchUp.set(video, now);
             seen.set(video, { time: liveTarget, ticks: 0 });
             video.currentTime = liveTarget;
+            options.onCatchUp?.();
             continue;
           }
         }

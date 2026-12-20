@@ -133,19 +133,30 @@ test('findGapTarget jumps over small buffer holes and leaves normal playback alo
   );
 });
 
-test('findLiveCatchUpTarget snaps drifted live playback near the live edge without disturbing normal buffers', () => {
+test('accepts a clean backup up to 2 segments behind native CDN edge instead of blanking', async () => {
+  const { state, poll, events } = setup();
+  // Native live ends at seq 502.
+  assert.equal(await poll(windowAt(14, 502)), windowAt(14, 502));
+  // Ad starts on native at seq 503 while clean HD backup edge is 1 segment behind (501).
+  state.read = async () => windowAt(1, 501);
+  const recovered = await poll(windowAt(15, 503, true));
+  assert.equal(recovered, windowAt(13, 501));
+  assert.equal(events.at(-1)?.source, 'backup');
+});
+
+test('findLiveCatchUpTarget snaps severely drifted live playback near the live edge without disturbing normal buffers', () => {
   const ranges = (pairs: [number, number][]): TimeRanges => ({
     length: pairs.length,
     start: (i) => pairs[i]![0],
     end: (i) => pairs[i]![1],
   });
 
-  // Normal ~4s buffer behind live edge stays untouched.
+  // Normal 4s-15s live buffers stay untouched so IVS never enters a seek/buffer loop.
   assert.equal(findLiveCatchUpTarget(ranges([[0, 20]]), 16), undefined);
-  assert.equal(findLiveCatchUpTarget(ranges([[0, 20]]), 12), undefined);
+  assert.equal(findLiveCatchUpTarget(ranges([[0, 30]]), 15), undefined);
 
-  // Drifted >8s behind live edge snaps to end - 2s.
-  assert.equal(findLiveCatchUpTarget(ranges([[0, 30]]), 7.14), 28);
+  // Severely drifted (>18s behind live edge) snaps to end - 4s.
+  assert.equal(findLiveCatchUpTarget(ranges([[0, 30]]), 7.14), 26);
 
   // Multi-range buffer jumps to the latest range while staying inside its start bound.
   assert.equal(
