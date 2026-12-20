@@ -72,7 +72,13 @@ export function installKickPlaybackInterceptor(
   const resolveVodSource = createVodAdSource(nativeFetch);
 
   page.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    const url = new URL(input instanceof Request ? input.url : String(input), page.location.href);
+    const rawUrl = input instanceof Request ? input.url : String(input);
+    // Fast-skip HLS media segments, chat assets, and unrelated endpoints before URL parsing.
+    if (!rawUrl.includes('/playback') && !rawUrl.includes('/channels/')) {
+      return nativeFetch(input, init);
+    }
+
+    const url = new URL(rawUrl, page.location.href);
     const channelApiSlug = options.onProfile ? kickChannelEndpointSlug(url) : undefined;
     if (channelApiSlug) {
       const response = await nativeFetch(input, init);

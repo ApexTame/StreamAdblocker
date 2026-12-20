@@ -34,10 +34,11 @@ interface WatchOptions<Props extends object, Data> {
 }
 
 interface Subscriber {
-  sync: (root: ReactFiber | null) => void;
+  visit: (fiber: ReactFiber) => void;
+  commit: () => void;
 }
 
-const MIN_SCAN_INTERVAL_MS = 120;
+const MIN_SCAN_INTERVAL_MS = 200;
 const rootKeyCache = new WeakMap<Document, string>();
 const watchers = new WeakMap<Document, ReturnType<typeof createDocumentWatcher>>();
 
@@ -88,13 +89,28 @@ function createDocumentWatcher(doc: Document) {
     }
   };
 
+  // Traverse the React fiber tree once per scan and fan out to all active subscribers.
   const scan = () => {
     frame = 0;
     timer = 0;
     lastScanAt = performance.now();
+    const active = [...subscribers];
+    if (!active.length) return;
+
     const root = getReactRoot(doc);
-    for (const sub of [...subscribers]) {
-      if (subscribers.has(sub)) sub.sync(root);
+    if (root) {
+      const stack: ReactFiber[] = [root];
+      while (stack.length) {
+        const fiber = stack.pop()!;
+        for (const sub of active) {
+          if (subscribers.has(sub)) sub.visit(fiber);
+        }
+        for (let child = fiber.child; child; child = child.sibling) stack.push(child);
+      }
+    }
+
+    for (const sub of active) {
+      if (subscribers.has(sub)) sub.commit();
     }
   };
 
@@ -165,48 +181,39 @@ export function watchReactComponents<Props extends object, Data>({
   }
 
   const unsubscribe = watcher.subscribe({
-    sync(root) {
-      if (root) {
-        const stack: ReactFiber[] = [root];
-        while (stack.length) {
-          const fiber = stack.pop()!;
-          const typeOf = typeof fiber.type;
-          const props = fiber.memoizedProps;
-          const matchesFilter =
-            (filter === 'all' ||
-              (filter === 'function' && typeOf === 'function') ||
-              (filter === 'class' &&
-                typeOf === 'function' &&
-                fiber.stateNode !== null &&
-                typeof fiber.stateNode === 'object')) &&
-            (prop === undefined || (props !== null && props[prop] !== undefined));
+    visit(fiber) {
+      const typeOf = typeof fiber.type;
+      const props = fiber.memoizedProps;
+      const matchesFilter =
+        (filter === 'all' ||
+          (filter === 'function' && typeOf === 'function') ||
+          (filter === 'class' &&
+            typeOf === 'function' &&
+            fiber.stateNode !== null &&
+            typeof fiber.stateNode === 'object')) &&
+        (prop === undefined || (props !== null && props[prop] !== undefined));
+      if (!matchesFilter) return;
 
-          if (matchesFilter) {
-            try {
-              const match = identify(fiber as ReactFiber<Props>);
-              if (match) {
-                const prevKey = mounted.has(fiber) ? fiber : fiber.alternate;
-                const previous = prevKey ? mounted.get(prevKey) : undefined;
-                if (prevKey) mounted.delete(prevKey);
-                if (previous?.key === match.key) {
-                  next.set(fiber, previous);
-                } else {
-                  if (previous) safeUnhook(previous);
-                  next.set(fiber, {
-                    key: match.key,
-                    unhook: hook(fiber as ReactFiber<Props>, match.data),
-                  });
-                }
-              }
-            } catch {
-              // Ignore unexpected fiber shape changes from Kick deploys.
-            }
-          }
-
-          for (let child = fiber.child; child; child = child.sibling) stack.push(child);
+      try {
+        const match = identify(fiber as ReactFiber<Props>);
+        if (!match) return;
+        const prevKey = mounted.has(fiber) ? fiber : fiber.alternate;
+        const previous = prevKey ? mounted.get(prevKey) : undefined;
+        if (prevKey) mounted.delete(prevKey);
+        if (previous?.key === match.key) {
+          next.set(fiber, previous);
+        } else {
+          if (previous) safeUnhook(previous);
+          next.set(fiber, {
+            key: match.key,
+            unhook: hook(fiber as ReactFiber<Props>, match.data),
+          });
         }
+      } catch {
+        // Ignore unexpected fiber shape changes from Kick deploys.
       }
-
+    },
+    commit() {
       const stale = mounted;
       mounted = next;
       next = stale;

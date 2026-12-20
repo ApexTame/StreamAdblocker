@@ -48,6 +48,7 @@ const ARCHIVE_MISS_TTL_MS = 2 * 60 * 1000;
 const COOLDOWN_MS = 10_000;
 const PROBE_WAVE_SIZE = 4;
 const HD_MIN_HEIGHT = 720;
+const BETTER_HD_GRACE_MS = 160;
 
 type BackupTier = 'all' | 'hd' | 'fallback';
 
@@ -119,6 +120,72 @@ function pickBestResult(results: Array<BackupResult | undefined>, target: Varian
   })[0];
 }
 
+// Resolves a parallel probe wave as soon as a full-target HD candidate wins (aborting slower
+// sibling fetches), or gives remaining probes a brief grace window when a smaller HD variant
+// finishes first so ad-break failover doesn't wait on the slowest candidate in the wave.
+async function raceCandidateWave(
+  batch: readonly BackupCandidate[],
+  target: Variant,
+  signal: AbortSignal | null | undefined,
+  run: (candidate: BackupCandidate, waveSignal: AbortSignal) => Promise<BackupResult | undefined>,
+): Promise<BackupResult | undefined> {
+  if (batch.length === 0 || signal?.aborted) return undefined;
+
+  const waveController = new AbortController();
+  const waveSignal = signal
+    ? AbortSignal.any([signal, waveController.signal])
+    : waveController.signal;
+
+  return new Promise<BackupResult | undefined>((resolve) => {
+    const results: Array<BackupResult | undefined> = [];
+    let settled = false;
+    let remaining = batch.length;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const finish = (winner: BackupResult | undefined) => {
+      if (settled) return;
+      settled = true;
+      if (graceTimer !== undefined) clearTimeout(graceTimer);
+      waveController.abort();
+      resolve(winner);
+    };
+
+    const onAbort = () => finish(undefined);
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    for (const candidate of batch) {
+      void run(candidate, waveSignal)
+        .catch(() => undefined)
+        .then((res) => {
+          if (settled) return;
+          remaining--;
+
+          if (res) {
+            results.push(res);
+            const meetsTarget =
+              isHdQuality(res.variant, target) &&
+              (!target.height || res.variant.height >= target.height);
+            if (meetsTarget) {
+              signal?.removeEventListener('abort', onAbort);
+              finish(pickBestResult(results, target));
+              return;
+            }
+            if (graceTimer === undefined && remaining > 0) {
+              graceTimer = setTimeout(() => {
+                signal?.removeEventListener('abort', onAbort);
+                finish(pickBestResult(results, target));
+              }, BETTER_HD_GRACE_MS);
+            }
+          }
+
+          if (remaining === 0) {
+            signal?.removeEventListener('abort', onAbort);
+            finish(pickBestResult(results, target));
+          }
+        });
+    }
+  });
+}
 export function createBackupPool({
   request,
   channel,
@@ -391,18 +458,14 @@ export function createBackupPool({
         startOffset = 1;
       }
 
-      // Probe remaining candidates in parallel waves, selecting the highest-quality HD match.
+      // Probe remaining candidates in parallel waves, resolving early once full-target HD wins.
       for (let offset = startOffset; offset < list.length; offset += PROBE_WAVE_SIZE) {
         if (signal?.aborted) return;
 
         const batch = list.slice(offset, offset + PROBE_WAVE_SIZE);
-        const results = await Promise.all(
-          batch.map((candidate) =>
-            tryCandidate(candidate, target, signal, options).catch(() => undefined),
-          ),
+        const winner = await raceCandidateWave(batch, target, signal, (candidate, waveSignal) =>
+          tryCandidate(candidate, target, waveSignal, options),
         );
-
-        const winner = pickBestResult(results, target);
         if (winner) return winner;
       }
     },

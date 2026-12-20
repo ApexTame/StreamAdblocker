@@ -25,6 +25,9 @@ interface ParsedSegment {
 
 const TITLE_AD_PATTERN = /(?:Amazon\||stitched(?:-ad)?\b|^DCM,)/i;
 const URI_AD_PATTERN = /\/(?:adsquared|stitched(?:-ad)?|_404|processing)(?:\/|\b)/i;
+// Fast raw-string pre-check so clean live playlists skip line-splitting and segment parsing.
+const ANY_AD_HINT_RE =
+  /Amazon\||stitched|DCM,|adsquared|_404|processing|EXT-X-CUE-|EXT-X-TWITCH-AD|X-TV-TWITCH-AD-|SCTE35-OUT|twitch-stitched|twitch-maf-ad|twitch-ad/i;
 
 const HINT_PREFIXES = ['#EXT-X-TWITCH-PREFETCH:', '#EXT-X-PART:', '#EXT-X-PRELOAD-HINT:'] as const;
 
@@ -39,8 +42,16 @@ function quotedAttr(line: string, name: string): string {
 }
 
 function numericAttr(line: string, name: string): number {
-  const match = new RegExp(`[:,]${name}=([0-9.]+)`).exec(line);
-  return match ? parseFloat(match[1]!) : NaN;
+  const token = `${name}=`;
+  let idx = line.indexOf(token);
+  while (idx > 0) {
+    const prev = line[idx - 1];
+    if (prev === ':' || prev === ',') {
+      return parseFloat(line.slice(idx + token.length));
+    }
+    idx = line.indexOf(token, idx + token.length);
+  }
+  return NaN;
 }
 
 function isHintLine(line: string): boolean {
@@ -196,6 +207,17 @@ function collectStitchedMetadata(lines: string[]) {
 }
 
 export function detectAds(body: string): AdDetection {
+  if (!ANY_AD_HINT_RE.test(body)) {
+    return {
+      kind: 'none',
+      adSegments: [],
+      liveSegments: 0,
+      trailingLiveOnly: false,
+      stitched: false,
+      activeMarker: false,
+    };
+  }
+
   const trimmed = body.split(/\r?\n/).map((line) => line.trim());
   const stitched = trimmed.some(isStitchedMarker);
   const segments = parseSegments(trimmed);

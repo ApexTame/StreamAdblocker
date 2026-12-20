@@ -78,13 +78,16 @@ function reportBadge(delta = 0): void {
 
 reportBadge(0);
 
-function syncChannel(): string | undefined {
+function syncChannel(checkDom = false): string | undefined {
   const channel = channelFromUrl(location.href);
-  if (stats.channel !== channel) {
+  const changed = stats.channel !== channel;
+  if (changed) {
     stats = fresh(channel);
     reportBadge(0);
   }
-  detectDomSubscribed(channel);
+  if (changed || checkDom) {
+    detectDomSubscribed(channel);
+  }
   if (channel && !gqlProfiles.get(channel)?.avatar) {
     void fetchProfile(channel);
   }
@@ -131,10 +134,10 @@ const settingsWatcher = createSettingsWatcher((settings) => {
   );
 });
 
-watchNavigation(syncChannel);
+watchNavigation(() => syncChannel(true));
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
-  const channel = syncChannel();
+  const channel = syncChannel(true);
   if (isSubscribed(channel)) reportBadge(0);
 });
 

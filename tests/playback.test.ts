@@ -7,6 +7,7 @@ import {
 } from '../src/api/Twitch/gql.ts';
 import { isHermesHost, parseCommercialEvent } from '../src/api/Twitch/hermes.ts';
 import { fetchTwitchChannelProfile, inspectGqlResponse } from '../src/api/Twitch/profile.ts';
+import { createBackupPool } from '../src/platforms/Twitch/playback/backups.ts';
 import { blankSegmentResponse } from '../src/platforms/Twitch/playback/blank.ts';
 import {
   archiveWindow,
@@ -664,4 +665,81 @@ test('blankAdSegments trims stale leading prerolls, strips EXT-X-START, and serv
   assert.equal(strippedHeaders.get('authorization'), 'OAuth tok');
   assert.equal(strippedHeaders.get('x-device-id'), null);
   assert.equal(strippedHeaders.get('client-session-id'), null);
+});
+
+test('backup probe wave resolves immediately when a full-target HD candidate wins and aborts slow siblings', async () => {
+  const fastMaster = [
+    '#EXTM3U',
+    '#EXT-X-STREAM-INF:RESOLUTION=1920x1080,FRAME-RATE=60.0,CODECS="avc1.64002a,mp4a.40.2"',
+    'https://video-weaver.jfk01.hls.ttvnw.net/v1/playlist/fast1080.m3u8',
+  ].join('\n');
+  const cleanMedia = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:3',
+    '#EXT-X-MEDIA-SEQUENCE:10',
+    '#EXTINF:2.000,live',
+    'https://cdn.cloudfront.hls.ttvnw.net/v1/segment/live10.ts',
+  ].join('\n');
+
+  let slowAborted = false;
+  const request: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url === 'https://gql.twitch.tv/gql') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        variables?: { playerType?: string };
+      };
+      if (body.variables?.playerType === 'slow-hd') {
+        await new Promise<void>((_, reject) => {
+          const timer = setTimeout(() => reject(new Error('should have aborted')), 2_000);
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              slowAborted = true;
+              clearTimeout(timer);
+              reject(new DOMException('Aborted', 'AbortError'));
+            },
+            { once: true },
+          );
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          data: { streamPlaybackAccessToken: { value: 'fast-tok', signature: 'fast-sig' } },
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.startsWith('https://usher.ttvnw.net/')) {
+      return new Response(fastMaster, { status: 200 });
+    }
+    return new Response(cleanMedia, { status: 200 });
+  };
+
+  const pool = createBackupPool({
+    request,
+    channel: 'demo',
+    getHeaders: () => ({}),
+    candidates: [
+      { id: 'fast@web', playerType: 'embed', platform: 'web', hd: true },
+      { id: 'slow@web', playerType: 'slow-hd', platform: 'web', hd: true },
+    ],
+  });
+
+  const startedAt = performance.now();
+  const winner = await pool.fetchCleanBackup(
+    {
+      url: 'https://video-weaver.jfk01.hls.ttvnw.net/v1/playlist/native.m3u8',
+      codec: 'avc',
+      height: 1080,
+      fps: 60,
+      group: '1080p60',
+    },
+    undefined,
+    { tier: 'hd' },
+  );
+  const elapsedMs = performance.now() - startedAt;
+
+  assert.equal(winner?.candidateId, 'fast@web');
+  assert.equal(slowAborted, true);
+  assert.ok(elapsedMs < 500, `expected early wave exit, took ${elapsedMs}ms`);
 });

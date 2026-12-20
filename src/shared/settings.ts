@@ -216,7 +216,7 @@ export async function readSettings(): Promise<Settings> {
 
 export async function readPlatformTotals(): Promise<PlatformTotals> {
   const values = await api.storage.local.get({
-    [BLOCKED_BY_PLATFORM_KEY]: undefined,
+    [BLOCKED_BY_PLATFORM_KEY]: null,
     [TOTAL_BLOCKED_KEY]: 0,
   });
   return parsePlatformTotals(values[BLOCKED_BY_PLATFORM_KEY], values[TOTAL_BLOCKED_KEY]);

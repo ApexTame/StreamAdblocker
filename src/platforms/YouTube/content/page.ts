@@ -85,6 +85,7 @@ function installYouTubePage(): void {
       video: typeof next.video === 'boolean' ? next.video : state.config.video,
       banners: typeof next.banners === 'boolean' ? next.banners : state.config.banners,
     };
+    if (!state.config.video) state.recoveryMode = undefined;
     writeCachedConfig(state.config);
   }
 

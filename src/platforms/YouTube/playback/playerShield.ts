@@ -22,10 +22,13 @@ const RECOVERY_MODES: readonly YouTubeRecoveryMode[] = ['channel', 'oaeb', 'eafg
 const COALESCE_DELAY_MS = 180;
 const SSAP_CHECK_INTERVAL_MS = 600;
 const RELOAD_COOLDOWN_MS = 1_500;
+const STALL_TRIGGER_MS = 3_000;
 
 interface YouTubePlayerElement extends HTMLElement {
-  getStatsForNerds?: () => { debug_info?: unknown } | undefined;
+  getStatsForNerds?: () =>
+    { debug_info?: unknown; buffer_health_seconds?: unknown; resolution?: unknown } | undefined;
   getProgressState?: () => { current?: unknown; duration?: unknown } | undefined;
+  getPlayerStateObject?: () => { isBuffering?: unknown } | undefined;
   getPlayerResponse?: () => unknown;
   seekTo?: (seconds: number, allowSeekAhead?: boolean) => void;
   loadVideoById?: (videoId: string, startSeconds?: number) => void;
@@ -38,6 +41,7 @@ interface ShieldState {
   handledEnforcement: boolean;
   recoveryVideoId: string;
   recoveryAttempt: number;
+  stallStartedAt: number;
   lastReloadAt: number;
   lastSsapCheckAt: number;
   microtaskPending: boolean;
@@ -52,6 +56,7 @@ function createShieldState(): ShieldState {
     handledEnforcement: false,
     recoveryVideoId: '',
     recoveryAttempt: 0,
+    stallStartedAt: 0,
     lastReloadAt: 0,
     lastSsapCheckAt: 0,
     microtaskPending: false,
@@ -244,12 +249,28 @@ function unmaskHiddenPlayer(
   ctx.onBlocked({ source: 'video', quality: 'Recovered' });
 }
 
+function isYouTubePremiumUser(): boolean {
+  const masthead = document.getElementById('masthead');
+  return masthead?.getAttribute('logo-type') === 'YOUTUBE_PREMIUM_LOGO';
+}
+
+function isAntiAdblockStall(player: YouTubePlayerElement): boolean {
+  try {
+    if (player.getPlayerStateObject?.()?.isBuffering !== true) return false;
+    const stats = player.getStatsForNerds?.();
+    return stats?.buffer_health_seconds === '0.00 s' && stats?.resolution === '0x0';
+  } catch {
+    return false;
+  }
+}
+
 function recoverUnplayableResponse(
   player: YouTubePlayerElement,
   video: HTMLVideoElement | null,
   state: ShieldState,
   ctx: YouTubeHookContext,
 ): void {
+  if (isYouTubePremiumUser()) return;
   const response = readPlayerResponse(player);
   const videoId = readPlayerVideoId(response);
   if (!videoId) return;
@@ -257,17 +278,28 @@ function recoverUnplayableResponse(
   if (videoId !== state.recoveryVideoId) {
     state.recoveryVideoId = videoId;
     state.recoveryAttempt = 0;
+    state.stallStartedAt = 0;
     ctx.setRecoveryMode(undefined);
   }
 
   if (video && !video.paused && video.currentTime > 0.5) {
+    state.stallStartedAt = 0;
     ctx.setRecoveryMode(undefined);
     return;
   }
 
-  if (!isAntiAdblockPlayabilityError(response)) return;
-
   const now = performance.now();
+  const isUnplayable = isAntiAdblockPlayabilityError(response);
+  const stalled = !isUnplayable && isAntiAdblockStall(player);
+  if (stalled) {
+    if (state.stallStartedAt === 0) state.stallStartedAt = now;
+  } else {
+    state.stallStartedAt = 0;
+  }
+  const stallExpired = stalled && now - state.stallStartedAt >= STALL_TRIGGER_MS;
+
+  if (!isUnplayable && !stallExpired) return;
+
   if (
     now - state.lastReloadAt < RELOAD_COOLDOWN_MS ||
     state.recoveryAttempt >= RECOVERY_MODES.length
@@ -278,6 +310,7 @@ function recoverUnplayableResponse(
 
   const nextMode = RECOVERY_MODES[state.recoveryAttempt++];
   state.lastReloadAt = now;
+  state.stallStartedAt = 0;
   ctx.setRecoveryMode(nextMode);
   try {
     player.loadVideoById?.(videoId, readStartSeconds(response));
