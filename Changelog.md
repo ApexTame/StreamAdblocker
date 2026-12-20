@@ -1,3 +1,7 @@
+# December 20, 2026
+
+- Fixed: Prevented Twitch live streams from buffering before and during ad breaks by keeping live playback undisturbed during transitions, tightening backup failover, and tolerating brief CDN edge lag.
+
 # December 19, 2026
 
 - Removed: The active platform count from the Platforms header.
