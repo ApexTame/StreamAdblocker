@@ -1,0 +1,314 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  isYouTubeAdRequestUrl,
+  isYouTubeFeedApiUrl,
+  isYouTubePlayerApiUrl,
+  isYouTubeShortsApiUrl,
+} from '../src/api/YouTube/endpoints.ts';
+import { hasObjectPath, pruneObjectPaths } from '../src/api/YouTube/objectPrune.ts';
+import {
+  isAntiAdblockPlayabilityError,
+  pruneYouTubeDynamicObject,
+  pruneYouTubeFeedPayload,
+  pruneYouTubePlayerPayload,
+  pruneYouTubeShortsPayload,
+  rewriteYouTubeJsonText,
+} from '../src/api/YouTube/prune.ts';
+import {
+  isTrustedYouTubeAvatarUrl,
+  isYouTubeUrl,
+  youtubeIdFromUrl,
+} from '../src/platforms/YouTube/channel.ts';
+
+test('YouTube URL, video ID, and avatar host helpers match valid surfaces safely', () => {
+  assert.equal(isYouTubeUrl('https://www.youtube.com/watch?v=dQw4w9WgXcQ'), true);
+  assert.equal(isYouTubeUrl('https://m.youtube.com/shorts/abcDEF12345'), true);
+  assert.equal(isYouTubeUrl('https://music.youtube.com/watch?v=abcDEF12345'), true);
+  assert.equal(isYouTubeUrl('https://www.youtube-nocookie.com/embed/abcDEF12345'), true);
+  assert.equal(isYouTubeUrl('https://www.twitch.tv/demo'), false);
+
+  assert.equal(youtubeIdFromUrl('https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=12'), 'dQw4w9WgXcQ');
+  assert.equal(youtubeIdFromUrl('https://www.youtube.com/shorts/abcDEF12345'), 'abcDEF12345');
+  assert.equal(youtubeIdFromUrl('https://www.youtube.com/live/xyz98765432'), 'xyz98765432');
+  assert.equal(youtubeIdFromUrl('https://www.youtube.com/@Creator.Name/videos'), 'Creator_Name');
+  assert.equal(youtubeIdFromUrl('https://www.youtube.com/'), undefined);
+
+  assert.equal(
+    isTrustedYouTubeAvatarUrl('https://yt3.ggpht.com/ytc/AIdro_demo=s88-c-k-c0x00ffffff-no-rj'),
+    true,
+  );
+  assert.equal(isTrustedYouTubeAvatarUrl('https://i.ytimg.com/vi/abc/hqdefault.jpg'), true);
+  assert.equal(isTrustedYouTubeAvatarUrl('https://evil.example/avatar.png'), false);
+});
+
+test('YouTube endpoint classifiers separate player, Shorts, feed, and ad-only endpoints', () => {
+  assert.equal(isYouTubePlayerApiUrl('https://www.youtube.com/youtubei/v1/player?key=abc'), true);
+  assert.equal(isYouTubePlayerApiUrl('https://www.youtube.com/youtubei/v1/get_watch'), true);
+  assert.equal(isYouTubePlayerApiUrl('https://www.youtube.com/youtubei/v1/browse'), false);
+
+  assert.equal(
+    isYouTubeShortsApiUrl('https://www.youtube.com/youtubei/v1/reel/reel_watch_sequence?key=abc'),
+    true,
+  );
+  assert.equal(isYouTubeFeedApiUrl('https://www.youtube.com/youtubei/v1/next?key=abc'), true);
+
+  assert.equal(isYouTubeAdRequestUrl('https://www.youtube.com/pagead/adview?ai=1'), true);
+  assert.equal(isYouTubeAdRequestUrl('https://www.youtube.com/api/stats/ads?ns=yt'), true);
+  assert.equal(isYouTubeAdRequestUrl('https://googleads.g.doubleclick.net/pagead/ads'), true);
+  assert.equal(
+    isYouTubeAdRequestUrl(
+      'https://rr1---sn-demo.googlevideo.com/initplayback?source=youtube&oad=1',
+    ),
+    true,
+  );
+  // Real playback and watchtime stats must never be treated as ad-only requests.
+  assert.equal(
+    isYouTubeAdRequestUrl('https://rr1---sn-demo.googlevideo.com/videoplayback?expire=123'),
+    false,
+  );
+  assert.equal(isYouTubeAdRequestUrl('https://www.youtube.com/api/stats/watchtime?ns=yt'), false);
+});
+
+test('pruneObjectPaths supports uBOL-style dot, [], [-], {}, *, requiredPaths, and matchValue', () => {
+  const payload = {
+    marker: true,
+    items: [
+      { id: 'keep', flags: { ad: false } },
+      { id: 'drop', flags: { ad: true } },
+    ],
+    groups: {
+      a: { secretAd: [1, 2] },
+      b: { keep: 'ok' },
+    },
+  };
+
+  assert.equal(hasObjectPath(payload, 'groups.{}.secretAd'), true);
+  assert.equal(hasObjectPath(payload, 'groups.{}.missing'), false);
+
+  const skipped = pruneObjectPaths(payload, [
+    { anyRequiredPaths: ['nonexistent'], paths: ['items.[-].flags.ad'] },
+  ]);
+  assert.equal(skipped.changed, false);
+
+  const pruned = pruneObjectPaths(payload, [
+    {
+      anyRequiredPaths: ['marker'],
+      paths: ['items.[-].flags.ad'],
+      matchValue: (v) => v === true,
+    },
+    {
+      paths: ['groups.*.secretAd'],
+    },
+  ]);
+  assert.equal(pruned.changed, true);
+  assert.equal(pruned.prunedCount, 3);
+  assert.equal(payload.items.length, 1);
+  assert.equal(payload.items[0]?.id, 'keep');
+  assert.equal('secretAd' in payload.groups.a, false);
+  assert.equal(payload.groups.b.keep, 'ok');
+});
+
+test('pruneYouTubePlayerPayload strips ad keys and enforcement while preserving heartbeat params', () => {
+  const payload = {
+    videoDetails: { videoId: 'dQw4w9WgXcQ', title: 'Demo Video' },
+    adPlacements: [{ adPlacementRenderer: { config: {} } }],
+    playerAds: [{ playerLegacyDesktopWatchAdsRenderer: {} }],
+    adSlots: [{ adSlotRenderer: {} }, { adSlotRenderer: {} }],
+    adBreakHeartbeatParams: 'keep-me',
+    auxiliaryUi: {
+      messageRenderers: {
+        bkaEnforcementMessageViewModel: { title: 'Ad blockers violate ToS' },
+        otherMessage: { keep: true },
+      },
+    },
+    streamingData: { formats: [{ itag: 22 }] },
+  };
+
+  const result = pruneYouTubePlayerPayload(payload);
+  assert.equal(result.changed, true);
+  assert.equal(result.prunedCount, 5);
+  assert.equal('adPlacements' in payload, false);
+  assert.equal('playerAds' in payload, false);
+  assert.equal('adSlots' in payload, false);
+  assert.equal(payload.adBreakHeartbeatParams, 'keep-me');
+  assert.equal('bkaEnforcementMessageViewModel' in payload.auxiliaryUi.messageRenderers, false);
+  assert.deepEqual(payload.auxiliaryUi.messageRenderers.otherMessage, { keep: true });
+  assert.deepEqual(payload.streamingData, { formats: [{ itag: 22 }] });
+
+  const prefetch = {
+    endpoint: {
+      watchEndpoint: {
+        unserializedPrefetchData: {
+          playerResponse: {
+            adPlacements: [{ id: 'pf1' }],
+            streamingData: { formats: [] },
+          },
+        },
+      },
+    },
+  };
+  assert.equal(pruneYouTubePlayerPayload(prefetch).changed, true);
+  assert.equal(
+    'adPlacements' in prefetch.endpoint.watchEndpoint.unserializedPrefetchData.playerResponse,
+    false,
+  );
+});
+
+test('isAntiAdblockPlayabilityError identifies answer/3037019 errors and ignores real captchas', () => {
+  const antiAdblockError = {
+    playabilityStatus: {
+      status: 'UNPLAYABLE',
+      errorScreen: {
+        playerInterstitialRenderer: {
+          content: {
+            interstitialViewModel: {
+              description: {
+                commandRuns: [
+                  {
+                    onTap: {
+                      innertubeCommand: {
+                        commandMetadata: {
+                          webCommandMetadata: {
+                            webPageType: 'WEB_PAGE_TYPE_UNKNOWN',
+                            url: 'https://support.google.com/youtube/answer/3037019',
+                          },
+                        },
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+      },
+    },
+  };
+  assert.equal(isAntiAdblockPlayabilityError(antiAdblockError), true);
+
+  const captchaError = {
+    playabilityStatus: {
+      status: 'UNPLAYABLE',
+      errorScreen: {
+        playerErrorMessageRenderer: {
+          playerCaptchaViewModel: { challenge: true },
+          subreason: {
+            runs: [
+              {
+                webPageType: 'WEB_PAGE_TYPE_UNKNOWN',
+                url: 'https://support.google.com/youtube/answer/3037019',
+              },
+            ],
+          },
+        },
+      },
+    },
+  };
+  assert.equal(isAntiAdblockPlayabilityError(captchaError), false);
+});
+
+test('pruneYouTubeShortsPayload removes only ad entries from reel_watch_sequence', () => {
+  const payload = {
+    entries: [
+      { command: { reelWatchEndpoint: { videoId: 'real1' } } },
+      { command: { reelWatchEndpoint: { videoId: 'ad1', adClientParams: { isAd: true } } } },
+      { command: { reelWatchEndpoint: { videoId: 'real2' } } },
+    ],
+  };
+
+  const result = pruneYouTubeShortsPayload(payload);
+  assert.equal(result.changed, true);
+  assert.equal(result.prunedCount, 1);
+  assert.equal(payload.entries.length, 2);
+  assert.equal(payload.entries[0]?.command.reelWatchEndpoint.videoId, 'real1');
+  assert.equal(payload.entries[1]?.command.reelWatchEndpoint.videoId, 'real2');
+});
+
+test('pruneYouTubeFeedPayload strips sponsored cards and ad engagement panels while keeping normal items', () => {
+  const payload = {
+    contents: [
+      { richItemRenderer: { content: { videoRenderer: { videoId: 'ok1' } } } },
+      { richItemRenderer: { content: { adSlotRenderer: { slotId: 'slot1' } } } },
+      { promotedSparklesWebRenderer: { title: 'Sponsored' } },
+    ],
+    engagementPanels: [
+      { engagementPanelSectionListRenderer: { targetId: 'engagement-panel-ads' } },
+      { engagementPanelSectionListRenderer: { targetId: 'engagement-panel-comments' } },
+    ],
+    companionSlots: [{ id: 'c1' }],
+  };
+
+  const result = pruneYouTubeFeedPayload(payload);
+  assert.equal(result.changed, true);
+  assert.equal(result.prunedCount, 4);
+  assert.equal(payload.contents.length, 1);
+  assert.equal(payload.engagementPanels.length, 1);
+  assert.equal('companionSlots' in payload, false);
+});
+
+test('pruneYouTubeDynamicObject cleans arbitrary endpoints and respects toggle flags', () => {
+  const unlistedPayload = {
+    adPlacements: [{ id: 'dyn1' }],
+    auxiliaryUi: { messageRenderers: { bkaEnforcementMessageViewModel: { active: true } } },
+    streamingData: { formats: [{ itag: 18 }] },
+  };
+  const outcome = pruneYouTubeDynamicObject(
+    unlistedPayload,
+    { video: true, banners: true },
+    'https://www.youtube.com/youtubei/v1/future_endpoint',
+  );
+  assert.equal(outcome.source, 'video');
+  assert.equal(outcome.quality, 'Video');
+  assert.equal(outcome.prunedCount, 2);
+  assert.equal('adPlacements' in unlistedPayload, false);
+  assert.equal(
+    'bkaEnforcementMessageViewModel' in unlistedPayload.auxiliaryUi.messageRenderers,
+    false,
+  );
+
+  const feedOnly = {
+    contents: [{ promotedVideoRenderer: { id: 'p1' } }, { videoRenderer: { id: 'v1' } }],
+  };
+  const feedOutcome = pruneYouTubeDynamicObject(feedOnly, { video: false, banners: true });
+  assert.equal(feedOutcome.source, 'banners');
+  assert.equal(feedOnly.contents.length, 1);
+});
+
+test('rewriteYouTubeJsonText handles XSSI prefixes and respects video vs banners settings', () => {
+  const raw =
+    ")]}'\n" +
+    JSON.stringify([
+      {
+        playerResponse: {
+          videoDetails: { videoId: 'abcDEF12345' },
+          adPlacements: [{ id: 1 }],
+        },
+        response: {
+          contents: [{ adSlotRenderer: { id: 's1' } }, { videoRenderer: { videoId: 'v2' } }],
+        },
+      },
+    ]);
+
+  const rewritten = rewriteYouTubeJsonText(raw, 'https://www.youtube.com/youtubei/v1/get_watch', {
+    video: true,
+    banners: true,
+  });
+  assert.ok(rewritten);
+  assert.equal(rewritten.source, 'video');
+  assert.ok(rewritten.text.startsWith(")]}'\n"));
+  const parsed = JSON.parse(rewritten.text.slice(5)) as Array<{
+    playerResponse: Record<string, unknown>;
+    response: { contents: unknown[] };
+  }>;
+  assert.equal('adPlacements' in parsed[0]!.playerResponse, false);
+  assert.equal(parsed[0]!.response.contents.length, 1);
+
+  assert.equal(
+    rewriteYouTubeJsonText(raw, 'https://www.youtube.com/youtubei/v1/get_watch', {
+      video: false,
+      banners: false,
+    }),
+    undefined,
+  );
+});

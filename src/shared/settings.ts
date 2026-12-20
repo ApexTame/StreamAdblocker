@@ -18,6 +18,12 @@ export type PeacockSettings = {
   indicator: boolean;
 };
 
+export type YouTubeSettings = {
+  video: boolean;
+  banners: boolean;
+  indicator: boolean;
+};
+
 export type Settings = {
   platforms: PlatformFlags;
   stream: boolean;
@@ -26,12 +32,14 @@ export type Settings = {
   whitelist: string[];
   kick: KickSettings;
   peacock: PeacockSettings;
+  youtube: YouTubeSettings;
 };
 
 const DEFAULT_PLATFORMS: PlatformFlags = {
   twitch: true,
   kick: true,
   peacock: true,
+  youtube: true,
 };
 
 const DEFAULT_KICK: KickSettings = {
@@ -49,6 +57,12 @@ const DEFAULT_PEACOCK: PeacockSettings = {
   indicator: false,
 };
 
+const DEFAULT_YOUTUBE: YouTubeSettings = {
+  video: true,
+  banners: true,
+  indicator: false,
+};
+
 const defaults: Settings = {
   platforms: DEFAULT_PLATFORMS,
   stream: true,
@@ -57,6 +71,7 @@ const defaults: Settings = {
   whitelist: [],
   kick: DEFAULT_KICK,
   peacock: DEFAULT_PEACOCK,
+  youtube: DEFAULT_YOUTUBE,
 };
 
 export type PlatformTotals = Record<PlatformId, number>;
@@ -75,13 +90,15 @@ export function parsePlatformTotals(raw: unknown, legacyTotal?: unknown): Platfo
       twitch: sanitizeCount(candidate.twitch),
       kick: sanitizeCount(candidate.kick),
       peacock: sanitizeCount(candidate.peacock),
+      youtube: sanitizeCount(candidate.youtube),
     };
   }
-  // Legacy single totalBlocked only tracked Twitch before Kick and Peacock were added.
+  // Legacy single totalBlocked only tracked Twitch before Kick, Peacock, and YouTube were added.
   return {
     twitch: sanitizeCount(legacyTotal),
     kick: 0,
     peacock: 0,
+    youtube: 0,
   };
 }
 
@@ -92,10 +109,16 @@ function parsePlatforms(value: unknown): PlatformFlags | undefined {
   const twitch = candidate.twitch ?? DEFAULT_PLATFORMS.twitch;
   const kick = candidate.kick ?? DEFAULT_PLATFORMS.kick;
   const peacock = candidate.peacock ?? DEFAULT_PLATFORMS.peacock;
-  if (typeof twitch !== 'boolean' || typeof kick !== 'boolean' || typeof peacock !== 'boolean') {
+  const youtube = candidate.youtube ?? DEFAULT_PLATFORMS.youtube;
+  if (
+    typeof twitch !== 'boolean' ||
+    typeof kick !== 'boolean' ||
+    typeof peacock !== 'boolean' ||
+    typeof youtube !== 'boolean'
+  ) {
     return;
   }
-  return { twitch, kick, peacock };
+  return { twitch, kick, peacock, youtube };
 }
 
 function parseKickSettings(value: unknown): KickSettings | undefined {
@@ -142,6 +165,23 @@ function parsePeacockSettings(value: unknown): PeacockSettings | undefined {
   return { vod, live, indicator };
 }
 
+function parseYouTubeSettings(value: unknown): YouTubeSettings | undefined {
+  if (value === undefined) return { ...DEFAULT_YOUTUBE };
+  if (typeof value !== 'object' || value === null) return;
+  const candidate = value as Record<string, unknown>;
+  const video = candidate.video ?? DEFAULT_YOUTUBE.video;
+  const banners = candidate.banners ?? DEFAULT_YOUTUBE.banners;
+  const indicator = candidate.indicator ?? DEFAULT_YOUTUBE.indicator;
+  if (
+    typeof video !== 'boolean' ||
+    typeof banners !== 'boolean' ||
+    typeof indicator !== 'boolean'
+  ) {
+    return;
+  }
+  return { video, banners, indicator };
+}
+
 export function parseSettings(value: unknown): Settings | undefined {
   if (typeof value !== 'object' || value === null) return;
   const candidate = value as Record<string, unknown>;
@@ -149,10 +189,12 @@ export function parseSettings(value: unknown): Settings | undefined {
   const platforms = parsePlatforms(candidate.platforms);
   const kick = parseKickSettings(candidate.kick);
   const peacock = parsePeacockSettings(candidate.peacock);
+  const youtube = parseYouTubeSettings(candidate.youtube);
   if (
     !platforms ||
     !kick ||
     !peacock ||
+    !youtube ||
     typeof stream !== 'boolean' ||
     typeof display !== 'boolean' ||
     typeof indicator !== 'boolean' ||
@@ -169,6 +211,7 @@ export function parseSettings(value: unknown): Settings | undefined {
     whitelist: [...new Set(whitelist.map((name) => name.toLowerCase()))],
     kick,
     peacock,
+    youtube,
   };
 }
 
@@ -180,6 +223,7 @@ export async function readSettings(): Promise<Settings> {
       platforms: { ...DEFAULT_PLATFORMS },
       kick: { ...DEFAULT_KICK, whitelist: [] },
       peacock: { ...DEFAULT_PEACOCK },
+      youtube: { ...DEFAULT_YOUTUBE },
     }
   );
 }

@@ -37,7 +37,7 @@ test('parseSettings preserves legacy storage and validates multi-platform flags'
   assert.deepEqual(
     parseSettings({ stream: true, display: false, indicator: true, whitelist: ['Demo'] }),
     {
-      platforms: { twitch: true, kick: true, peacock: true },
+      platforms: { twitch: true, kick: true, peacock: true, youtube: true },
       stream: true,
       display: false,
       indicator: true,
@@ -55,11 +55,16 @@ test('parseSettings preserves legacy storage and validates multi-platform flags'
         live: true,
         indicator: false,
       },
+      youtube: {
+        video: true,
+        banners: true,
+        indicator: false,
+      },
     },
   );
   assert.deepEqual(
     parseSettings({
-      platforms: { twitch: false, kick: true, peacock: true },
+      platforms: { twitch: false, kick: true, peacock: true, youtube: false },
       stream: true,
       display: true,
       indicator: false,
@@ -77,9 +82,14 @@ test('parseSettings preserves legacy storage and validates multi-platform flags'
         live: false,
         indicator: true,
       },
+      youtube: {
+        video: true,
+        banners: false,
+        indicator: true,
+      },
     }),
     {
-      platforms: { twitch: false, kick: true, peacock: true },
+      platforms: { twitch: false, kick: true, peacock: true, youtube: false },
       stream: true,
       display: true,
       indicator: false,
@@ -97,11 +107,16 @@ test('parseSettings preserves legacy storage and validates multi-platform flags'
         live: false,
         indicator: true,
       },
+      youtube: {
+        video: true,
+        banners: false,
+        indicator: true,
+      },
     },
   );
   assert.equal(
     parseSettings({
-      platforms: { twitch: 'yes', kick: false, peacock: false },
+      platforms: { twitch: 'yes', kick: false, peacock: false, youtube: false },
       stream: true,
       display: true,
       indicator: false,
@@ -111,20 +126,23 @@ test('parseSettings preserves legacy storage and validates multi-platform flags'
   );
 });
 
-test('parsePlatformTotals keeps Twitch, Kick, and Peacock counts separate and migrates legacy total', () => {
+test('parsePlatformTotals keeps Twitch, Kick, Peacock, and YouTube counts separate and migrates legacy total', () => {
   assert.deepEqual(parsePlatformTotals(undefined, 71), {
     twitch: 71,
     kick: 0,
     peacock: 0,
+    youtube: 0,
   });
-  assert.deepEqual(parsePlatformTotals({ twitch: 71, kick: 4, peacock: 2 }, 999), {
+  assert.deepEqual(parsePlatformTotals({ twitch: 71, kick: 4, peacock: 2, youtube: 9 }, 999), {
     twitch: 71,
     kick: 4,
     peacock: 2,
+    youtube: 9,
   });
-  assert.deepEqual(parsePlatformTotals({ twitch: -3, kick: 2.9, peacock: 'bad' }, 5), {
+  assert.deepEqual(parsePlatformTotals({ twitch: -3, kick: 2.9, peacock: 'bad', youtube: 5 }, 5), {
     twitch: 0,
     kick: 2,
     peacock: 0,
+    youtube: 5,
   });
 });

@@ -13,6 +13,11 @@ import {
   isTrustedAvatarUrl as isTrustedTwitchAvatarUrl,
   isTwitchUrl,
 } from '../platforms/Twitch/channel.ts';
+import {
+  isTrustedYouTubeAvatarUrl,
+  isYouTubeUrl,
+  youtubeIdFromUrl,
+} from '../platforms/YouTube/channel.ts';
 import type { PlatformId } from '../shared/platforms.ts';
 import type { Settings } from '../shared/settings.ts';
 
@@ -134,6 +139,55 @@ export const PLATFORM_REGISTRY: Record<PlatformId, PlatformHandler> = {
             runAt: 'document_start',
             js: ['peacock-page.js'],
             world: 'MAIN',
+          },
+        },
+      ];
+    },
+  },
+  youtube: {
+    id: 'youtube',
+    urlPattern: 'https://*.youtube.com/*',
+    maxNameLength: 100,
+    matchesUrl: isYouTubeUrl,
+    channelFromUrl: youtubeIdFromUrl,
+    isTrustedAvatar: isTrustedYouTubeAvatarUrl,
+    isActive: (settings) =>
+      settings.platforms.youtube && (settings.youtube.video || settings.youtube.banners),
+    isWhitelisted: () => false,
+    scripts(settings) {
+      const enabled = this.isActive(settings);
+      const banners = settings.platforms.youtube && settings.youtube.banners;
+      const matches = ['https://*.youtube.com/*', 'https://*.youtube-nocookie.com/*'];
+      return [
+        {
+          enabled,
+          definition: {
+            id: 'youtube-bridge',
+            matches,
+            allFrames: true,
+            runAt: 'document_start',
+            js: ['youtube-bridge.js'],
+          },
+        },
+        {
+          enabled,
+          definition: {
+            id: 'youtube-page',
+            matches,
+            allFrames: true,
+            runAt: 'document_start',
+            js: ['youtube-page.js'],
+            world: 'MAIN',
+          },
+        },
+        {
+          enabled: banners,
+          definition: {
+            id: 'youtube-display',
+            matches,
+            allFrames: true,
+            runAt: 'document_start',
+            css: ['youtube-display.css'],
           },
         },
       ];

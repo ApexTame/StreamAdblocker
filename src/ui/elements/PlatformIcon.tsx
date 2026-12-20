@@ -43,6 +43,19 @@ export function PlatformIcon({ id, active = true, size = 22 }: PlatformIconProps
     );
   }
 
+  if (id === 'youtube') {
+    const fill = active ? '#ff0033' : MUTED;
+    return (
+      <svg aria-hidden="true" width={size} height={size} viewBox="0 0 24 24" fill="none">
+        <path
+          d="M21.6 7.2a2.7 2.7 0 0 0-1.9-1.9C18 4.8 12 4.8 12 4.8s-6 0-7.7.5a2.7 2.7 0 0 0-1.9 1.9C2 8.9 2 12 2 12s0 3.1.4 4.8a2.7 2.7 0 0 0 1.9 1.9c1.7.5 7.7.5 7.7.5s6 0 7.7-.5a2.7 2.7 0 0 0 1.9-1.9c.4-1.7.4-4.8.4-4.8s0-3.1-.4-4.8z"
+          fill={fill}
+        />
+        <path d="M10 15.1V8.9l5.3 3.1L10 15.1z" fill="#09090b" />
+      </svg>
+    );
+  }
+
   return (
     <svg aria-hidden="true" width={size} height={size} viewBox="0 0 24 24" fill="none">
       {PEACOCK_PETALS.map((petal) => (

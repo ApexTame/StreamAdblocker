@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { isKickUrl, kickChannelFromUrl } from '../../platforms/Kick/channel.ts';
 import { isPeacockUrl, peacockAssetFromUrl } from '../../platforms/Peacock/channel.ts';
 import { channelFromUrl, isTwitchUrl } from '../../platforms/Twitch/channel.ts';
+import { isYouTubeUrl, youtubeIdFromUrl } from '../../platforms/YouTube/channel.ts';
 import { api } from '../../shared/api.ts';
 import type { PlatformId } from '../../shared/platforms.ts';
 import {
@@ -11,6 +12,7 @@ import {
   type PeacockSettings,
   type PlatformTotals,
   type Settings,
+  type YouTubeSettings,
 } from '../../shared/settings.ts';
 import type { TabStatus } from '../../shared/types.ts';
 
@@ -21,7 +23,7 @@ export interface ActiveTab {
   status?: TabStatus | undefined;
 }
 
-const EMPTY_TOTALS: PlatformTotals = { twitch: 0, kick: 0, peacock: 0 };
+const EMPTY_TOTALS: PlatformTotals = { twitch: 0, kick: 0, peacock: 0, youtube: 0 };
 
 function useActiveTab(settings?: Settings) {
   const [tab, setTab] = useState<ActiveTab>();
@@ -48,7 +50,9 @@ function useActiveTab(settings?: Settings) {
             ? 'kick'
             : isPeacockUrl(url)
               ? 'peacock'
-              : undefined;
+              : isYouTubeUrl(url)
+                ? 'youtube'
+                : undefined;
         if (active?.id !== undefined && platform) {
           const status: TabStatus | undefined = await api.runtime.sendMessage({
             type: 'status',
@@ -62,7 +66,9 @@ function useActiveTab(settings?: Settings) {
                 ? channelFromUrl(url)
                 : platform === 'kick'
                   ? kickChannelFromUrl(url)
-                  : peacockAssetFromUrl(url),
+                  : platform === 'peacock'
+                    ? peacockAssetFromUrl(url)
+                    : youtubeIdFromUrl(url),
             status,
           };
           if (status?.totalBlocked !== undefined) {
@@ -128,6 +134,7 @@ export function usePopupState() {
         : settings.platforms,
       kick: patch.kick ? { ...settings.kick, ...patch.kick } : settings.kick,
       peacock: patch.peacock ? { ...settings.peacock, ...patch.peacock } : settings.peacock,
+      youtube: patch.youtube ? { ...settings.youtube, ...patch.youtube } : settings.youtube,
     };
     const needsTwitchReload =
       patch.stream !== undefined || patch.display !== undefined || patch.whitelist !== undefined;
@@ -159,6 +166,16 @@ export function usePopupState() {
     return save(next, needsPeacockReload ? 'peacock' : undefined);
   }
 
+  function updateYouTube(patch: Partial<YouTubeSettings>) {
+    if (!settings) return Promise.resolve(false);
+    const next: Settings = {
+      ...settings,
+      youtube: { ...settings.youtube, ...patch },
+    };
+    const needsYouTubeReload = patch.video !== undefined || patch.banners !== undefined;
+    return save(next, needsYouTubeReload ? 'youtube' : undefined);
+  }
+
   function togglePlatform(id: PlatformId, enabled: boolean) {
     if (!settings) return Promise.resolve(false);
     const next: Settings = {
@@ -188,6 +205,7 @@ export function usePopupState() {
     update,
     updateKick,
     updatePeacock,
+    updateYouTube,
     togglePlatform,
     reload,
   };

@@ -129,6 +129,60 @@ await context.route('https://**/*', async (route) => {
       'text/html',
     );
   }
+  if (url === 'https://www.youtube.com/watch?v=dQw4w9WgXcQ') {
+    return serve(
+      '<title>Demo Video - YouTube</title>' +
+        '<div id="owner"><div id="avatar"><img src="https://yt3.ggpht.com/demo-avatar=s88" /></div>' +
+        '<div id="channel-name"><a href="/@demo">DemoCreator</a></div></div>' +
+        '<div id="movie_player"><video class="html5-main-video"></video></div>' +
+        '<ytd-ad-slot-renderer id="yt-ad-slot">Sponsored</ytd-ad-slot-renderer>',
+      'text/html',
+    );
+  }
+  if (url.startsWith('https://www.youtube.com/youtubei/v1/player')) {
+    return serve(
+      JSON.stringify({
+        videoDetails: { videoId: 'dQw4w9WgXcQ', title: 'Demo Video' },
+        adPlacements: [{ adPlacementRenderer: { id: 'pre1' } }],
+        playerAds: [{ playerLegacyDesktopWatchAdsRenderer: {} }],
+        adSlots: [{ adSlotRenderer: {} }],
+        streamingData: { formats: [{ itag: 22 }] },
+      }),
+      'application/json',
+    );
+  }
+  if (url.startsWith('https://www.youtube.com/youtubei/v1/reel/reel_watch_sequence')) {
+    return serve(
+      JSON.stringify({
+        entries: [
+          { command: { reelWatchEndpoint: { videoId: 'realShort1' } } },
+          {
+            command: {
+              reelWatchEndpoint: { videoId: 'adShort1', adClientParams: { isAd: true } },
+            },
+          },
+        ],
+      }),
+      'application/json',
+    );
+  }
+  if (url.startsWith('https://www.youtube.com/youtubei/v1/dynamic_test')) {
+    return serve(
+      JSON.stringify({
+        videoDetails: { videoId: 'dQw4w9WgXcQ' },
+        adPlacements: [{ id: 'dyn-ad' }],
+        auxiliaryUi: {
+          messageRenderers: {
+            bkaEnforcementMessageViewModel: { title: 'Enforcement' },
+          },
+        },
+      }),
+      'application/json',
+    );
+  }
+  if (url.startsWith('https://www.youtube.com/pagead/')) {
+    return serve('ad-ping', 'text/plain');
+  }
   if (url === 'https://play.ovp.peacocktv.com/video/playouts/vod') {
     return serve(
       JSON.stringify({
@@ -274,8 +328,8 @@ try {
     worker.evaluate(async () =>
       (await chrome.scripting.getRegisteredContentScripts()).map((item) => item.id).sort(),
     );
-  for (let i = 0; i < 50 && (await registrations()).length !== 7; i++) await delay(100);
-  // Twitch, Kick, and Peacock blocking start enabled out of the box (no proxy needed).
+  for (let i = 0; i < 50 && (await registrations()).length !== 10; i++) await delay(100);
+  // Twitch, Kick, Peacock, and YouTube blocking start enabled out of the box (no proxy needed).
   assert.deepEqual(await registrations(), [
     'bridge',
     'display',
@@ -284,6 +338,9 @@ try {
     'peacock-bridge',
     'peacock-page',
     'stream',
+    'youtube-bridge',
+    'youtube-display',
+    'youtube-page',
   ]);
 
   const matchedRules = await worker.evaluate(async () => {
@@ -405,10 +462,11 @@ try {
     'rgb(5, 5, 6)',
   );
 
-  // Platforms home shows Twitch, Kick, and Peacock enabled by default.
+  // Platforms home shows Twitch, Kick, Peacock, and YouTube enabled by default.
   assert.equal(await popup.locator('#platform-twitch').isChecked(), true);
   assert.equal(await popup.locator('#platform-kick').isChecked(), true);
   assert.equal(await popup.locator('#platform-peacock').isChecked(), true);
+  assert.equal(await popup.locator('#platform-youtube').isChecked(), true);
   assert.equal(await popup.getByText(/^\d+ active$/).count(), 0);
 
   // Clicking the Changelog button opens the in-popup changelog view and returns cleanly.
@@ -419,6 +477,15 @@ try {
   await popup.getByRole('link', { name: 'Have Feedback? Report it.' }).waitFor();
   await popup.getByRole('button', { name: 'Back to platforms' }).click();
   await popup.getByText('Platforms').waitFor();
+
+  // Clicking enabled YouTube opens the YouTube settings view with its own separate 0 total.
+  await popup.getByRole('button', { name: 'Open YouTube settings' }).click();
+  await popup.getByRole('heading', { name: 'YouTube', level: 1 }).waitFor();
+  await popup.getByText('No active video').waitFor();
+  await popup.getByText('0 ads blocked total').waitFor();
+  await popup.getByText('Video ads').waitFor();
+  await popup.getByText('Page & feed ads').waitFor();
+  await popup.getByRole('button', { name: 'Back to platforms' }).click();
 
   // Clicking enabled Peacock opens the Peacock settings view with Peacock-native wording and separate 0 total.
   await popup.getByRole('button', { name: 'Open Peacock settings' }).click();
@@ -465,6 +532,9 @@ try {
     'peacock-bridge',
     'peacock-page',
     'stream',
+    'youtube-bridge',
+    'youtube-display',
+    'youtube-page',
   ]);
   await badge.getByText('Blocking ads').waitFor();
   await page.reload();
@@ -686,11 +756,13 @@ try {
     'kick-page',
     'peacock-bridge',
     'peacock-page',
+    'youtube-bridge',
+    'youtube-display',
+    'youtube-page',
   ]);
-  assert.deepEqual(
-    await worker.evaluate(() => chrome.declarativeNetRequest.getEnabledRulesets()),
-    [],
-  );
+  assert.deepEqual(await worker.evaluate(() => chrome.declarativeNetRequest.getEnabledRulesets()), [
+    'youtube_display',
+  ]);
   await page.reload();
   assert.equal(await banner.isVisible(), true);
   assert.equal(await fromPage(), nativeMedia);
@@ -709,6 +781,9 @@ try {
     'peacock-bridge',
     'peacock-page',
     'stream',
+    'youtube-bridge',
+    'youtube-display',
+    'youtube-page',
   ]);
   await popup.getByRole('button', { name: 'Back to platforms' }).click();
   await toggle('platform-twitch');
@@ -717,6 +792,9 @@ try {
     'kick-page',
     'peacock-bridge',
     'peacock-page',
+    'youtube-bridge',
+    'youtube-display',
+    'youtube-page',
   ]);
   await toggle('platform-twitch');
   assert.deepEqual(await registrations(), [
@@ -727,6 +805,9 @@ try {
     'peacock-bridge',
     'peacock-page',
     'stream',
+    'youtube-bridge',
+    'youtube-display',
+    'youtube-page',
   ]);
 
   // Kick playback rewrite, IVS worker VOD ad trimming, and toolbar badge updates work on kick.com.
@@ -805,6 +886,9 @@ try {
     'peacock-bridge',
     'peacock-page',
     'stream',
+    'youtube-bridge',
+    'youtube-display',
+    'youtube-page',
   ]);
   await toggle('platform-kick');
   assert.deepEqual(await registrations(), [
@@ -815,6 +899,9 @@ try {
     'peacock-bridge',
     'peacock-page',
     'stream',
+    'youtube-bridge',
+    'youtube-display',
+    'youtube-page',
   ]);
 
   // Peacock OVP playout XHR rewrite (arraybuffer), browser-config disable, VAM/DAI 204 failover, CVSDK hook, and badge.
@@ -919,6 +1006,9 @@ try {
     'kick-bridge',
     'kick-page',
     'stream',
+    'youtube-bridge',
+    'youtube-display',
+    'youtube-page',
   ]);
   await toggle('platform-peacock');
   assert.deepEqual(await registrations(), [
@@ -929,6 +1019,142 @@ try {
     'peacock-bridge',
     'peacock-page',
     'stream',
+    'youtube-bridge',
+    'youtube-display',
+    'youtube-page',
+  ]);
+
+  // YouTube player JSON pruning, Shorts ad filtering, ytInitialPlayerResponse trap, cosmetic CSS, and badge.
+  const youtubePage = await context.newPage();
+  await youtubePage.goto('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+  const youtubeChecks = await youtubePage.evaluate(async () => {
+    globalThis.ytInitialPlayerResponse = {
+      videoDetails: { videoId: 'dQw4w9WgXcQ' },
+      adPlacements: [{ id: 'init1' }],
+      playerAds: [{ id: 'init2' }],
+    };
+    const playerJson = await (
+      await fetch('https://www.youtube.com/youtubei/v1/player?key=demo')
+    ).json();
+    const shortsJson = await (
+      await fetch('https://www.youtube.com/youtubei/v1/reel/reel_watch_sequence?key=demo')
+    ).json();
+    const dynamicJson = await (
+      await fetch('https://www.youtube.com/youtubei/v1/dynamic_test?key=demo')
+    ).json();
+    const pageAdText = await (await fetch('https://www.youtube.com/pagead/adview?ai=1')).text();
+    const iframe = document.createElement('iframe');
+    document.body.appendChild(iframe);
+    const iframeParsed = iframe.contentWindow.JSON.parse(
+      JSON.stringify({ adPlacements: [{ id: 'iframe-ad' }], videoDetails: { videoId: 'v1' } }),
+    );
+    const iframePageAdText = await (
+      await iframe.contentWindow.fetch('https://www.youtube.com/pagead/adview?ai=2')
+    ).text();
+    iframe.remove();
+    const adSlotDisplay = getComputedStyle(document.getElementById('yt-ad-slot')).display;
+    const jsonParseToString = Function.prototype.toString.call(JSON.parse);
+    let abnormalityRan = false;
+    let normalThenRan = false;
+    await Promise.resolve().then(function onAbnormalityDetected() {
+      abnormalityRan = true;
+    });
+    await Promise.resolve().then(() => {
+      normalThenRan = true;
+    });
+    const flexy = document.createElement('ytd-watch-flexy');
+    flexy.setAttribute('player-unavailable', '');
+    const errScreen = document.createElement('yt-playability-error-supported-renderers');
+    errScreen.id = 'error-screen';
+    errScreen.textContent = 'Something went wrong. Please try again later. 282054944';
+    document.body.append(flexy, errScreen);
+    await new Promise((r) => setTimeout(r, 30));
+    const recoveredUnavailable = flexy.hasAttribute('player-unavailable');
+    const recoveredErrorDisplay = errScreen.style.display;
+    flexy.remove();
+    errScreen.remove();
+    return {
+      initHasAds:
+        'adPlacements' in globalThis.ytInitialPlayerResponse ||
+        'playerAds' in globalThis.ytInitialPlayerResponse,
+      playerHasAds:
+        'adPlacements' in playerJson || 'playerAds' in playerJson || 'adSlots' in playerJson,
+      playerHasStreaming: Boolean(playerJson.streamingData),
+      dynamicHasAds:
+        'adPlacements' in dynamicJson ||
+        'bkaEnforcementMessageViewModel' in (dynamicJson.auxiliaryUi?.messageRenderers ?? {}),
+      shortsEntries: shortsJson.entries.length,
+      pageAdText,
+      iframeHasAds: 'adPlacements' in iframeParsed,
+      iframePageAdText,
+      adSlotDisplay,
+      nativeLookingProxy: jsonParseToString.includes('[native code]'),
+      abnormalityRan,
+      normalThenRan,
+      recoveredUnavailable,
+      recoveredErrorDisplay,
+    };
+  });
+  assert.equal(youtubeChecks.initHasAds, false);
+  assert.equal(youtubeChecks.playerHasAds, false);
+  assert.equal(youtubeChecks.playerHasStreaming, true);
+  assert.equal(youtubeChecks.dynamicHasAds, false);
+  assert.equal(youtubeChecks.shortsEntries, 1);
+  assert.equal(youtubeChecks.pageAdText, '');
+  assert.equal(youtubeChecks.iframeHasAds, false);
+  assert.equal(youtubeChecks.iframePageAdText, '');
+  assert.equal(youtubeChecks.adSlotDisplay, 'none');
+  assert.equal(youtubeChecks.nativeLookingProxy, true);
+  assert.equal(youtubeChecks.abnormalityRan, false);
+  assert.equal(youtubeChecks.normalThenRan, true);
+  assert.equal(youtubeChecks.recoveredUnavailable, false);
+  assert.equal(youtubeChecks.recoveredErrorDisplay, 'none');
+
+  const ytTabId = await worker.evaluate(async () => {
+    const tabs = await chrome.tabs.query({ url: 'https://www.youtube.com/*' });
+    return tabs[0]?.id;
+  });
+  assert.ok(typeof ytTabId === 'number');
+  let ytBadge = '';
+  for (let i = 0; i < 20; i++) {
+    ytBadge = await worker.evaluate((tabId) => chrome.action.getBadgeText({ tabId }), ytTabId);
+    if (ytBadge !== '') break;
+    await delay(100);
+  }
+  assert.ok(Number(ytBadge) >= 1);
+  const ytCounters = await worker.evaluate(
+    (tabId) => chrome.tabs.sendMessage(tabId, { type: 'counters' }, { frameId: 0 }),
+    ytTabId,
+  );
+  assert.equal(ytCounters.displayName, 'DemoCreator');
+  assert.equal(ytCounters.avatar, 'https://yt3.ggpht.com/demo-avatar=s88');
+  await youtubePage.close();
+
+  await toggle('platform-youtube');
+  assert.deepEqual(await registrations(), [
+    'bridge',
+    'display',
+    'kick-bridge',
+    'kick-page',
+    'peacock-bridge',
+    'peacock-page',
+    'stream',
+  ]);
+  assert.deepEqual(await worker.evaluate(() => chrome.declarativeNetRequest.getEnabledRulesets()), [
+    'display',
+  ]);
+  await toggle('platform-youtube');
+  assert.deepEqual(await registrations(), [
+    'bridge',
+    'display',
+    'kick-bridge',
+    'kick-page',
+    'peacock-bridge',
+    'peacock-page',
+    'stream',
+    'youtube-bridge',
+    'youtube-display',
+    'youtube-page',
   ]);
   // Subscribed Twitch channel disables ad blocking automatically and loads GQL profile avatar even without DOM img.
   const subPage = await context.newPage();

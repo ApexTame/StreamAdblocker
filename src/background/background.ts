@@ -54,9 +54,16 @@ async function apply(settings: Settings) {
   }
 
   const twitchDisplay = settings.platforms.twitch && settings.display;
-  await api.declarativeNetRequest.updateEnabledRulesets(
-    twitchDisplay ? { enableRulesetIds: ['display'] } : { disableRulesetIds: ['display'] },
-  );
+  const youtubeRules =
+    settings.platforms.youtube && (settings.youtube.video || settings.youtube.banners);
+  const enableRulesetIds: string[] = [];
+  const disableRulesetIds: string[] = [];
+  (twitchDisplay ? enableRulesetIds : disableRulesetIds).push('display');
+  (youtubeRules ? enableRulesetIds : disableRulesetIds).push('youtube_display');
+  await api.declarativeNetRequest.updateEnabledRulesets({
+    ...(enableRulesetIds.length ? { enableRulesetIds } : {}),
+    ...(disableRulesetIds.length ? { disableRulesetIds } : {}),
+  });
 }
 
 let pending = Promise.resolve();

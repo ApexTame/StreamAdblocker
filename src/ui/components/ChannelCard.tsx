@@ -15,6 +15,7 @@ const sourceLabels: Record<BlockSource, string> = {
   vod: 'VOD blocked',
   endStream: 'Ad blocked',
   banners: 'Banner blocked',
+  video: 'Ad blocked',
 };
 
 interface ChannelCardProps {

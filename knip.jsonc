@@ -11,6 +11,8 @@
     "src/platforms/Kick/content/worker.ts",
     "src/platforms/Peacock/content/bridge.ts",
     "src/platforms/Peacock/content/page.ts",
+    "src/platforms/YouTube/content/bridge.ts",
+    "src/platforms/YouTube/content/page.ts",
     "src/ui/popup/main.tsx",
     "tests/*.test.ts",
   ],

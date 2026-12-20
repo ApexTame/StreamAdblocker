@@ -6,6 +6,7 @@ import { KickView } from './views/KickView.tsx';
 import { PeacockView } from './views/PeacockView.tsx';
 import { PlatformsHome } from './views/PlatformsHome.tsx';
 import { TwitchView } from './views/TwitchView.tsx';
+import { YouTubeView } from './views/YouTubeView.tsx';
 
 export function Popup() {
   const {
@@ -18,6 +19,7 @@ export function Popup() {
     update,
     updateKick,
     updatePeacock,
+    updateYouTube,
     togglePlatform,
     reload,
   } = usePopupState();
@@ -80,6 +82,22 @@ export function Popup() {
         error={error}
         changed={changedPlatform === 'peacock'}
         onUpdatePeacock={updatePeacock}
+        onReload={reload}
+        onBack={() => setSelectedView(undefined)}
+      />
+    );
+  }
+
+  if (activePlatform === 'youtube') {
+    return (
+      <YouTubeView
+        settings={settings}
+        tab={tab?.platform === 'youtube' ? tab : undefined}
+        totalBlocked={totals.youtube}
+        busy={busy}
+        error={error}
+        changed={changedPlatform === 'youtube'}
+        onUpdateYouTube={updateYouTube}
         onReload={reload}
         onBack={() => setSelectedView(undefined)}
       />

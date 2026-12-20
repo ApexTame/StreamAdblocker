@@ -1,0 +1,63 @@
+[
+  {
+    "id": 101,
+    "action": { "type": "block" },
+    "condition": {
+      "initiatorDomains": ["youtube.com", "youtube-nocookie.com"],
+      "requestDomains": [
+        "doubleclick.net",
+        "googlesyndication.com",
+        "googletagservices.com",
+        "googleadservices.com",
+        "adservice.google.com",
+        "imasdk.googleapis.com"
+      ],
+      "excludedResourceTypes": ["main_frame"]
+    }
+  },
+  {
+    "id": 102,
+    "action": { "type": "block" },
+    "condition": {
+      "initiatorDomains": ["youtube.com", "youtube-nocookie.com"],
+      "urlFilter": "||youtube.com/pagead/",
+      "excludedResourceTypes": ["main_frame"]
+    }
+  },
+  {
+    "id": 103,
+    "action": { "type": "block" },
+    "condition": {
+      "initiatorDomains": ["youtube.com", "youtube-nocookie.com"],
+      "urlFilter": "||youtube.com/api/stats/ads",
+      "excludedResourceTypes": ["main_frame"]
+    }
+  },
+  {
+    "id": 104,
+    "action": { "type": "block" },
+    "condition": {
+      "initiatorDomains": ["youtube.com", "youtube-nocookie.com"],
+      "urlFilter": "||youtube.com/ptracking",
+      "excludedResourceTypes": ["main_frame"]
+    }
+  },
+  {
+    "id": 105,
+    "action": { "type": "block" },
+    "condition": {
+      "initiatorDomains": ["youtube.com", "youtube-nocookie.com"],
+      "urlFilter": "||youtube.com/get_midroll_info",
+      "excludedResourceTypes": ["main_frame"]
+    }
+  },
+  {
+    "id": 106,
+    "action": { "type": "block" },
+    "condition": {
+      "initiatorDomains": ["youtube.com", "youtube-nocookie.com"],
+      "urlFilter": "||googlevideo.com/initplayback?*oad=",
+      "resourceTypes": ["xmlhttprequest"]
+    }
+  }
+]

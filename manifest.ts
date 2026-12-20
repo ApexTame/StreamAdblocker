@@ -17,16 +17,21 @@ export function createManifest(target: BrowserTarget) {
     manifest_version: 3,
     name: 'Stream Adblocker',
     description:
-      'Blocks pre-rolls, mid-rolls, VOD, banner, and overlay ads on Twitch, Kick, and Peacock — no proxies.',
+      'Blocks pre-rolls, mid-rolls, VOD, banner, and overlay ads on Twitch, Kick, Peacock, and YouTube — no proxies.',
     version: packageJson.version,
     permissions: ['scripting', 'storage', 'declarativeNetRequest'],
     host_permissions: [
       'https://*.twitch.tv/*',
       'https://*.kick.com/*',
       'https://*.peacocktv.com/*',
+      'https://*.youtube.com/*',
+      'https://*.youtube-nocookie.com/*',
     ],
     declarative_net_request: {
-      rule_resources: [{ id: 'display', enabled: true, path: 'rules.json' }],
+      rule_resources: [
+        { id: 'display', enabled: true, path: 'rules.json' },
+        { id: 'youtube_display', enabled: true, path: 'youtube-rules.json' },
+      ],
     },
     icons,
     action: { default_title: 'Stream Adblocker', default_popup: 'index.html', default_icon: icons },

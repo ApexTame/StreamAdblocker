@@ -1,0 +1,40 @@
+// Hide YouTube feed, masthead, companion, and player-overlay ad slots without hiding
+// #player-ads directly (YouTube probes #player-ads computed style for adblock detection).
+ytd-ad-slot-renderer,
+ytd-in-feed-ad-layout-renderer,
+ytd-display-ad-renderer,
+ytd-promoted-sparkles-web-renderer,
+ytd-promoted-sparkles-text-search-renderer,
+ytd-promoted-video-renderer,
+ytd-compact-promoted-video-renderer,
+ytd-banner-promo-renderer,
+ytd-video-masthead-ad-v3-renderer,
+ytd-primetime-promo-renderer,
+ytd-statement-banner-renderer,
+ytd-action-companion-ad-renderer,
+ytd-companion-slot-renderer,
+ytd-player-legacy-desktop-watch-ads-renderer,
+ytd-rich-item-renderer:has(> #content > ytd-ad-slot-renderer),
+ytd-rich-section-renderer:has(ytd-statement-banner-renderer, ytd-brand-video-singleton-renderer),
+ytd-engagement-panel-section-list-renderer[target-id='engagement-panel-ads'],
+ytm-promoted-sparkles-web-renderer,
+ytm-companion-ad-renderer,
+.ytp-ad-overlay-container,
+.ytp-ad-text-overlay,
+.ytp-ad-module .ytp-ad-image-overlay,
+#masthead-ad,
+#offer-module {
+  display: none !important;
+}
+
+// Keep the video player visible when YouTube injects its anti-adblock error screen (answer/3037019).
+#page-manager:has(#error-screen a[href*='support.google.com/youtube/answer/3037019'])
+  ytd-watch-flexy[player-unavailable]
+  :is(#player-container-outer, #cinematics-container, #ytd-player > #container) {
+  visibility: visible !important;
+}
+
+#page-manager:has(#error-screen a[href*='support.google.com/youtube/answer/3037019'])
+  yt-playability-error-supported-renderers#error-screen {
+  display: none !important;
+}

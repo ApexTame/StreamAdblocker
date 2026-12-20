@@ -1,5 +1,14 @@
 export type BlockSource =
-  'backup' | 'archive' | 'blank' | 'csai' | 'embed' | 'live' | 'vod' | 'endStream' | 'banners';
+  | 'backup'
+  | 'archive'
+  | 'blank'
+  | 'csai'
+  | 'embed'
+  | 'live'
+  | 'vod'
+  | 'endStream'
+  | 'banners'
+  | 'video';
 
 export type ProtectionState = 'off' | 'ready' | 'blocking' | 'whitelisted' | 'subscribed';
 
@@ -36,6 +45,7 @@ const sources = new Set<string>([
   'vod',
   'endStream',
   'banners',
+  'video',
 ]);
 
 export function isActivity(value: unknown): value is Activity {
