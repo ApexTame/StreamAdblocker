@@ -184,7 +184,7 @@ test('Peacock URL and trusted artwork helpers parse watch URLs safely', () => {
 });
 
 test('patchPeacockCvsdk enforces dynamic per-session adsDisabled.Browser and disables prefetch/init ads', async () => {
-  let config: PeacockRuntimeConfig = { vod: true, live: false, indicator: false };
+  let config: PeacockRuntimeConfig = { vod: true, live: false };
   const events: PeacockBlockEvent[] = [];
 
   class FakeCoreVideoInternal {
@@ -233,7 +233,7 @@ test('patchPeacockCvsdk enforces dynamic per-session adsDisabled.Browser and dis
   assert.equal(events[0]?.source, 'vod');
 
   // Turning Live blocking on takes effect immediately without re-initialising.
-  config = { vod: true, live: true, indicator: false };
+  config = { vod: true, live: true };
   assert.equal(adsDisabled({ type: 'SingleLiveEvent' }), true);
   assert.equal(events[1]?.source, 'live');
 

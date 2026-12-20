@@ -55,7 +55,6 @@ const settingsWatcher = createSettingsWatcher((settings) => {
       youtubeAdblockerSettings: {
         video: active && settings.youtube.video,
         banners: active && settings.youtube.banners,
-        indicator: active && settings.youtube.video && settings.youtube.indicator,
       },
     },
     location.origin,
@@ -92,38 +91,35 @@ window.addEventListener('message', (event) => {
   }
 });
 
-function readYouTubeChannelInfo(id?: string): { avatar?: string; displayName?: string } {
-  if (!id) return {};
-
-  let displayName: string | undefined;
+function readYouTubeDisplayName(): string | undefined {
   const ownerLink = document.querySelector<HTMLElement>(
     '#owner #channel-name a, #upload-info #channel-name a, ytd-reel-player-header-renderer #channel-name a, ytd-channel-name a',
   );
   const ownerText = ownerLink?.textContent?.trim();
-  if (ownerText && ownerText.length <= 100) {
-    displayName = ownerText;
-  }
+  if (ownerText && ownerText.length <= 100) return ownerText;
 
-  if (!displayName) {
-    const rawTitle = document.title
-      .replace(/^\(\d+\)\s*/, '')
-      .replace(/\s*[-|–]\s*YouTube\s*$/i, '')
-      .trim();
-    if (rawTitle && rawTitle.toLowerCase() !== 'youtube' && rawTitle.length <= 100) {
-      displayName = rawTitle;
-    }
-  }
+  const rawTitle = document.title
+    .replace(/^\(\d+\)\s*/, '')
+    .replace(/\s*[-|–]\s*YouTube\s*$/i, '')
+    .trim();
+  return rawTitle && rawTitle.toLowerCase() !== 'youtube' && rawTitle.length <= 100
+    ? rawTitle
+    : undefined;
+}
 
-  let avatar: string | undefined;
+function readYouTubeAvatar(): string | undefined {
   for (const img of document.querySelectorAll<HTMLImageElement>(
     '#owner #avatar img, ytd-video-owner-renderer img, #channel-header-container img#img, yt-decorated-avatar-view-model img',
   )) {
-    if (img.src && isTrustedYouTubeAvatarUrl(img.src)) {
-      avatar = img.src;
-      break;
-    }
+    if (img.src && isTrustedYouTubeAvatarUrl(img.src)) return img.src;
   }
+  return undefined;
+}
 
+function readYouTubeChannelInfo(id?: string): { avatar?: string; displayName?: string } {
+  if (!id) return {};
+  const displayName = readYouTubeDisplayName();
+  const avatar = readYouTubeAvatar();
   return {
     ...(avatar ? { avatar } : {}),
     ...(displayName ? { displayName } : {}),

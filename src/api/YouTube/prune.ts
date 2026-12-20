@@ -1,9 +1,9 @@
 import { isYouTubeFeedApiUrl, isYouTubePlayerApiUrl, isYouTubeShortsApiUrl } from './endpoints.ts';
-import { type ObjectPruneResult, type PruneRule, pruneObjectPaths } from './objectPrune.ts';
+import { compilePruneRules, type ObjectPruneResult, pruneCompiledRules } from './objectPrune.ts';
 
 // Declarative YouTube prune rules modeled after uBlock Origin Lite's json-prune/object-prune filters.
 // Intentionally preserves adBreakHeartbeatParams (uAssets leaves it intact to avoid player integrity checks).
-const PLAYER_PRUNE_RULES: readonly PruneRule[] = [
+const PLAYER_PRUNE_RULES = compilePruneRules([
   {
     anyRequiredPaths: [
       'adPlacements',
@@ -39,9 +39,9 @@ const PLAYER_PRUNE_RULES: readonly PruneRule[] = [
       'endpoint.watchEndpoint.unserializedPrefetchData.playerResponse.adSlots',
     ],
   },
-];
+]);
 
-const SHORTS_PRUNE_RULES: readonly PruneRule[] = [
+const SHORTS_PRUNE_RULES = compilePruneRules([
   {
     anyRequiredPaths: ['entries', 'reelWatchSequenceResponse.entries'],
     paths: [
@@ -54,9 +54,9 @@ const SHORTS_PRUNE_RULES: readonly PruneRule[] = [
     anyRequiredPaths: ['entries', 'reelWatchSequenceResponse.entries'],
     paths: ['entries.[-].adSlotRenderer', 'reelWatchSequenceResponse.entries.[-].adSlotRenderer'],
   },
-];
+]);
 
-const FEED_TOP_PRUNE_RULES: readonly PruneRule[] = [
+const FEED_TOP_PRUNE_RULES = compilePruneRules([
   {
     anyRequiredPaths: ['engagementPanels', '[].response.engagementPanels'],
     paths: [
@@ -65,11 +65,7 @@ const FEED_TOP_PRUNE_RULES: readonly PruneRule[] = [
     ],
     matchValue: (value) => value === 'engagement-panel-ads',
   },
-  {
-    anyRequiredPaths: ['companionSlots', 'playerCompanionAds', 'adSlots'],
-    paths: ['companionSlots', 'playerCompanionAds', 'adSlots'],
-  },
-];
+]);
 
 const FEED_AD_KEYS = new Set([
   'adSlotRenderer',
@@ -100,10 +96,33 @@ const FEED_MARKER_KEYS = [
   'response',
 ] as const;
 
+// Fast string-level pre-check so non-ad JSON skips object walking and re-serialization entirely.
+const AD_MARKER_RE =
+  /adPlacements|playerAds|adSlots|bkaEnforcement|adClientParams|adSlotRenderer|promotedSparkles|promotedVideo|compactPromotedVideo|displayAdRenderer|inFeedAdLayout|bannerPromo|primetimePromo|videoMastheadAd|statementBanner|brandVideoSingleton|CompanionAd|companionSlots|playerCompanionAds|engagement-panel-ads/;
+
+const ANTI_ADBLOCK_HELP_URL = 'https://support.google.com/youtube/answer/3037019';
+const XSSI_PREFIX = /^\)\]\}'\r?\n/;
 const MAX_DEPTH = 24;
 const nativeJsonParse = JSON.parse;
 
 export type PruneResult = ObjectPruneResult;
+
+export interface RewriteOptions {
+  video: boolean;
+  banners: boolean;
+}
+
+export interface DynamicPruneOutcome {
+  prunedCount: number;
+  source?: 'video' | 'banners';
+  quality?: 'Video' | 'Shorts';
+}
+
+export interface RewriteOutcome {
+  text: string;
+  prunedCount: number;
+  source: 'video' | 'banners';
+}
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -111,44 +130,44 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+export function hasYouTubeAdMarkers(rawText: string): boolean {
+  return rawText.length >= 24 && AD_MARKER_RE.test(rawText);
+}
+
 export function pruneYouTubePlayerPayload(payload: unknown): PruneResult {
-  return pruneObjectPaths(payload, PLAYER_PRUNE_RULES);
+  return pruneCompiledRules(payload, PLAYER_PRUNE_RULES);
 }
 
 export function pruneYouTubeShortsPayload(payload: unknown): PruneResult {
-  return pruneObjectPaths(payload, SHORTS_PRUNE_RULES);
+  return pruneCompiledRules(payload, SHORTS_PRUNE_RULES);
+}
+
+function hasAnyFeedAdKey(rec: Record<string, unknown>): boolean {
+  for (const key of Object.keys(rec)) {
+    if (FEED_AD_KEYS.has(key)) return true;
+  }
+  return false;
 }
 
 function isFeedAdObject(value: unknown): boolean {
   const rec = asRecord(value);
   if (!rec) return false;
+  if (hasAnyFeedAdKey(rec)) return true;
 
-  for (const key of Object.keys(rec)) {
-    if (FEED_AD_KEYS.has(key)) return true;
-  }
-
-  const richItem = asRecord(rec.richItemRenderer);
-  const richContent = asRecord(richItem?.content);
-  if (richContent) {
-    for (const key of Object.keys(richContent)) {
-      if (FEED_AD_KEYS.has(key)) return true;
-    }
-  }
+  const richContent = asRecord(asRecord(rec.richItemRenderer)?.content);
+  if (richContent && hasAnyFeedAdKey(richContent)) return true;
 
   const panel = asRecord(rec.engagementPanelSectionListRenderer);
-  if (panel?.targetId === 'engagement-panel-ads') return true;
-
-  return false;
+  return panel?.targetId === 'engagement-panel-ads';
 }
 
 // Removes sponsored ad slots, mastheads, and companion ad panels from browse/search/next/ytInitialData.
 export function pruneYouTubeFeedPayload(payload: unknown): PruneResult {
-  let prunedCount = pruneObjectPaths(payload, FEED_TOP_PRUNE_RULES).prunedCount;
+  let prunedCount = pruneCompiledRules(payload, FEED_TOP_PRUNE_RULES).prunedCount;
   const seen = new WeakSet<object>();
 
   const walk = (node: unknown, depth: number): void => {
-    if (depth > MAX_DEPTH || !node || typeof node !== 'object') return;
-    if (seen.has(node)) return;
+    if (depth > MAX_DEPTH || !node || typeof node !== 'object' || seen.has(node)) return;
     seen.add(node);
 
     if (Array.isArray(node)) {
@@ -185,22 +204,10 @@ export function pruneYouTubeFeedPayload(payload: unknown): PruneResult {
   return { changed: prunedCount > 0, prunedCount };
 }
 
-export interface RewriteOptions {
-  video: boolean;
-  banners: boolean;
-}
-
-export interface DynamicPruneOutcome {
-  prunedCount: number;
-  source?: 'video' | 'banners';
-  quality?: 'Video' | 'Shorts';
-}
-
 function hasFeedMarker(value: unknown): boolean {
   if (Array.isArray(value)) return value.some((item) => hasFeedMarker(item));
   const rec = asRecord(value);
-  if (!rec) return false;
-  return FEED_MARKER_KEYS.some((key) => key in rec);
+  return rec ? FEED_MARKER_KEYS.some((key) => key in rec) : false;
 }
 
 // Unified dynamic pruner used by JSON.parse and Response.prototype.json hooks so even
@@ -242,14 +249,6 @@ export function pruneYouTubeDynamicObject(
   return { prunedCount: total, source: 'banners' };
 }
 
-export interface RewriteOutcome {
-  text: string;
-  prunedCount: number;
-  source: 'video' | 'banners';
-}
-
-const XSSI_PREFIX = /^\)\]\}'\r?\n/;
-
 export function rewriteYouTubeJsonText(
   rawText: string,
   url: string,
@@ -259,7 +258,9 @@ export function rewriteYouTubeJsonText(
   const wantPlayer = options.video && isYouTubePlayerApiUrl(url, base);
   const wantShorts = options.video && isYouTubeShortsApiUrl(url, base);
   const wantFeed = options.banners && isYouTubeFeedApiUrl(url, base);
-  if (!wantPlayer && !wantShorts && !wantFeed) return undefined;
+  if ((!wantPlayer && !wantShorts && !wantFeed) || !hasYouTubeAdMarkers(rawText)) {
+    return undefined;
+  }
 
   const prefixMatch = XSSI_PREFIX.exec(rawText);
   const prefix = prefixMatch ? prefixMatch[0] : '';
@@ -275,15 +276,9 @@ export function rewriteYouTubeJsonText(
   let videoPruned = 0;
   let feedPruned = 0;
 
-  if (wantPlayer) {
-    videoPruned += pruneYouTubePlayerPayload(parsed).prunedCount;
-  }
-  if (wantShorts) {
-    videoPruned += pruneYouTubeShortsPayload(parsed).prunedCount;
-  }
-  if (wantFeed) {
-    feedPruned += pruneYouTubeFeedPayload(parsed).prunedCount;
-  }
+  if (wantPlayer) videoPruned += pruneYouTubePlayerPayload(parsed).prunedCount;
+  if (wantShorts) videoPruned += pruneYouTubeShortsPayload(parsed).prunedCount;
+  if (wantFeed) feedPruned += pruneYouTubeFeedPayload(parsed).prunedCount;
 
   const total = videoPruned + feedPruned;
   if (total === 0) return undefined;
@@ -295,12 +290,9 @@ export function rewriteYouTubeJsonText(
   };
 }
 
-const ANTI_ADBLOCK_HELP_URL = 'https://support.google.com/youtube/answer/3037019';
-
 // Matches YouTube's UNPLAYABLE anti-adblock error payload (while excluding real captchas).
 export function isAntiAdblockPlayabilityError(playerResponse: unknown): boolean {
-  const root = asRecord(playerResponse);
-  const status = asRecord(root?.playabilityStatus);
+  const status = asRecord(asRecord(playerResponse)?.playabilityStatus);
   if (status?.status !== 'UNPLAYABLE') return false;
 
   const errorScreen = asRecord(status.errorScreen);
@@ -309,11 +301,11 @@ export function isAntiAdblockPlayabilityError(playerResponse: unknown): boolean 
   const errorMsg = asRecord(errorScreen.playerErrorMessageRenderer);
   if (errorMsg?.playerCaptchaViewModel) return false;
 
-  const interstitial = asRecord(errorScreen.playerInterstitialRenderer);
-  const interstitialContent = asRecord(interstitial?.content);
-  const interstitialVm = asRecord(interstitialContent?.interstitialViewModel);
-  const interstitialDesc = asRecord(interstitialVm?.description);
-
+  const interstitialDesc = asRecord(
+    asRecord(
+      asRecord(asRecord(errorScreen.playerInterstitialRenderer)?.content)?.interstitialViewModel,
+    )?.description,
+  );
   const runs =
     asRecord(errorMsg?.subreason)?.runs ??
     interstitialDesc?.commandRuns ??

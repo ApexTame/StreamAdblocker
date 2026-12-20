@@ -40,6 +40,7 @@ function mountOverlay(player: HTMLElement) {
 
   return {
     attached: (target?: HTMLElement) => target === player && host.parentElement === player,
+    connected: () => host.isConnected && player.isConnected,
     update(start: number) {
       const elapsed = formatTime(Math.floor((performance.now() - start) / 1000));
       if (time && time.textContent !== elapsed) time.textContent = elapsed;
@@ -128,13 +129,17 @@ export function createAdShield({
     return id === fallbackId || current === id;
   }
 
-  function sync() {
+  function sync(relocate = false) {
     if (!activity || performance.now() > activity.expires || !matchesRoute(activity.id)) {
       clear();
       return;
     }
     if (!isEnabled()) {
       hideOverlay();
+      return;
+    }
+    if (!relocate && overlay?.connected()) {
+      overlay.update(activity.start);
       return;
     }
     const player = findActivePlayer();
@@ -150,13 +155,16 @@ export function createAdShield({
     overlay.update(activity.start);
   }
 
+  const relocate = () => sync(true);
+  const tick = () => sync(false);
+
   window.addEventListener('pagehide', clear);
-  window.addEventListener('popstate', sync);
-  document.addEventListener('fullscreenchange', sync);
+  window.addEventListener('popstate', relocate);
+  document.addEventListener('fullscreenchange', relocate);
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') sync();
+    if (document.visibilityState === 'visible') relocate();
   });
-  window.navigation?.addEventListener('currententrychange', sync);
+  window.navigation?.addEventListener('currententrychange', relocate);
 
   return {
     setEnabled(value: boolean) {
@@ -165,8 +173,8 @@ export function createAdShield({
       if (!value) {
         hideOverlay();
       } else if (activity) {
-        if (timer === undefined) timer = window.setInterval(sync, OVERLAY_TICK_MS);
-        sync();
+        if (timer === undefined) timer = window.setInterval(tick, OVERLAY_TICK_MS);
+        relocate();
       }
     },
     report(event: Activity) {
@@ -182,8 +190,8 @@ export function createAdShield({
         expires: now + ttlMs,
       };
       if (isEnabled()) {
-        if (timer === undefined) timer = window.setInterval(sync, OVERLAY_TICK_MS);
-        sync();
+        if (timer === undefined) timer = window.setInterval(tick, OVERLAY_TICK_MS);
+        sync(false);
       }
     },
     clear,

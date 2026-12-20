@@ -53,12 +53,10 @@ test('parseSettings preserves legacy storage and validates multi-platform flags'
       peacock: {
         vod: true,
         live: true,
-        indicator: false,
       },
       youtube: {
         video: true,
         banners: true,
-        indicator: false,
       },
     },
   );
@@ -105,12 +103,10 @@ test('parseSettings preserves legacy storage and validates multi-platform flags'
       peacock: {
         vod: true,
         live: false,
-        indicator: true,
       },
       youtube: {
         video: true,
         banners: false,
-        indicator: true,
       },
     },
   );

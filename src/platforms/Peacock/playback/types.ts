@@ -4,7 +4,6 @@ import type { BlockSource } from '../../../shared/types.ts';
 export interface PeacockRuntimeConfig {
   vod: boolean;
   live: boolean;
-  indicator: boolean;
 }
 
 export interface PeacockBlockEvent {

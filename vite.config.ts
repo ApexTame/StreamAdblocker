@@ -155,14 +155,8 @@ function extensionBuildPlugin(): Plugin {
           OVERLAY_HTML: JSON.stringify(overlayHtml),
           OVERLAY_CSS: JSON.stringify(overlayCss),
         }),
-        bundleIife('src/platforms/Peacock/content/page.ts', 'peacock-page.js', {
-          OVERLAY_HTML: JSON.stringify(overlayHtml),
-          OVERLAY_CSS: JSON.stringify(overlayCss),
-        }),
-        bundleIife('src/platforms/YouTube/content/page.ts', 'youtube-page.js', {
-          OVERLAY_HTML: JSON.stringify(overlayHtml),
-          OVERLAY_CSS: JSON.stringify(overlayCss),
-        }),
+        bundleIife('src/platforms/Peacock/content/page.ts', 'peacock-page.js'),
+        bundleIife('src/platforms/YouTube/content/page.ts', 'youtube-page.js'),
         bundleIife('src/background/background.ts', 'background.js'),
         bundleIife('src/platforms/Twitch/content/bridge.ts', 'bridge.js'),
         bundleIife('src/platforms/Kick/content/bridge.ts', 'kick-bridge.js'),

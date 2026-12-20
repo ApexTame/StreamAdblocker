@@ -1,7 +1,6 @@
 export interface YouTubeRuntimeConfig {
   video: boolean;
   banners: boolean;
-  indicator: boolean;
 }
 
 export interface YouTubeBlockEvent {

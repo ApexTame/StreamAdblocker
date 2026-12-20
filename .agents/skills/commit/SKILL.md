@@ -11,7 +11,7 @@ Follow the user's requested wording, format, and level of detail. Use the guidan
 
 ## Subject
 
-Use `<type>(<scope>): <change>` or `<type>: <change>`. Choose the type that describes the main purpose (`feat`, `fix`, `ref`, `docs`, `chore`, `perf`, `style`, `test`, `build`, or `ci`). When a change targets a specific streaming platform, use the platform name as the scope (`Twitch`, `Kick`, `Peacock` — e.g. `fix(Twitch): ...`, `feat(Kick): ...`, `fix(Peacock): ...`) instead of generic subsystem scopes like `playback`, `gql`, or `hls`. For shared or non-platform changes, use a short area scope (`popup`, `badge`, `overlay`, `background`, `build`, `release`, `docs`) or omit the scope when cross-cutting. Keep the subject brief and name the outcome.
+Use `<type>(<scope>): <change>` or `<type>: <change>`. Choose the type that describes the main purpose (`feat`, `fix`, `ref`, `docs`, `chore`, `perf`, `style`, `test`, `build`, or `ci`). When a change targets a specific streaming platform, use the platform name as the scope (`Twitch`, `Kick`, `Peacock`, `YouTube` — e.g. `fix(Twitch): ...`, `feat(Kick): ...`, `fix(Peacock): ...`, `feat(YouTube): ...`) instead of generic subsystem scopes like `playback`, `gql`, or `hls`. For shared or non-platform changes, use a short area scope (`popup`, `badge`, `overlay`, `background`, `build`, `release`, `docs`) or omit the scope when cross-cutting. Keep the subject brief and name the outcome.
 
 ## Body
 

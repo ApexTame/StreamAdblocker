@@ -181,7 +181,15 @@ function installTwitchPage(): void {
     onAdBlocked: reportAdBlocked,
   });
 
-  function observeGqlResponse(response: Response): Response {
+  const RELEVANT_GQL_RESPONSE_RE =
+    /ChannelShell|UseLive|VideoPlayer|PlaybackAccessToken|ChannelAvatar|ChannelRoot|UserProfile|subscriptionBenefit|profileImageURL/;
+
+  function shouldObserveGqlRequest(bodyText?: string): boolean {
+    return !bodyText || RELEVANT_GQL_RESPONSE_RE.test(bodyText);
+  }
+
+  function observeGqlResponse(response: Response, bodyText?: string): Response {
+    if (!shouldObserveGqlRequest(bodyText)) return response;
     void response
       .clone()
       .json()
@@ -218,7 +226,7 @@ function installTwitchPage(): void {
     if (!text) return observeGqlResponse(await nativeFetch(input, init));
 
     const rewritten = rewritePageTokenRequest(text, isBypassed);
-    if (!rewritten) return observeGqlResponse(await nativeFetch(input, init));
+    if (!rewritten) return observeGqlResponse(await nativeFetch(input, init), text);
 
     const activeChannel = channelFromUrl(location.href);
     for (const channel of rewritten.channels) {
@@ -230,7 +238,7 @@ function installTwitchPage(): void {
       input instanceof Request
         ? await nativeFetch(new Request(input, { ...init, headers, body: rewritten.body }))
         : await nativeFetch(input, { ...init, headers, body: rewritten.body });
-    return observeGqlResponse(response);
+    return observeGqlResponse(response, text);
   }
 
   window.fetch = async (input, init) => {
@@ -239,7 +247,7 @@ function installTwitchPage(): void {
       reportAdBlocked('csai');
       return new Response('', { status: 200 });
     }
-    if (URL.canParse(raw, location.href)) {
+    if (raw.includes('gql.twitch.tv') && URL.canParse(raw, location.href)) {
       const gqlResponse = await handleGqlFetch(new URL(raw, location.href), input, init);
       if (gqlResponse) return gqlResponse;
     }

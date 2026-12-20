@@ -56,14 +56,16 @@ export function TwitchView({
             : [...settings.whitelist, channel],
         });
       }}
-      indicatorId="indicator"
-      indicatorChecked={settings.indicator}
-      indicatorDisabled={!settings.stream}
-      indicatorDescription={
-        settings.stream ? 'Show notice on player during ads' : 'Enable video ads first'
-      }
-      onToggleIndicator={(indicator) => void onUpdate({ indicator })}
-      previewId="preview"
+      indicator={{
+        id: 'indicator',
+        checked: settings.indicator,
+        disabled: !settings.stream,
+        description: settings.stream
+          ? 'Show notice on player during ads'
+          : 'Enable video ads first',
+        previewId: 'preview',
+        onToggle: (indicator) => void onUpdate({ indicator }),
+      }}
       onReload={onReload}
       onBack={onBack}
     >

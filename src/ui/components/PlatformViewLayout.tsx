@@ -13,6 +13,16 @@ import { PlatformHeader } from './PlatformHeader.tsx';
 import { ReloadNotice } from './ReloadNotice.tsx';
 import { SettingRow } from './SettingRow.tsx';
 
+interface IndicatorControl {
+  id: string;
+  checked: boolean;
+  disabled: boolean;
+  description: string;
+  previewId: string;
+  livePreview?: boolean;
+  onToggle: (checked: boolean) => void;
+}
+
 interface PlatformViewLayoutProps {
   platform: PlatformInfo;
   settings: Settings;
@@ -24,15 +34,9 @@ interface PlatformViewLayoutProps {
   changed: boolean;
   cardLabel: string;
   idleLabel?: string;
-  livePreview?: boolean;
   whitelisted?: boolean;
   onToggleWhitelist?: (() => void) | undefined;
-  indicatorId: string;
-  indicatorChecked: boolean;
-  indicatorDisabled: boolean;
-  indicatorDescription: string;
-  onToggleIndicator: (checked: boolean) => void;
-  previewId: string;
+  indicator?: IndicatorControl;
   onReload: () => void;
   onBack: () => void;
   children: ReactNode;
@@ -49,28 +53,23 @@ export function PlatformViewLayout({
   changed,
   cardLabel,
   idleLabel,
-  livePreview = true,
   whitelisted = false,
   onToggleWhitelist,
-  indicatorId,
-  indicatorChecked,
-  indicatorDisabled,
-  indicatorDescription,
-  onToggleIndicator,
-  previewId,
+  indicator,
   onReload,
   onBack,
   children,
 }: PlatformViewLayoutProps) {
   const [preview, setPreview] = useState(false);
   const { channel, status } = tab ?? {};
+  const showingPreview = Boolean(indicator && preview);
 
   return (
     <main className="ta-popup">
       <PlatformHeader platform={platform} paused={!active} status={status} onBack={onBack} />
 
-      {preview ? (
-        <OverlayPreview live={livePreview} />
+      {showingPreview ? (
+        <OverlayPreview live={indicator?.livePreview ?? true} />
       ) : (
         <ChannelCard
           platformName={platform.name}
@@ -87,27 +86,31 @@ export function PlatformViewLayout({
 
       <Card label={cardLabel} heading="Protection">
         {children}
-        <SettingRow
-          icon={<Icon name="shield" />}
-          title="Adblocker notification"
-          description={indicatorDescription}
-        >
-          <Switch
-            id={indicatorId}
-            checked={indicatorChecked}
-            disabled={busy || indicatorDisabled}
-            onChange={onToggleIndicator}
-          />
-        </SettingRow>
-        <Button
-          id={previewId}
-          variant="row-accent"
-          aria-pressed={preview}
-          onClick={() => setPreview(!preview)}
-        >
-          <Icon name={preview ? 'previewOff' : 'preview'} size={15} />
-          {preview ? 'Close preview' : 'Preview notification'}
-        </Button>
+        {indicator && (
+          <>
+            <SettingRow
+              icon={<Icon name="shield" />}
+              title="Adblocker notification"
+              description={indicator.description}
+            >
+              <Switch
+                id={indicator.id}
+                checked={indicator.checked}
+                disabled={busy || indicator.disabled}
+                onChange={indicator.onToggle}
+              />
+            </SettingRow>
+            <Button
+              id={indicator.previewId}
+              variant="row-accent"
+              aria-pressed={preview}
+              onClick={() => setPreview(!preview)}
+            >
+              <Icon name={preview ? 'previewOff' : 'preview'} size={15} />
+              {preview ? 'Close preview' : 'Preview notification'}
+            </Button>
+          </>
+        )}
       </Card>
 
       <ReloadNotice

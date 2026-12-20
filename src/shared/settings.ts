@@ -15,13 +15,11 @@ export type KickSettings = {
 export type PeacockSettings = {
   vod: boolean;
   live: boolean;
-  indicator: boolean;
 };
 
 export type YouTubeSettings = {
   video: boolean;
   banners: boolean;
-  indicator: boolean;
 };
 
 export type Settings = {
@@ -54,13 +52,11 @@ const DEFAULT_KICK: KickSettings = {
 const DEFAULT_PEACOCK: PeacockSettings = {
   vod: true,
   live: true,
-  indicator: false,
 };
 
 const DEFAULT_YOUTUBE: YouTubeSettings = {
   video: true,
   banners: true,
-  indicator: false,
 };
 
 const defaults: Settings = {
@@ -158,11 +154,8 @@ function parsePeacockSettings(value: unknown): PeacockSettings | undefined {
   const candidate = value as Record<string, unknown>;
   const vod = candidate.vod ?? DEFAULT_PEACOCK.vod;
   const live = candidate.live ?? DEFAULT_PEACOCK.live;
-  const indicator = candidate.indicator ?? DEFAULT_PEACOCK.indicator;
-  if (typeof vod !== 'boolean' || typeof live !== 'boolean' || typeof indicator !== 'boolean') {
-    return;
-  }
-  return { vod, live, indicator };
+  if (typeof vod !== 'boolean' || typeof live !== 'boolean') return;
+  return { vod, live };
 }
 
 function parseYouTubeSettings(value: unknown): YouTubeSettings | undefined {
@@ -171,15 +164,8 @@ function parseYouTubeSettings(value: unknown): YouTubeSettings | undefined {
   const candidate = value as Record<string, unknown>;
   const video = candidate.video ?? DEFAULT_YOUTUBE.video;
   const banners = candidate.banners ?? DEFAULT_YOUTUBE.banners;
-  const indicator = candidate.indicator ?? DEFAULT_YOUTUBE.indicator;
-  if (
-    typeof video !== 'boolean' ||
-    typeof banners !== 'boolean' ||
-    typeof indicator !== 'boolean'
-  ) {
-    return;
-  }
-  return { video, banners, indicator };
+  if (typeof video !== 'boolean' || typeof banners !== 'boolean') return;
+  return { video, banners };
 }
 
 export function parseSettings(value: unknown): Settings | undefined {
@@ -236,8 +222,6 @@ export async function readPlatformTotals(): Promise<PlatformTotals> {
   return parsePlatformTotals(values[BLOCKED_BY_PLATFORM_KEY], values[TOTAL_BLOCKED_KEY]);
 }
 
-export async function writePlatformTotal(platform: PlatformId, count: number): Promise<void> {
-  const totals = await readPlatformTotals();
-  totals[platform] = Math.max(0, Math.floor(count));
+export async function writePlatformTotals(totals: PlatformTotals): Promise<void> {
   await api.storage.local.set({ [BLOCKED_BY_PLATFORM_KEY]: totals });
 }

@@ -57,14 +57,16 @@ export function KickView({
             : [...kick.whitelist, channel],
         });
       }}
-      indicatorId="kick-indicator"
-      indicatorChecked={kick.indicator}
-      indicatorDisabled={!videoEnabled}
-      indicatorDescription={
-        videoEnabled ? 'Show notice on player during ads' : 'Enable live or VOD ads first'
-      }
-      onToggleIndicator={(indicator) => void onUpdateKick({ indicator })}
-      previewId="kick-preview"
+      indicator={{
+        id: 'kick-indicator',
+        checked: kick.indicator,
+        disabled: !videoEnabled,
+        description: videoEnabled
+          ? 'Show notice on player during ads'
+          : 'Enable live or VOD ads first',
+        previewId: 'kick-preview',
+        onToggle: (indicator) => void onUpdateKick({ indicator }),
+      }}
       onReload={onReload}
       onBack={onBack}
     >

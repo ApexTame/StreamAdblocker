@@ -6,7 +6,7 @@ import {
   parseSettings,
   readPlatformTotals,
   readSettings,
-  writePlatformTotal,
+  writePlatformTotals,
   type Settings,
 } from '../shared/settings.ts';
 import type { ProtectionState, TabStatus } from '../shared/types.ts';
@@ -32,25 +32,26 @@ function sanitizeCount(raw: unknown): number {
   return typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, Math.floor(raw)) : 0;
 }
 
-async function syncScript(
-  existing: chrome.scripting.RegisteredContentScript[],
-  enabled: boolean,
-  definition: chrome.scripting.RegisteredContentScript,
-) {
-  if (existing.some((script) => script.id === definition.id) === enabled) return;
-  if (!enabled) {
-    await api.scripting.unregisterContentScripts({ ids: [definition.id] });
-    return;
-  }
-  await api.scripting.registerContentScripts([definition]);
-}
-
 async function apply(settings: Settings) {
-  const existing = await api.scripting.getRegisteredContentScripts();
+  const existingIds = new Set(
+    (await api.scripting.getRegisteredContentScripts()).map((script) => script.id),
+  );
+  const toRegister: chrome.scripting.RegisteredContentScript[] = [];
+  const toUnregister: string[] = [];
+
   for (const handler of PLATFORM_HANDLERS) {
     for (const { enabled, definition } of handler.scripts(settings)) {
-      await syncScript(existing, enabled, definition);
+      const registered = existingIds.has(definition.id);
+      if (enabled && !registered) toRegister.push(definition);
+      else if (!enabled && registered) toUnregister.push(definition.id);
     }
+  }
+
+  if (toUnregister.length > 0) {
+    await api.scripting.unregisterContentScripts({ ids: toUnregister });
+  }
+  if (toRegister.length > 0) {
+    await api.scripting.registerContentScripts(toRegister);
   }
 
   const twitchDisplay = settings.platforms.twitch && settings.display;
@@ -66,37 +67,65 @@ async function apply(settings: Settings) {
   });
 }
 
+let cachedSettings: Settings | undefined;
+async function getSettingsCached(): Promise<Settings> {
+  if (cachedSettings) return cachedSettings;
+  const loaded = await readSettings();
+  cachedSettings = loaded;
+  return loaded;
+}
+
 let pending = Promise.resolve();
 function refresh(settings?: Settings) {
   pending = pending
     .catch(() => {})
     .then(async () => {
-      const previous = await readSettings();
+      const previous = await getSettingsCached();
       try {
         const next = settings ?? previous;
         await apply(next);
         if (settings) {
+          cachedSettings = settings;
           await api.storage.local.set(settings);
         }
         await syncBadgesForSettings(next);
       } catch (error) {
-        if (settings) await apply(previous);
+        if (settings) {
+          cachedSettings = previous;
+          await apply(previous);
+        }
         throw error;
       }
     });
   return pending;
 }
 
+// Coalesce bursty per-tab ad block increments into a single storage.local write.
+const pendingDeltas = new Map<PlatformId, number>();
 let totalQueue = Promise.resolve();
+let totalFlushScheduled = false;
+
 function addTotalBlocked(platform: PlatformId, delta: number) {
   if (!Number.isInteger(delta) || delta <= 0) return;
   const clamped = Math.min(delta, 50);
-  totalQueue = totalQueue
-    .catch(() => {})
-    .then(async () => {
-      const totals = await readPlatformTotals();
-      await writePlatformTotal(platform, totals[platform] + clamped);
-    });
+  pendingDeltas.set(platform, (pendingDeltas.get(platform) ?? 0) + clamped);
+  if (totalFlushScheduled) return;
+  totalFlushScheduled = true;
+  queueMicrotask(() => {
+    totalFlushScheduled = false;
+    const batch = [...pendingDeltas.entries()];
+    pendingDeltas.clear();
+    if (batch.length === 0) return;
+    totalQueue = totalQueue
+      .catch(() => {})
+      .then(async () => {
+        const totals = await readPlatformTotals();
+        for (const [id, count] of batch) {
+          totals[id] = Math.max(0, Math.floor(totals[id] + count));
+        }
+        await writePlatformTotals(totals);
+      });
+  });
 }
 
 async function syncBadgesForSettings(settings: Settings) {
@@ -173,7 +202,7 @@ function bumpBadgeGen(tabId: number): number {
 async function tabStatus(tabId: number): Promise<TabStatus> {
   const gen = bumpBadgeGen(tabId);
   const [settings, tab, totals] = await Promise.all([
-    readSettings(),
+    getSettingsCached(),
     api.tabs.get(tabId),
     readPlatformTotals(),
   ]);
@@ -250,6 +279,14 @@ async function syncActivatedTabBadge(tabId: number): Promise<void> {
   }
 }
 
+api.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'local') return;
+  const keys = Object.keys(changes);
+  if (keys.some((key) => key !== 'blockedByPlatform' && key !== 'totalBlocked')) {
+    cachedSettings = undefined;
+  }
+});
+
 api.runtime.onInstalled.addListener(() => {
   void refresh();
 });
@@ -308,7 +345,7 @@ api.runtime.onMessage.addListener((message, sender, reply) => {
     tabRouteKeys.set(tabId, `${platform}:${channel ?? ''}`);
     const gen = bumpBadgeGen(tabId);
     if (!subscribed) addTotalBlocked(platform, delta);
-    void readSettings().then((settings) => {
+    void getSettingsCached().then((settings) => {
       if (tabBadgeGen.get(tabId) !== gen) return;
       const effectiveState = resolveProtectionState(
         platform,

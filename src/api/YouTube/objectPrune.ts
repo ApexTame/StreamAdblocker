@@ -13,6 +13,12 @@ export interface PruneRule {
   readonly matchValue?: (value: unknown) => boolean;
 }
 
+export interface CompiledPruneRule {
+  readonly paths: readonly (readonly string[])[];
+  readonly anyRequiredPaths: readonly (readonly string[])[];
+  readonly matchValue: ((value: unknown) => boolean) | undefined;
+}
+
 export interface ObjectPruneResult {
   changed: boolean;
   prunedCount: number;
@@ -33,6 +39,16 @@ function countRemovedValue(value: unknown): number {
   return value !== undefined && value !== null && value !== false ? 1 : 0;
 }
 
+function childValues(node: unknown, segment: string): unknown[] | undefined {
+  if (segment === '[]' || segment === '[-]') return Array.isArray(node) ? node : undefined;
+  if (segment === '{}') return isRecord(node) ? Object.values(node) : undefined;
+  if (segment === '*') {
+    if (Array.isArray(node)) return node;
+    if (isRecord(node)) return Object.values(node);
+  }
+  return undefined;
+}
+
 function hasPathSegments(
   node: unknown,
   segments: readonly string[],
@@ -41,35 +57,16 @@ function hasPathSegments(
   depth = 0,
 ): boolean {
   if (depth > MAX_DEPTH || node === null || node === undefined) return false;
-  if (index >= segments.length) {
-    return matchValue ? matchValue(node) : true;
-  }
+  if (index >= segments.length) return matchValue ? matchValue(node) : true;
 
   const segment = segments[index];
   if (!segment) return false;
 
-  if (segment === '[]' || segment === '[-]') {
-    if (!Array.isArray(node)) return false;
-    return node.some((item) => hasPathSegments(item, segments, index + 1, matchValue, depth + 1));
-  }
-
-  if (segment === '{}') {
-    if (!isRecord(node)) return false;
-    return Object.values(node).some((val) =>
-      hasPathSegments(val, segments, index + 1, matchValue, depth + 1),
+  const children = childValues(node, segment);
+  if (children) {
+    return children.some((child) =>
+      hasPathSegments(child, segments, index + 1, matchValue, depth + 1),
     );
-  }
-
-  if (segment === '*') {
-    if (Array.isArray(node)) {
-      return node.some((item) => hasPathSegments(item, segments, index + 1, matchValue, depth + 1));
-    }
-    if (isRecord(node)) {
-      return Object.values(node).some((val) =>
-        hasPathSegments(val, segments, index + 1, matchValue, depth + 1),
-      );
-    }
-    return false;
   }
 
   if (!isRecord(node) || !(segment in node)) return false;
@@ -113,35 +110,12 @@ function pruneSegments(
     return removed;
   }
 
-  if (segment === '[]') {
-    if (!Array.isArray(node) || isLeaf) return 0;
-    let removed = 0;
-    for (const item of node) {
-      removed += pruneSegments(item, segments, index + 1, matchValue, depth + 1);
-    }
-    return removed;
-  }
-
-  if (segment === '{}') {
-    if (!isRecord(node) || isLeaf) return 0;
-    let removed = 0;
-    for (const value of Object.values(node)) {
-      removed += pruneSegments(value, segments, index + 1, matchValue, depth + 1);
-    }
-    return removed;
-  }
-
-  if (segment === '*') {
+  const children = childValues(node, segment);
+  if (children) {
     if (isLeaf) return 0;
     let removed = 0;
-    if (Array.isArray(node)) {
-      for (const item of node) {
-        removed += pruneSegments(item, segments, index + 1, matchValue, depth + 1);
-      }
-    } else if (isRecord(node)) {
-      for (const value of Object.values(node)) {
-        removed += pruneSegments(value, segments, index + 1, matchValue, depth + 1);
-      }
+    for (const child of children) {
+      removed += pruneSegments(child, segments, index + 1, matchValue, depth + 1);
     }
     return removed;
   }
@@ -160,12 +134,25 @@ function pruneSegments(
   return pruneSegments(node[segment], segments, index + 1, matchValue, depth + 1);
 }
 
+export function compilePruneRules(rules: readonly PruneRule[]): readonly CompiledPruneRule[] {
+  return rules.map((rule) => ({
+    paths: rule.paths.map(splitPath).filter((segments) => segments.length > 0),
+    anyRequiredPaths: (rule.anyRequiredPaths ?? [])
+      .map(splitPath)
+      .filter((segments) => segments.length > 0),
+    matchValue: rule.matchValue,
+  }));
+}
+
 export function hasObjectPath(root: unknown, path: string): boolean {
   const segments = splitPath(path);
   return segments.length > 0 && hasPathSegments(root, segments, 0);
 }
 
-export function pruneObjectPaths(root: unknown, rules: readonly PruneRule[]): ObjectPruneResult {
+export function pruneCompiledRules(
+  root: unknown,
+  rules: readonly CompiledPruneRule[],
+): ObjectPruneResult {
   if (root === null || typeof root !== 'object') {
     return { changed: false, prunedCount: 0 };
   }
@@ -173,19 +160,19 @@ export function pruneObjectPaths(root: unknown, rules: readonly PruneRule[]): Ob
   let prunedCount = 0;
   for (const rule of rules) {
     if (
-      rule.anyRequiredPaths &&
       rule.anyRequiredPaths.length > 0 &&
-      !rule.anyRequiredPaths.some((req) => hasObjectPath(root, req))
+      !rule.anyRequiredPaths.some((req) => hasPathSegments(root, req, 0))
     ) {
       continue;
     }
-
-    for (const path of rule.paths) {
-      const segments = splitPath(path);
-      if (segments.length === 0) continue;
+    for (const segments of rule.paths) {
       prunedCount += pruneSegments(root, segments, 0, rule.matchValue);
     }
   }
 
   return { changed: prunedCount > 0, prunedCount };
+}
+
+export function pruneObjectPaths(root: unknown, rules: readonly PruneRule[]): ObjectPruneResult {
+  return pruneCompiledRules(root, compilePruneRules(rules));
 }

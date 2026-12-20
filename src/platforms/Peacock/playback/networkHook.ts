@@ -16,6 +16,10 @@ import {
 
 const EMPTY_VMAP =
   '<?xml version="1.0" encoding="UTF-8"?><vmap:VMAP xmlns:vmap="http://www.iab.net/videosuite/vmap" version="1.0"/>';
+const PEACOCK_RELEVANT_URL_RE =
+  /playouts\/|browser-config\.json|nbcuni\.com|ssai\.peacocktv\.com|\/dai\/|fwmrm\.net|doubleclick\.net|imasdk\.googleapis\.com/i;
+const textDecoder = new TextDecoder();
+const textEncoder = new TextEncoder();
 
 interface NetworkHookContext {
   getConfig: () => PeacockRuntimeConfig;
@@ -48,7 +52,7 @@ function adResponseSpec(kind: PeacockAdEndpointKind): {
 function decodeXhrText(raw: unknown, responseType: XMLHttpRequestResponseType): string | undefined {
   if (typeof raw === 'string') return raw;
   if (responseType === 'arraybuffer' && raw instanceof ArrayBuffer) {
-    return new TextDecoder().decode(raw);
+    return textDecoder.decode(raw);
   }
   if (responseType === 'json' && raw !== null && typeof raw === 'object') {
     try {
@@ -62,7 +66,7 @@ function decodeXhrText(raw: unknown, responseType: XMLHttpRequestResponseType): 
 
 function encodeXhrValue(text: string, responseType: XMLHttpRequestResponseType): unknown {
   if (responseType === 'arraybuffer') {
-    return new TextEncoder().encode(text).buffer;
+    return textEncoder.encode(text).buffer;
   }
   if (responseType === 'json') {
     try {
@@ -81,7 +85,7 @@ function installSyntheticXhr(
 ): void {
   const makeResponse = () => {
     if (xhr.responseType === 'arraybuffer') {
-      return new TextEncoder().encode(spec.body).buffer;
+      return textEncoder.encode(spec.body).buffer;
     }
     if (xhr.responseType === 'json') {
       return null;
@@ -114,6 +118,7 @@ export function installPeacockNetworkHook(ctx: NetworkHookContext): void {
 
   window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = getRequestUrl(input);
+    if (!PEACOCK_RELEVANT_URL_RE.test(url)) return nativeFetch(input, init);
     const config = ctx.getConfig();
 
     const adKind = classifyPeacockAdUrl(url);
@@ -190,6 +195,7 @@ export function installPeacockNetworkHook(ctx: NetworkHookContext): void {
 
   XMLHttpRequest.prototype.send = function (body?: Document | XMLHttpRequestBodyInit | null) {
     const url = xhrUrls.get(this) ?? '';
+    if (!PEACOCK_RELEVANT_URL_RE.test(url)) return nativeSend.call(this, body);
     const config = ctx.getConfig();
 
     const adKind = classifyPeacockAdUrl(url);

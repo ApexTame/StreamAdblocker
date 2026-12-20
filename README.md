@@ -1,27 +1,29 @@
 # Stream Adblocker
 
-Block video, banner, and overlay ads on **Twitch**, **Kick**, and **Peacock** directly in your browser — no proxies, no accounts, and no tracking.
+Block video, Shorts, banner, and overlay ads on **Twitch**, **Kick**, **Peacock**, and **YouTube** directly in your browser — **100% zero-proxy**, no accounts, and no tracking.
 
 ## Supported Platforms
 
-- **Twitch** — Blocks live pre-rolls, mid-rolls, VOD ads, banners, and overlays while keeping streams in HD.
+- **Twitch** — Blocks live pre-rolls, mid-rolls, VOD ads, banners, and overlays while keeping streams in low-latency HD.
 - **Kick** — Blocks live ads, VOD ads, end-of-stream ads, and page banners.
 - **Peacock** — Blocks pre-rolls, mid-rolls, pause ads, and live channel ad breaks.
+- **YouTube** — Dynamically prunes pre-rolls, mid-rolls, Shorts ads, sponsored feed cards, mastheads, and companion banners while preserving watch history.
 
 ## Features
 
+- **Zero-proxy & lightweight** — Every request stays directly between your browser and the streaming platform; no remote servers, external filter fetches, or background polling loops.
 - Toggle each platform and individual filter options on or off from the popup.
-- Whitelist favorite Twitch or Kick channels anytime.
+- Whitelist favorite Twitch or Kick channels anytime (with automatic Twitch subscriber bypass).
 - Per-tab blocked ad counter on the toolbar icon and separate totals per platform.
 - Optional floating notice on the video player when ads are blocked (off by default).
-- All settings and counts stay locally in your browser.
+- All settings and counts stay locally in your browser (`chrome.storage.local`).
 
 ## Install
 
 - **Chrome / Helium / Chromium (120+):** Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and choose `dist/chromium`.
 - **Firefox (142+):** Open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on**, and select `release/stream-adblocker-firefox-mv3.zip`.
 
-Refresh any open Twitch, Kick, or Peacock tabs after installing.
+Refresh any open Twitch, Kick, Peacock, or YouTube tabs after installing.
 
 ## Build from Source
 
@@ -38,4 +40,4 @@ npm run build
 - `release/stream-adblocker-firefox-mv3.zip` (Firefox Add-ons)
 - `release/stream-adblocker-source.zip` (Firefox AMO source review)
 
-Run `npm run check` to lint, typecheck, test, and build all packages.
+Run `npm run check` to lint, format-check, typecheck, run knip, run unit tests, and build all packages.

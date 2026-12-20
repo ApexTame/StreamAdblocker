@@ -46,15 +46,6 @@ export function PeacockView({
       changed={changed}
       cardLabel="Peacock protection options"
       idleLabel="No active video"
-      livePreview={false}
-      indicatorId="peacock-indicator"
-      indicatorChecked={peacock.indicator}
-      indicatorDisabled={!active}
-      indicatorDescription={
-        active ? 'Show notice on player during ads' : 'Enable Shows & Movies or Live ads first'
-      }
-      onToggleIndicator={(indicator) => void onUpdatePeacock({ indicator })}
-      previewId="peacock-preview"
       onReload={onReload}
       onBack={onBack}
     >

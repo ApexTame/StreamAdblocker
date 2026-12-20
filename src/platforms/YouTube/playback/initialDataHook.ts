@@ -1,4 +1,5 @@
 import {
+  hasYouTubeAdMarkers,
   pruneYouTubeDynamicObject,
   pruneYouTubeFeedPayload,
   pruneYouTubePlayerPayload,
@@ -8,6 +9,7 @@ import type { YouTubeHookContext, YouTubeRecoveryMode } from './types.ts';
 
 const nativeFnToString = Function.prototype.toString;
 const noop = (): undefined => undefined;
+const abnormalityFnCache = new WeakMap<object, boolean>();
 
 // Wraps built-ins via Proxy so function .name, .length, and native-looking toString() remain intact.
 export function proxyApply<T extends (...args: never[]) => unknown>(
@@ -47,11 +49,16 @@ function trapWindowProperty(
 
 function isAbnormalityCallback(fn: unknown): boolean {
   if (typeof fn !== 'function') return false;
+  const cached = abnormalityFnCache.get(fn);
+  if (cached !== undefined) return cached;
+  let matched = false;
   try {
-    return nativeFnToString.call(fn).includes('onAbnormalityDetected');
+    matched = nativeFnToString.call(fn).includes('onAbnormalityDetected');
   } catch {
-    return false;
+    // Non-callable or revoked proxy; leave matched false.
   }
+  abnormalityFnCache.set(fn, matched);
+  return matched;
 }
 
 // Neutralizes YouTube's async onAbnormalityDetected check (which swaps the visible player to
@@ -82,8 +89,7 @@ function applyRecoveryTags(value: unknown, mode: YouTubeRecoveryMode): void {
   const root = asRecord(value);
   if (!root || !('playbackContext' in root) || !('context' in root)) return;
 
-  const context = asRecord(root.context);
-  const client = asRecord(context?.client);
+  const client = asRecord(asRecord(root.context)?.client);
   if (client) {
     if (
       mode === 'channel' &&
@@ -97,8 +103,7 @@ function applyRecoveryTags(value: unknown, mode: YouTubeRecoveryMode): void {
     }
   }
 
-  const playbackContext = asRecord(root.playbackContext);
-  const contentContext = asRecord(playbackContext?.contentPlaybackContext);
+  const contentContext = asRecord(asRecord(root.playbackContext)?.contentPlaybackContext);
   if (contentContext && typeof contentContext.referer === 'string') {
     contentContext.referer = contentContext.referer.replace(/(?:#reloadxhr)?$/, '#reloadxhr');
   }
@@ -110,6 +115,9 @@ export function installYouTubeJsonParseHook(realm: Window, ctx: YouTubeHookConte
 
   realmGlobal.JSON.parse = proxyApply(nativeParse, (target, thisArg, args) => {
     const parsed = Reflect.apply(target, thisArg, args);
+    const raw = args[0];
+    if (typeof raw === 'string' && !hasYouTubeAdMarkers(raw)) return parsed;
+
     const outcome = pruneYouTubeDynamicObject(parsed, ctx.getConfig());
     if (outcome.source) {
       ctx.onBlocked({

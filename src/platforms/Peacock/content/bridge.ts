@@ -55,7 +55,6 @@ const settingsWatcher = createSettingsWatcher((settings) => {
       peacockAdblockerSettings: {
         vod: active && settings.peacock.vod,
         live: active && settings.peacock.live,
-        indicator: active && settings.peacock.indicator,
       },
     },
     location.origin,

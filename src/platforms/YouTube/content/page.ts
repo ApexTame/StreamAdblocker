@@ -1,4 +1,3 @@
-import { createAdShield } from '../../../shared/overlay.ts';
 import type { Activity } from '../../../shared/types.ts';
 import { youtubeIdFromUrl } from '../channel.ts';
 import { installYouTubeInitialDataHook } from '../playback/initialDataHook.ts';
@@ -16,7 +15,6 @@ const CONFIG_CACHE_KEY = 'ta_youtube_settings_cache';
 const DEFAULT_CONFIG: YouTubeRuntimeConfig = {
   video: true,
   banners: true,
-  indicator: false,
 };
 
 function readCachedConfig(): YouTubeRuntimeConfig {
@@ -27,8 +25,6 @@ function readCachedConfig(): YouTubeRuntimeConfig {
     return {
       video: typeof parsed.video === 'boolean' ? parsed.video : DEFAULT_CONFIG.video,
       banners: typeof parsed.banners === 'boolean' ? parsed.banners : DEFAULT_CONFIG.banners,
-      indicator:
-        typeof parsed.indicator === 'boolean' ? parsed.indicator : DEFAULT_CONFIG.indicator,
     };
   } catch {
     return { ...DEFAULT_CONFIG };
@@ -44,25 +40,21 @@ function writeCachedConfig(config: YouTubeRuntimeConfig): void {
 }
 
 function installYouTubePage(): void {
-  let runtimeConfig: YouTubeRuntimeConfig = readCachedConfig();
-  let recoveryMode: YouTubeRecoveryMode | undefined;
-  const shield = createAdShield({
-    currentId: () => youtubeIdFromUrl(location.href),
-    fallbackId: 'youtube',
-  });
-  shield.setEnabled(runtimeConfig.indicator);
-
-  let lastReportedKey = '';
-  let lastReportedAt = 0;
+  const state = {
+    config: readCachedConfig(),
+    recoveryMode: undefined as YouTubeRecoveryMode | undefined,
+    lastReportedKey: '',
+    lastReportedAt: 0,
+  };
 
   function reportBlocked(event: YouTubeBlockEvent): void {
     const id = youtubeIdFromUrl(location.href) ?? 'youtube';
     const key = `${id}:${event.source}`;
     const now = performance.now();
     // Deduplicate simultaneous player JSON prune + ad-request blocks for the same video load.
-    if (key === lastReportedKey && now - lastReportedAt < 2_500) return;
-    lastReportedKey = key;
-    lastReportedAt = now;
+    if (key === state.lastReportedKey && now - state.lastReportedAt < 2_500) return;
+    state.lastReportedKey = key;
+    state.lastReportedAt = now;
 
     const activity: Activity = {
       id,
@@ -70,16 +62,15 @@ function installYouTubePage(): void {
       source: event.source,
       ...(event.quality ? { quality: event.quality } : {}),
     };
-    if (event.source === 'video') shield.report(activity);
     window.postMessage({ youtubeAdblockerActivity: activity }, location.origin);
   }
 
   const hookContext = {
-    getConfig: () => runtimeConfig,
+    getConfig: () => state.config,
     onBlocked: reportBlocked,
-    getRecoveryMode: () => recoveryMode,
+    getRecoveryMode: () => state.recoveryMode,
     setRecoveryMode: (mode: YouTubeRecoveryMode | undefined) => {
-      recoveryMode = mode;
+      state.recoveryMode = mode;
     },
   };
 
@@ -90,13 +81,11 @@ function installYouTubePage(): void {
   function applyIncomingSettings(raw: unknown): void {
     if (typeof raw !== 'object' || raw === null) return;
     const next = raw as Partial<YouTubeRuntimeConfig>;
-    runtimeConfig = {
-      video: typeof next.video === 'boolean' ? next.video : runtimeConfig.video,
-      banners: typeof next.banners === 'boolean' ? next.banners : runtimeConfig.banners,
-      indicator: typeof next.indicator === 'boolean' ? next.indicator : runtimeConfig.indicator,
+    state.config = {
+      video: typeof next.video === 'boolean' ? next.video : state.config.video,
+      banners: typeof next.banners === 'boolean' ? next.banners : state.config.banners,
     };
-    writeCachedConfig(runtimeConfig);
-    shield.setEnabled(runtimeConfig.indicator);
+    writeCachedConfig(state.config);
   }
 
   window.addEventListener('message', (event) => {
@@ -106,10 +95,7 @@ function installYouTubePage(): void {
     }
   });
 
-  window.addEventListener('pagehide', () => {
-    stopShield();
-    shield.clear();
-  });
+  window.addEventListener('pagehide', stopShield);
   window.postMessage({ youtubeAdblockerGetSettings: true }, location.origin);
 }
 

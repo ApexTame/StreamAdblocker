@@ -46,15 +46,6 @@ export function YouTubeView({
       changed={changed}
       cardLabel="YouTube protection options"
       idleLabel="No active video"
-      livePreview={false}
-      indicatorId="youtube-indicator"
-      indicatorChecked={youtube.indicator}
-      indicatorDisabled={!youtube.video}
-      indicatorDescription={
-        youtube.video ? 'Show notice on player during ads' : 'Enable video ads first'
-      }
-      onToggleIndicator={(indicator) => void onUpdateYouTube({ indicator })}
-      previewId="youtube-preview"
       onReload={onReload}
       onBack={onBack}
     >

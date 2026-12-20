@@ -8,6 +8,7 @@ import {
 } from '../src/api/YouTube/endpoints.ts';
 import { hasObjectPath, pruneObjectPaths } from '../src/api/YouTube/objectPrune.ts';
 import {
+  hasYouTubeAdMarkers,
   isAntiAdblockPlayabilityError,
   pruneYouTubeDynamicObject,
   pruneYouTubeFeedPayload,
@@ -303,6 +304,10 @@ test('rewriteYouTubeJsonText handles XSSI prefixes and respects video vs banners
   }>;
   assert.equal('adPlacements' in parsed[0]!.playerResponse, false);
   assert.equal(parsed[0]!.response.contents.length, 1);
+
+  assert.equal(hasYouTubeAdMarkers('{"videoDetails":{"videoId":"abc12345678"}}'), false);
+  assert.equal(hasYouTubeAdMarkers('{"adPlacements":[{"id":1}]}'), true);
+  assert.equal(hasYouTubeAdMarkers('{"tiny":1}'), false);
 
   assert.equal(
     rewriteYouTubeJsonText(raw, 'https://www.youtube.com/youtubei/v1/get_watch', {
