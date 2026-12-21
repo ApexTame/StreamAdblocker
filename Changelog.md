@@ -1,5 +1,9 @@
 # December 20, 2026
 
+- Added: YouTube support — dynamically blocks pre-rolls, mid-rolls, Shorts ads, sponsored feed cards, mastheads, and companion banners directly in your browser without proxies.
+- Improved: Faster Twitch HD backup failover during ad breaks, single-pass Kick component scanning, lighter filtering and overlay updates, and batched background counter writes.
+- Removed: Unused in-player Adblocker notification option on Peacock for a smaller, lighter page script.
+- Fixed: Saved per-platform blocked ad totals now load properly in Chromium.
 - Fixed: Prevented Twitch live streams from buffering before and during ad breaks by keeping live playback undisturbed during transitions, tightening backup failover, and tolerating brief CDN edge lag.
 
 # December 19, 2026
