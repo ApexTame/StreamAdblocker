@@ -60,9 +60,7 @@ export function TwitchView({
         id: 'indicator',
         checked: settings.indicator,
         disabled: !settings.stream,
-        description: settings.stream
-          ? 'Show notice on player during ads'
-          : 'Enable video ads first',
+        description: settings.stream ? 'Badge on player during ads' : 'Enable video ads first',
         previewId: 'preview',
         onToggle: (indicator) => void onUpdate({ indicator }),
       }}
@@ -84,7 +82,7 @@ export function TwitchView({
       <SettingRow
         icon={<Icon name="display" />}
         title="Display ads"
-        description="Banners, skins & overlays"
+        description="Banners & overlays"
       >
         <Switch
           id="display"

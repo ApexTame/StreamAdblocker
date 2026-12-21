@@ -61,20 +61,14 @@ export function KickView({
         id: 'kick-indicator',
         checked: kick.indicator,
         disabled: !videoEnabled,
-        description: videoEnabled
-          ? 'Show notice on player during ads'
-          : 'Enable live or VOD ads first',
+        description: videoEnabled ? 'Badge on player during ads' : 'Enable live or VOD ads first',
         previewId: 'kick-preview',
         onToggle: (indicator) => void onUpdateKick({ indicator }),
       }}
       onReload={onReload}
       onBack={onBack}
     >
-      <SettingRow
-        icon={<Icon name="stream" />}
-        title="Live ads"
-        description="Pre-rolls & scheduled breaks"
-      >
+      <SettingRow icon={<Icon name="stream" />} title="Live ads" description="Pre-rolls & breaks">
         <Switch
           id="kick-live"
           checked={kick.live}
@@ -82,11 +76,7 @@ export function KickView({
           onChange={(live) => void onUpdateKick({ live })}
         />
       </SettingRow>
-      <SettingRow
-        icon={<Icon name="vod" />}
-        title="VOD ads"
-        description="Video ads in past broadcasts"
-      >
+      <SettingRow icon={<Icon name="vod" />} title="VOD ads" description="Past broadcasts">
         <Switch
           id="kick-vod"
           checked={kick.vod}
@@ -97,7 +87,7 @@ export function KickView({
       <SettingRow
         icon={<Icon name="endStream" />}
         title="End-of-stream ads"
-        description="Ad player shown when a stream ends"
+        description="Post-stream ad player"
       >
         <Switch
           id="kick-end-stream"
@@ -106,11 +96,7 @@ export function KickView({
           onChange={(endStream) => void onUpdateKick({ endStream })}
         />
       </SettingRow>
-      <SettingRow
-        icon={<Icon name="display" />}
-        title="Banner ads"
-        description="Display banners on Kick"
-      >
+      <SettingRow icon={<Icon name="display" />} title="Banner ads" description="Page banners">
         <Switch
           id="kick-banners"
           checked={kick.banners}

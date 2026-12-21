@@ -52,7 +52,7 @@ export function YouTubeView({
       <SettingRow
         icon={<Icon name="stream" />}
         title="Video ads"
-        description="Pre-rolls, mid-rolls & Shorts ads"
+        description="Pre-rolls, mid-rolls & Shorts"
       >
         <Switch
           id="youtube-video"
@@ -64,7 +64,7 @@ export function YouTubeView({
       <SettingRow
         icon={<Icon name="display" />}
         title="Page & feed ads"
-        description="Sponsored cards, masthead & banners"
+        description="Feed cards, masthead & banners"
       >
         <Switch
           id="youtube-banners"

@@ -1,15 +1,19 @@
 import { getPlatformInfo, PLATFORMS, type PlatformId } from '../../../shared/platforms.ts';
-import type { Settings } from '../../../shared/settings.ts';
+import type { PlatformTotals, Settings } from '../../../shared/settings.ts';
+import { HeroStatsCard } from '../../components/HeroStatsCard.tsx';
 import { PlatformCard } from '../../components/PlatformCard.tsx';
 import { ReloadNotice } from '../../components/ReloadNotice.tsx';
 import { BrandMark } from '../../elements/BrandMark.tsx';
 import { Button } from '../../elements/Button.tsx';
 import { Icon } from '../../elements/Icon.tsx';
+import type { ActiveTab } from '../usePopupState.ts';
 
 const GITHUB_URL = 'https://github.com/ApexTame/StreamAdblocker';
 
 interface PlatformsHomeProps {
   settings: Settings;
+  totals: PlatformTotals;
+  tab?: ActiveTab | undefined;
   canReload: boolean;
   changedPlatform?: PlatformId | undefined;
   busy: boolean;
@@ -22,6 +26,8 @@ interface PlatformsHomeProps {
 
 export function PlatformsHome({
   settings,
+  totals,
+  tab,
   canReload,
   changedPlatform,
   busy,
@@ -31,12 +37,14 @@ export function PlatformsHome({
   onOpenChangelog,
   onReload,
 }: PlatformsHomeProps) {
+  const enabledCount = PLATFORMS.filter((platform) => settings.platforms[platform.id]).length;
+
   return (
     <main className="ta-popup ta-home">
       <header className="ta-header">
         <div className="ta-header-title">
           <BrandMark />
-          <h1>Platforms</h1>
+          <h1>Stream Adblocker</h1>
         </div>
         <div className="ta-home-actions">
           <Button
@@ -60,17 +68,30 @@ export function PlatformsHome({
         </div>
       </header>
 
-      <section className="ta-platform-list" aria-label="Platforms">
-        {PLATFORMS.map((platform) => (
-          <PlatformCard
-            key={platform.id}
-            platform={platform}
-            enabled={settings.platforms[platform.id]}
-            disabled={busy}
-            onToggle={(enabled) => onTogglePlatform(platform.id, enabled)}
-            onOpen={() => onOpenPlatform(platform.id)}
-          />
-        ))}
+      <HeroStatsCard
+        totals={totals}
+        enabledCount={enabledCount}
+        totalPlatforms={PLATFORMS.length}
+        tab={tab}
+        tabEnabled={Boolean(tab && settings.platforms[tab.platform])}
+        onOpenPlatform={onOpenPlatform}
+      />
+
+      <section className="ta-section" aria-label="Platforms">
+        <p className="ta-section-heading">Platforms</p>
+        <div className="ta-platform-list">
+          {PLATFORMS.map((platform) => (
+            <PlatformCard
+              key={platform.id}
+              platform={platform}
+              enabled={settings.platforms[platform.id]}
+              totalBlocked={totals[platform.id]}
+              disabled={busy}
+              onToggle={(enabled) => onTogglePlatform(platform.id, enabled)}
+              onOpen={() => onOpenPlatform(platform.id)}
+            />
+          ))}
+        </div>
       </section>
 
       <ReloadNotice

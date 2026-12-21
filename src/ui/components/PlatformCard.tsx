@@ -1,17 +1,39 @@
-import type { PlatformInfo } from '../../shared/platforms.ts';
+import { formatStatCount } from '../../shared/format.ts';
+import type { PlatformId, PlatformInfo } from '../../shared/platforms.ts';
 import { Icon } from '../elements/Icon.tsx';
 import { PlatformIcon } from '../elements/PlatformIcon.tsx';
 import { Switch } from '../elements/Switch.tsx';
 
+const PLATFORM_SUBTITLES: Record<PlatformId, string> = {
+  twitch: 'Live, VOD & display',
+  kick: 'Live, VOD & banners',
+  peacock: 'Shows, Movies & Live',
+  youtube: 'Video, Shorts & feed',
+};
+
 interface PlatformCardProps {
   platform: PlatformInfo;
   enabled: boolean;
+  totalBlocked: number;
   disabled?: boolean | undefined;
   onToggle: (enabled: boolean) => void;
   onOpen: () => void;
 }
 
-export function PlatformCard({ platform, enabled, disabled, onToggle, onOpen }: PlatformCardProps) {
+export function PlatformCard({
+  platform,
+  enabled,
+  totalBlocked,
+  disabled,
+  onToggle,
+  onOpen,
+}: PlatformCardProps) {
+  const subtitle = !enabled
+    ? 'Off'
+    : totalBlocked > 0
+      ? `${formatStatCount(totalBlocked)} blocked`
+      : PLATFORM_SUBTITLES[platform.id];
+
   return (
     <div className="ta-platform-card" data-enabled={enabled}>
       <button
@@ -22,12 +44,15 @@ export function PlatformCard({ platform, enabled, disabled, onToggle, onOpen }: 
         onClick={onOpen}
       >
         <span className="ta-platform-icon">
-          <PlatformIcon id={platform.id} active={enabled} size={22} />
+          <PlatformIcon id={platform.id} active={enabled} size={20} />
         </span>
-        <span className="ta-platform-name">{platform.name}</span>
+        <span className="ta-platform-copy">
+          <span className="ta-platform-name">{platform.name}</span>
+          <span className="ta-platform-sub">{subtitle}</span>
+        </span>
         {enabled && (
           <span className="ta-platform-chevron" aria-hidden="true">
-            <Icon name="chevronRight" size={15} />
+            <Icon name="chevronRight" size={14} />
           </span>
         )}
       </button>

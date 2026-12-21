@@ -6,16 +6,16 @@ import { Card } from '../elements/Card.tsx';
 import { Icon } from '../elements/Icon.tsx';
 
 const sourceLabels: Record<BlockSource, string> = {
-  backup: 'HD Backup',
-  archive: 'Archive HD',
-  blank: 'Blocking ad',
-  csai: 'Blocking ad',
-  embed: 'Ad prevented',
-  live: 'Live blocked',
-  vod: 'VOD blocked',
-  endStream: 'Ad blocked',
-  banners: 'Banner blocked',
-  video: 'Ad blocked',
+  backup: 'HD backup',
+  archive: 'Archive',
+  blank: 'Blocked',
+  csai: 'Blocked',
+  embed: 'Blocked',
+  live: 'Blocked',
+  vod: 'Blocked',
+  endStream: 'Blocked',
+  banners: 'Blocked',
+  video: 'Blocked',
 };
 
 interface ChannelCardProps {
@@ -47,15 +47,15 @@ export function ChannelCard({
   const chip = subscribed
     ? { state: 'subscribed', label: 'Subscribed' }
     : whitelisted
-      ? { state: 'whitelisted', label: 'Whitelisted' }
+      ? { state: 'whitelisted', label: 'Allowed' }
       : status?.adPlaying
         ? { state: 'alert', label: 'Ad playing' }
         : status?.state === 'off'
-          ? { state: 'off', label: 'Video off' }
+          ? { state: 'off', label: 'Off' }
           : status?.state === 'blocking'
             ? {
                 state: 'blocking',
-                label: status.source ? sourceLabels[status.source] : 'Blocking ads',
+                label: status.source ? sourceLabels[status.source] : 'Blocked',
               }
             : undefined;
 

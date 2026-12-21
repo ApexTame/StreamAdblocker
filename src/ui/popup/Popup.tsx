@@ -107,6 +107,8 @@ export function Popup() {
   return (
     <PlatformsHome
       settings={settings}
+      totals={totals}
+      tab={tab}
       canReload={Boolean(changedPlatform && tab?.platform === changedPlatform)}
       changedPlatform={changedPlatform}
       busy={busy}

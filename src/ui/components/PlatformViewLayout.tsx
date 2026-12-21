@@ -65,7 +65,7 @@ export function PlatformViewLayout({
   const showingPreview = Boolean(indicator && preview);
 
   return (
-    <main className="ta-popup">
+    <main className="ta-popup" data-platform={platform.id}>
       <PlatformHeader platform={platform} paused={!active} status={status} onBack={onBack} />
 
       {showingPreview ? (

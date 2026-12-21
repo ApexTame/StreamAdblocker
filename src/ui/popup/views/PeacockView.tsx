@@ -64,7 +64,7 @@ export function PeacockView({
       <SettingRow
         icon={<Icon name="stream" />}
         title="Live & Sports"
-        description="Pre-rolls & ads on live channels"
+        description="Live channel breaks"
       >
         <Switch
           id="peacock-live"
