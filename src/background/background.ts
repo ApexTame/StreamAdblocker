@@ -1,4 +1,5 @@
 import { extractKickChannelProfile, fetchKickChannel } from '../api/Kick/channel.ts';
+import { cleanYouTubeTabTitle, fetchYouTubeOembedProfile } from '../api/YouTube/profile.ts';
 import { api } from '../shared/api.ts';
 import { setBounded } from '../shared/bounded.ts';
 import type { PlatformId } from '../shared/platforms.ts';
@@ -193,6 +194,35 @@ async function fetchKickFallbackProfile(
   return task;
 }
 
+const YOUTUBE_PROFILE_TTL_MS = 10 * 60_000;
+const youtubeProfileCache = new Map<string, { displayName?: string; fetchedAt: number }>();
+const youtubeProfilePending = new Map<string, Promise<{ displayName?: string } | undefined>>();
+
+async function fetchYouTubeFallbackProfile(
+  videoId: string,
+): Promise<{ displayName?: string } | undefined> {
+  const cached = youtubeProfileCache.get(videoId);
+  if (cached && Date.now() - cached.fetchedAt < YOUTUBE_PROFILE_TTL_MS) return cached;
+
+  const inflight = youtubeProfilePending.get(videoId);
+  if (inflight) return inflight;
+
+  const task = fetchYouTubeOembedProfile(fetch, videoId, AbortSignal.timeout(2_500))
+    .then((extracted) => {
+      if (!extracted?.displayName) return undefined;
+      const entry = { displayName: extracted.displayName, fetchedAt: Date.now() };
+      setBounded(youtubeProfileCache, videoId, entry, 64, videoId);
+      return entry;
+    })
+    .catch(() => undefined)
+    .finally(() => {
+      youtubeProfilePending.delete(videoId);
+    });
+
+  youtubeProfilePending.set(videoId, task);
+  return task;
+}
+
 function bumpBadgeGen(tabId: number): number {
   const next = (tabBadgeGen.get(tabId) ?? 0) + 1;
   tabBadgeGen.set(tabId, next);
@@ -246,6 +276,17 @@ async function tabStatus(tabId: number): Promise<TabStatus> {
       fallback.displayName.length <= handler.maxNameLength
     ) {
       displayName = fallback.displayName;
+    }
+  }
+
+  // Fallback for YouTube tabs opened before extension reload or before DOM hydration so
+  // the popup shows the creator/video name instead of the raw 11-character video ID.
+  if (platform === 'youtube' && channel && !displayName) {
+    const fallback = await fetchYouTubeFallbackProfile(channel);
+    if (fallback?.displayName && fallback.displayName.length <= handler.maxNameLength) {
+      displayName = fallback.displayName;
+    } else {
+      displayName = cleanYouTubeTabTitle(tab.title, handler.maxNameLength);
     }
   }
 

@@ -8,6 +8,11 @@ import {
 } from '../src/api/YouTube/endpoints.ts';
 import { hasObjectPath, pruneObjectPaths } from '../src/api/YouTube/objectPrune.ts';
 import {
+  cleanYouTubeTabTitle,
+  extractYouTubePlayerProfile,
+  fetchYouTubeOembedProfile,
+} from '../src/api/YouTube/profile.ts';
+import {
   hasYouTubeAdMarkers,
   isAntiAdblockPlayabilityError,
   pruneYouTubeDynamicObject,
@@ -316,4 +321,34 @@ test('rewriteYouTubeJsonText handles XSSI prefixes and respects video vs banners
     }),
     undefined,
   );
+});
+
+test('YouTube profile helpers extract creator names from player payloads, oEmbed, and long tab titles', async () => {
+  assert.deepEqual(
+    extractYouTubePlayerProfile({
+      videoDetails: { videoId: 'EPAAAM9i6ug', author: 'Flix n Feels' },
+    }),
+    { id: 'EPAAAM9i6ug', displayName: 'Flix n Feels' },
+  );
+  assert.deepEqual(
+    extractYouTubePlayerProfile([
+      { playerResponse: { videoDetails: { videoId: 'dQw4w9WgXcQ', author: 'Rick Astley' } } },
+    ]),
+    { id: 'dQw4w9WgXcQ', displayName: 'Rick Astley' },
+  );
+
+  const longTitle =
+    '(2) The Amazing Spider-Man (2012) | First Time Watching | The Spider-Man Nobody Talks About Enough 🕷️ - YouTube';
+  const cleaned = cleanYouTubeTabTitle(longTitle);
+  assert.ok(cleaned);
+  assert.ok(cleaned.length <= 100);
+  assert.ok(cleaned.startsWith('The Amazing Spider-Man (2012)'));
+  assert.equal(cleanYouTubeTabTitle('YouTube'), undefined);
+
+  const oembed = await fetchYouTubeOembedProfile(async (input) => {
+    const url = String(input);
+    assert.ok(url.startsWith('https://www.youtube.com/oembed?'));
+    return new Response(JSON.stringify({ author_name: 'Flix n Feels' }), { status: 200 });
+  }, 'EPAAAM9i6ug');
+  assert.deepEqual(oembed, { displayName: 'Flix n Feels' });
 });

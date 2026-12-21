@@ -1,3 +1,4 @@
+import { extractYouTubePlayerProfile } from '../../../api/YouTube/profile.ts';
 import {
   hasYouTubeAdMarkers,
   pruneYouTubeDynamicObject,
@@ -116,6 +117,12 @@ export function installYouTubeJsonParseHook(realm: Window, ctx: YouTubeHookConte
   realmGlobal.JSON.parse = proxyApply(nativeParse, (target, thisArg, args) => {
     const parsed = Reflect.apply(target, thisArg, args);
     const raw = args[0];
+    if (typeof raw === 'string' && raw.includes('"videoDetails"')) {
+      const profile = extractYouTubePlayerProfile(parsed);
+      if (profile?.displayName) {
+        ctx.onProfile?.({ id: profile.id, displayName: profile.displayName });
+      }
+    }
     if (typeof raw === 'string' && !hasYouTubeAdMarkers(raw)) return parsed;
 
     const outcome = pruneYouTubeDynamicObject(parsed, ctx.getConfig());
@@ -146,6 +153,10 @@ export function installYouTubeInitialDataHook(
   realm: Window = window,
 ): void {
   const cleanPlayer = (value: unknown): unknown => {
+    const profile = extractYouTubePlayerProfile(value);
+    if (profile?.displayName) {
+      ctx.onProfile?.({ id: profile.id, displayName: profile.displayName });
+    }
     const config = ctx.getConfig();
     if (!config.video || !value || typeof value !== 'object') return value;
     const { changed } = pruneYouTubePlayerPayload(value);

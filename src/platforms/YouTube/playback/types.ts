@@ -13,6 +13,7 @@ export type YouTubeRecoveryMode = 'channel' | 'oaeb' | 'eafg';
 export interface YouTubeHookContext {
   getConfig: () => YouTubeRuntimeConfig;
   onBlocked: (event: YouTubeBlockEvent) => void;
+  onProfile?: (profile: { id: string; displayName: string }) => void;
   getRecoveryMode: () => YouTubeRecoveryMode | undefined;
   setRecoveryMode: (mode: YouTubeRecoveryMode | undefined) => void;
 }

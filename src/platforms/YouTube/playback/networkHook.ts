@@ -1,4 +1,5 @@
 import { classifyYouTubeRequest, type YouTubeRequestKind } from '../../../api/YouTube/endpoints.ts';
+import { extractYouTubePlayerProfile } from '../../../api/YouTube/profile.ts';
 import { pruneYouTubeDynamicObject, rewriteYouTubeJsonText } from '../../../api/YouTube/prune.ts';
 import {
   installYouTubeJsonParseHook,
@@ -134,6 +135,10 @@ function installResponseJsonHook(realm: Window, ctx: YouTubeHookContext): void {
         ? thisArg.url
         : '';
     return promise.then((parsed: unknown) => {
+      const profile = extractYouTubePlayerProfile(parsed);
+      if (profile?.displayName) {
+        ctx.onProfile?.({ id: profile.id, displayName: profile.displayName });
+      }
       const outcome = pruneYouTubeDynamicObject(
         parsed,
         ctx.getConfig(),

@@ -1,4 +1,6 @@
+import { cleanYouTubeTabTitle } from '../../../api/YouTube/profile.ts';
 import { api } from '../../../shared/api.ts';
+import { setBounded } from '../../../shared/bounded.ts';
 import {
   createIdleTimer,
   createSettingsWatcher,
@@ -15,6 +17,26 @@ interface YouTubeTabStats {
   blocked: number;
 }
 
+const OWNER_NAME_SELECTORS = [
+  'ytd-watch-metadata #owner ytd-channel-name a',
+  'ytd-video-owner-renderer #channel-name a',
+  '#owner #channel-name a',
+  '#upload-info #channel-name a',
+  'ytd-reel-player-header-renderer #channel-name a',
+  'ytd-watch-metadata ytd-channel-name yt-formatted-string',
+  'ytd-channel-name a',
+];
+
+const OWNER_AVATAR_SELECTORS = [
+  'ytd-watch-metadata #owner #avatar img',
+  'ytd-video-owner-renderer #avatar img',
+  '#owner #avatar img',
+  'ytd-video-owner-renderer img',
+  'ytd-reel-player-header-renderer img',
+  '#channel-header-container img#img',
+  'yt-decorated-avatar-view-model img',
+];
+
 const fresh = (channel?: string): YouTubeTabStats => ({
   channel,
   state: 'ready',
@@ -23,6 +45,7 @@ const fresh = (channel?: string): YouTubeTabStats => ({
 });
 
 let stats: YouTubeTabStats = fresh(youtubeIdFromUrl(location.href));
+const knownAuthors = new Map<string, string>();
 
 const reportBadge = (delta = 0) =>
   reportTabBadge({ blocked: stats.blocked, delta, state: stats.state });
@@ -72,6 +95,21 @@ window.addEventListener('message', (event) => {
     return;
   }
 
+  const profile = event.data.youtubeAdblockerProfile;
+  if (
+    profile &&
+    typeof profile === 'object' &&
+    typeof profile.id === 'string' &&
+    /^[a-zA-Z0-9_-]{6,32}$/.test(profile.id) &&
+    typeof profile.displayName === 'string'
+  ) {
+    const trimmed = profile.displayName.trim();
+    if (trimmed && trimmed.length <= 100) {
+      setBounded(knownAuthors, profile.id, trimmed, 64, stats.channel);
+    }
+    return;
+  }
+
   const activity = event.data.youtubeAdblockerActivity;
   if (!isActivity(activity)) return;
   syncVideo();
@@ -91,34 +129,38 @@ window.addEventListener('message', (event) => {
   }
 });
 
-function readYouTubeDisplayName(): string | undefined {
-  const ownerLink = document.querySelector<HTMLElement>(
-    '#owner #channel-name a, #upload-info #channel-name a, ytd-reel-player-header-renderer #channel-name a, ytd-channel-name a',
-  );
-  const ownerText = ownerLink?.textContent?.trim();
-  if (ownerText && ownerText.length <= 100) return ownerText;
+function readYouTubeDisplayName(id: string): string | undefined {
+  const cached = knownAuthors.get(id);
+  if (cached) return cached;
 
-  const rawTitle = document.title
-    .replace(/^\(\d+\)\s*/, '')
-    .replace(/\s*[-|–]\s*YouTube\s*$/i, '')
-    .trim();
-  return rawTitle && rawTitle.toLowerCase() !== 'youtube' && rawTitle.length <= 100
-    ? rawTitle
-    : undefined;
+  for (const selector of OWNER_NAME_SELECTORS) {
+    for (const el of document.querySelectorAll<HTMLElement>(selector)) {
+      const text = el.textContent?.trim();
+      if (text && text.length <= 100) return text;
+    }
+  }
+
+  const microdata = document
+    .querySelector<HTMLLinkElement>('span[itemprop="author"] link[itemprop="name"]')
+    ?.getAttribute('content')
+    ?.trim();
+  if (microdata && microdata.length <= 100) return microdata;
+
+  return cleanYouTubeTabTitle(document.title);
 }
 
 function readYouTubeAvatar(): string | undefined {
-  for (const img of document.querySelectorAll<HTMLImageElement>(
-    '#owner #avatar img, ytd-video-owner-renderer img, #channel-header-container img#img, yt-decorated-avatar-view-model img',
-  )) {
-    if (img.src && isTrustedYouTubeAvatarUrl(img.src)) return img.src;
+  for (const selector of OWNER_AVATAR_SELECTORS) {
+    for (const img of document.querySelectorAll<HTMLImageElement>(selector)) {
+      if (img.src && isTrustedYouTubeAvatarUrl(img.src)) return img.src;
+    }
   }
   return undefined;
 }
 
 function readYouTubeChannelInfo(id?: string): { avatar?: string; displayName?: string } {
   if (!id) return {};
-  const displayName = readYouTubeDisplayName();
+  const displayName = readYouTubeDisplayName(id);
   const avatar = readYouTubeAvatar();
   return {
     ...(avatar ? { avatar } : {}),

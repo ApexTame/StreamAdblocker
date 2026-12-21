@@ -68,6 +68,9 @@ function installYouTubePage(): void {
   const hookContext = {
     getConfig: () => state.config,
     onBlocked: reportBlocked,
+    onProfile: (profile: { id: string; displayName: string }) => {
+      window.postMessage({ youtubeAdblockerProfile: profile }, location.origin);
+    },
     getRecoveryMode: () => state.recoveryMode,
     setRecoveryMode: (mode: YouTubeRecoveryMode | undefined) => {
       state.recoveryMode = mode;
