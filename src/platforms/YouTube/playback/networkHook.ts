@@ -125,8 +125,8 @@ function installResponseJsonHook(realm: Window, ctx: YouTubeHookContext): void {
   const nativeResponseJson = realmGlobal.Response?.prototype?.json;
   if (typeof nativeResponseJson !== 'function') return;
 
-  // Mirrors uBlock Origin Lite's Response.prototype.json hook so cached, cloned, or
-  // newly-renamed YouTube endpoints are pruned dynamically when parsed via response.json().
+  // Hook Response.prototype.json so cached, cloned, or newly-renamed YouTube endpoints
+  // are pruned dynamically when parsed via response.json().
   realmGlobal.Response.prototype.json = proxyApply(nativeResponseJson, (target, thisArg, args) => {
     const promise = Reflect.apply(target, thisArg, args);
     const responseUrl =
@@ -226,7 +226,7 @@ function inspectAppendedNode(node: unknown, ctx: YouTubeHookContext): void {
 }
 
 // Guards against YouTube creating a hidden about:blank/same-origin iframe to grab unpatched
-// fetch/XHR/JSON.parse/Response built-ins (inspired by uAssets trusted-prevent-dom-bypass).
+// fetch/XHR/JSON.parse/Response built-ins.
 function installIframeBypassGuard(ctx: YouTubeHookContext): void {
   Node.prototype.appendChild = proxyApply(Node.prototype.appendChild, (target, thisArg, args) => {
     const result = Reflect.apply(target, thisArg, args);

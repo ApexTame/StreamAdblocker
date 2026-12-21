@@ -71,7 +71,7 @@ test('YouTube endpoint classifiers separate player, Shorts, feed, and ad-only en
   assert.equal(isYouTubeAdRequestUrl('https://www.youtube.com/api/stats/watchtime?ns=yt'), false);
 });
 
-test('pruneObjectPaths supports uBOL-style dot, [], [-], {}, *, requiredPaths, and matchValue', () => {
+test('pruneObjectPaths supports dot, [], [-], {}, *, requiredPaths, and matchValue', () => {
   const payload = {
     marker: true,
     items: [

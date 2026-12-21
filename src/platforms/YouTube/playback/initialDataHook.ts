@@ -83,8 +83,8 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-// Applies uAssets' bounded client fallback tags to outbound /youtubei/v1/player payloads only
-// when recovery mode is active after an anti-adblock UNPLAYABLE response.
+// Applies bounded client fallback tags to outbound /youtubei/v1/player payloads only
+// when recovery mode is active after an anti-adblock UNPLAYABLE response or stall.
 function applyRecoveryTags(value: unknown, mode: YouTubeRecoveryMode): void {
   const root = asRecord(value);
   if (!root || !('playbackContext' in root) || !('context' in root)) return;

@@ -1,4 +1,4 @@
-// Declarative path-based object pruner inspired by uBlock Origin Lite's object-prune scriptlet.
+// Declarative path-based object pruner for YouTube JSON payloads.
 // Path grammar supports dot-separated keys plus:
 //   - "[]"  traverse every element of an array
 //   - "[-]" remove array elements where the remaining sub-path matches (and passes matchValue)

@@ -1,8 +1,8 @@
 import { isYouTubeFeedApiUrl, isYouTubePlayerApiUrl, isYouTubeShortsApiUrl } from './endpoints.ts';
 import { compilePruneRules, type ObjectPruneResult, pruneCompiledRules } from './objectPrune.ts';
 
-// Declarative YouTube prune rules modeled after uBlock Origin Lite's json-prune/object-prune filters.
-// Intentionally preserves adBreakHeartbeatParams (uAssets leaves it intact to avoid player integrity checks).
+// Declarative YouTube player prune rules; intentionally preserves adBreakHeartbeatParams
+// because removing it can trip YouTube's player integrity checks.
 const PLAYER_PRUNE_RULES = compilePruneRules([
   {
     anyRequiredPaths: [
