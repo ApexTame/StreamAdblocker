@@ -1,55 +1,21 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
-  <defs>
-    <linearGradient id="rim" x1="16" y1="8" x2="112" y2="122" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#c9a7ff" />
-      <stop offset="0.42" stop-color="#9146ff" />
-      <stop offset="1" stop-color="#581c87" />
-    </linearGradient>
-    <linearGradient id="coreLeft" x1="22" y1="16" x2="64" y2="112" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#191625" />
-      <stop offset="0.55" stop-color="#0d0c13" />
-      <stop offset="1" stop-color="#060609" />
-    </linearGradient>
-    <linearGradient id="coreRight" x1="64" y1="16" x2="106" y2="112" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#110f1a" />
-      <stop offset="0.55" stop-color="#08080c" />
-      <stop offset="1" stop-color="#030305" />
-    </linearGradient>
-    <radialGradient id="topAura" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(64 26) rotate(90) scale(58 54)">
-      <stop offset="0" stop-color="#9146ff" stop-opacity="0.34" />
-      <stop offset="1" stop-color="#9146ff" stop-opacity="0" />
-    </radialGradient>
-    <linearGradient id="play" x1="50" y1="38" x2="88" y2="86" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#ffffff" />
-      <stop offset="1" stop-color="#ede2ff" />
-    </linearGradient>
-  </defs>
+  <mask id="shield" maskUnits="userSpaceOnUse" x="0" y="0" width="128" height="128">
+    <path
+      d="M64 11L109 25V62C109 90 91 108 64 118C37 108 19 90 19 62V25Z"
+      fill="#ffffff"
+      stroke="#ffffff"
+      stroke-width="14"
+      stroke-linejoin="round"
+    />
+  </mask>
 
-  <!-- Outer sculpted violet armor shield -->
-  <path
-    fill="url(#rim)"
-    d="M64 6L111.5 21.8C114 22.7 115.6 25 115.6 27.6V59.2C115.6 90.4 94.3 112.1 66.5 121.4C64.9 122 63.1 122 61.5 121.4C33.7 112.1 12.4 90.4 12.4 59.2V27.6C12.4 25 14 22.7 16.5 21.8L64 6Z"
-  />
+  <g mask="url(#shield)" stroke-linejoin="round">
+    <rect width="128" height="128" fill="#f0353f" />
+    <!-- Folded shadow: the skip symbol swept down and to the right. -->
+    <path d="M38 41L68 61L178 171L148 191L38 81Z" fill="#b91f2f" stroke="#b91f2f" stroke-width="12" />
+    <path d="M88 42L198 152V190L88 80Z" fill="#b91f2f" stroke="#b91f2f" stroke-width="14" />
+  </g>
 
-  <!-- Inner obsidian faceted core -->
-  <path
-    fill="url(#coreLeft)"
-    d="M64 15.5V112.2C63.6 112.2 63.1 112.1 62.7 112C39 103.8 21.6 85.4 21.6 59V31.7L64 15.5Z"
-  />
-  <path
-    fill="url(#coreRight)"
-    d="M64 15.5L106.4 31.7V59C106.4 85.4 89 103.8 65.3 112C64.9 112.1 64.4 112.2 64 112.2V15.5Z"
-  />
-
-  <!-- Soft seamless ambient violet glow from crest -->
-  <path
-    fill="url(#topAura)"
-    d="M64 15.5L106.4 31.7V59C106.4 85.4 89 103.8 65.3 112C64.4 112.2 63.6 112.2 62.7 112C39 103.8 21.6 85.4 21.6 59V31.7L64 15.5Z"
-  />
-
-  <!-- Crisp center Play emblem (optically centered) -->
-  <path
-    fill="url(#play)"
-    d="M54 41.2C51 39.4 47.2 41.6 47.2 45.1V79.9C47.2 83.4 51 85.6 54 83.8L84.9 66.4C88 64.6 88 60.4 84.9 58.6L54 41.2Z"
-  />
+  <path d="M38 41L68 61L38 81Z" fill="#ffffff" stroke="#ffffff" stroke-width="12" stroke-linejoin="round" />
+  <path d="M88 42V80" stroke="#ffffff" stroke-width="14" stroke-linecap="round" />
 </svg>
