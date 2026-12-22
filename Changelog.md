@@ -1,3 +1,7 @@
+# December 23, 2026
+
+- Improved: Less background work while scrolling YouTube and during busy Kick chats.
+
 # December 22, 2026
 
 - Improved: Smoother YouTube on long videos, with far less work when you move the mouse, seek, or scroll.

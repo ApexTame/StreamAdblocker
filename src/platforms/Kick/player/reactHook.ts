@@ -39,6 +39,9 @@ interface Subscriber {
 }
 
 const MIN_SCAN_INTERVAL_MS = 200;
+// New chat messages never mount ad components, so they only trigger an occasional safety scan.
+const CHAT_SCAN_INTERVAL_MS = 1_000;
+const CHAT_MESSAGES_SELECTOR = '#chatroom-messages';
 const rootKeyCache = new WeakMap<Document, string>();
 const watchers = new WeakMap<Document, ReturnType<typeof createDocumentWatcher>>();
 
@@ -77,6 +80,7 @@ function createDocumentWatcher(doc: Document) {
   let frame = 0;
   let timer = 0;
   let lastScanAt = 0;
+  let chatScanPending = false;
 
   const cancel = () => {
     if (frame) {
@@ -87,12 +91,14 @@ function createDocumentWatcher(doc: Document) {
       window.clearTimeout(timer);
       timer = 0;
     }
+    chatScanPending = false;
   };
 
   // Traverse the React fiber tree once per scan and fan out to all active subscribers.
   const scan = () => {
     frame = 0;
     timer = 0;
+    chatScanPending = false;
     lastScanAt = performance.now();
     const active = [...subscribers];
     if (!active.length) return;
@@ -114,9 +120,13 @@ function createDocumentWatcher(doc: Document) {
     }
   };
 
-  const schedule = (immediate = false) => {
-    if (!subscribers.size || frame || timer) return;
-    const remaining = immediate ? 0 : MIN_SCAN_INTERVAL_MS - (performance.now() - lastScanAt);
+  const schedule = (interval = MIN_SCAN_INTERVAL_MS) => {
+    if (!subscribers.size) return;
+    const chatOnly = interval === CHAT_SCAN_INTERVAL_MS;
+    if (chatScanPending && !chatOnly) cancel();
+    if (frame || timer) return;
+    chatScanPending = chatOnly;
+    const remaining = interval - (performance.now() - lastScanAt);
     if (remaining > 8) {
       timer = window.setTimeout(scan, Math.ceil(remaining));
     } else if (doc.hidden) {
@@ -127,12 +137,18 @@ function createDocumentWatcher(doc: Document) {
   };
 
   const observer = new MutationObserver((records) => {
+    let chatChanged = false;
     for (const record of records) {
       const target = record.target instanceof Element ? record.target : record.target.parentElement;
+      if (target?.closest(CHAT_MESSAGES_SELECTOR)) {
+        chatChanged = true;
+        continue;
+      }
       if (target?.closest(`[${OVERLAY_ATTR}]`)) continue;
       schedule();
       return;
     }
+    if (chatChanged) schedule(CHAT_SCAN_INTERVAL_MS);
   });
   observer.observe(doc, {
     childList: true,
@@ -144,7 +160,7 @@ function createDocumentWatcher(doc: Document) {
   return {
     subscribe(sub: Subscriber): () => void {
       subscribers.add(sub);
-      schedule(true);
+      schedule(0);
       return () => {
         subscribers.delete(sub);
         if (subscribers.size) return;

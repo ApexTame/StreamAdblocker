@@ -32,6 +32,6 @@ describe('parseChangelog', () => {
     const markdown = readFileSync('Changelog.md', 'utf8');
     const blocks = parseChangelog(markdown);
     assert.ok(blocks.length >= 2);
-    assert.deepEqual(blocks[0], { kind: 'heading', level: 1, text: 'December 22, 2026' });
+    assert.deepEqual(blocks[0], { kind: 'heading', level: 1, text: 'December 23, 2026' });
   });
 });

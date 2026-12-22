@@ -19,6 +19,7 @@ const PLAYER_VISIBLE_SELECTORS = [
 const RECOVERY_MODES: readonly YouTubeRecoveryMode[] = ['channel', 'oaeb', 'eafg'];
 const COALESCE_DELAY_MS = 180;
 const SSAP_CHECK_INTERVAL_MS = 600;
+const ENFORCEMENT_SEARCH_INTERVAL_MS = 1_000;
 const RELOAD_COOLDOWN_MS = 1_500;
 const STALL_TRIGGER_MS = 3_000;
 
@@ -37,6 +38,8 @@ interface ShieldState {
   flexy: Element | null;
   errorScreen: HTMLElement | null;
   domChanged: boolean;
+  enforcementSearchDue: boolean;
+  lastEnforcementSearchAt: number;
   savedMuted: boolean | undefined;
   handledEnforcement: boolean;
   recoveryVideoId: string;
@@ -54,6 +57,8 @@ function createShieldState(): ShieldState {
     flexy: null,
     errorScreen: null,
     domChanged: true,
+    enforcementSearchDue: true,
+    lastEnforcementSearchAt: Number.NEGATIVE_INFINITY,
     savedMuted: undefined,
     handledEnforcement: false,
     recoveryVideoId: '',
@@ -174,11 +179,18 @@ function isUrgentMutation(records: readonly MutationRecord[], state: ShieldState
       continue;
     }
     for (const node of record.addedNodes) {
-      if (!(node instanceof HTMLElement)) continue;
+      if (node.nodeType !== Node.ELEMENT_NODE) continue;
+      const { localName } = node as Element;
       if (
-        node.tagName === 'YTD-ENFORCEMENT-MESSAGE-VIEW-MODEL' ||
-        node.tagName === 'YT-PLAYABILITY-ERROR-SUPPORTED-RENDERERS' ||
-        node.classList.contains('ytp-error')
+        localName === 'ytd-enforcement-message-view-model' ||
+        localName === 'tp-yt-paper-dialog'
+      ) {
+        state.lastEnforcementSearchAt = Number.NEGATIVE_INFINITY;
+        return true;
+      }
+      if (
+        localName === 'yt-playability-error-supported-renderers' ||
+        (localName === 'div' && (node as Element).className.includes('ytp-error'))
       ) {
         return true;
       }
@@ -187,7 +199,13 @@ function isUrgentMutation(records: readonly MutationRecord[], state: ShieldState
   return false;
 }
 
+// Searching all of a long YouTube page is slow, so unrelated DOM changes share one search per
+// second. Dialogs and enforcement elements themselves always trigger one at once.
 function dismissEnforcement(state: ShieldState): void {
+  const now = performance.now();
+  if (now - state.lastEnforcementSearchAt < ENFORCEMENT_SEARCH_INTERVAL_MS) return;
+  state.lastEnforcementSearchAt = now;
+  state.enforcementSearchDue = false;
   const enforcement = document.querySelector('ytd-enforcement-message-view-model');
   if (!enforcement) {
     state.handledEnforcement = false;
@@ -379,7 +397,7 @@ function restoreMute(video: HTMLVideoElement | null, state: ShieldState): void {
 // Returns true when an ad or recovery is in progress and needs a follow-up check.
 function inspectPlayer(state: ShieldState, ctx: YouTubeHookContext): boolean {
   const config = ctx.getConfig();
-  if (config.banners && state.domChanged) dismissEnforcement(state);
+  if (config.banners && state.enforcementSearchDue) dismissEnforcement(state);
   state.domChanged = false;
   if (!config.video) return false;
 
@@ -428,7 +446,8 @@ export function startYouTubePlayerShield(ctx: YouTubeHookContext): () => void {
 
   const run = (): void => {
     trackPlayerElements(state, observer);
-    if (inspectPlayer(state, ctx)) schedule();
+    const needsFollowUp = inspectPlayer(state, ctx);
+    if (needsFollowUp || (state.enforcementSearchDue && ctx.getConfig().banners)) schedule();
   };
 
   const runSoon = (): void => {
@@ -442,7 +461,10 @@ export function startYouTubePlayerShield(ctx: YouTubeHookContext): () => void {
   };
 
   const observer = new MutationObserver((records) => {
-    if (records.some((record) => record.type === 'childList')) state.domChanged = true;
+    if (records.some((record) => record.type === 'childList')) {
+      state.domChanged = true;
+      state.enforcementSearchDue = true;
+    }
     const newPlayer = document.getElementById('movie_player') !== state.player;
     if (newPlayer || isUrgentMutation(records, state)) runSoon();
     else schedule();

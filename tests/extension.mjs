@@ -846,6 +846,40 @@ try {
   assert.equal(kickPlayback.video_player.ima_sdk.initiate_sdk, false);
   assert.equal(kickPlayback.playback_url.imasdk, '');
 
+  // Chat messages rescan Kick's React tree at most once a second; page changes stay prompt.
+  const kickScans = await kickPage.evaluate(async () => {
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const chat = document.createElement('div');
+    chat.id = 'chatroom-messages';
+    document.body.append(chat);
+    let scans = 0;
+    const root = { sibling: null, memoizedProps: null, type: null, stateNode: null };
+    Object.defineProperty(root, 'child', {
+      get() {
+        scans += 1;
+        return null;
+      },
+    });
+    document['__reactContainer$test'] = { stateNode: { current: root } };
+    await wait(400);
+    scans = 0;
+    for (let i = 0; i < 40; i++) {
+      chat.append(document.createElement('p'));
+      await wait(25);
+    }
+    const chatScans = scans;
+    scans = 0;
+    chat.append(document.createElement('p'));
+    document.body.append(document.createElement('p'));
+    await wait(300);
+    const pageScans = scans;
+    delete document['__reactContainer$test'];
+    chat.remove();
+    return { chatScans, pageScans };
+  });
+  assert.ok(kickScans.chatScans >= 1 && kickScans.chatScans <= 2, JSON.stringify(kickScans));
+  assert.equal(kickScans.pageScans, 1);
+
   const kickTabId = await worker.evaluate(async () => {
     const tabs = await chrome.tabs.query({ url: 'https://kick.com/*' });
     return tabs[0]?.id;
@@ -1187,6 +1221,20 @@ try {
     await wait(900);
     const mutedAfterSsap = video.muted;
     skip.remove();
+
+    const addEnforcement = (wrapper) => {
+      const element = document.createElement(wrapper);
+      element.append(document.createElement('ytd-enforcement-message-view-model'));
+      document.body.append(element);
+    };
+    const hasEnforcement = () =>
+      document.querySelector('ytd-enforcement-message-view-model') !== null;
+    addEnforcement('tp-yt-paper-dialog');
+    await wait(30);
+    const dialogLeft = hasEnforcement();
+    addEnforcement('section');
+    await wait(1_400);
+    const nestedLeft = hasEnforcement();
     return {
       hoverInspections,
       clicksBeforeAd,
@@ -1194,6 +1242,8 @@ try {
       mutedAfterAd,
       ssapPosition,
       mutedAfterSsap,
+      dialogLeft,
+      nestedLeft,
     };
   });
   assert.ok(shieldChecks.hoverInspections <= 6, `${shieldChecks.hoverInspections} inspections`);
@@ -1202,6 +1252,8 @@ try {
   assert.equal(shieldChecks.mutedAfterAd, false);
   assert.equal(shieldChecks.ssapPosition, 30);
   assert.equal(shieldChecks.mutedAfterSsap, false);
+  assert.equal(shieldChecks.dialogLeft, false);
+  assert.equal(shieldChecks.nestedLeft, false);
 
   const ytTabId = await worker.evaluate(async () => {
     const tabs = await chrome.tabs.query({ url: 'https://www.youtube.com/*' });
