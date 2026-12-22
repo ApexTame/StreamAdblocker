@@ -27,8 +27,14 @@ function replaceResponseText(realm: Window, response: Response, text: string): R
   return rebuilt;
 }
 
+// YouTube's ad-block check builds bait responses with new Response() or a data: URL, and fakes
+// the request URL as /youtubei/v1/player. Only the final response URL is reliable.
+function isNetworkUrl(url: string): boolean {
+  return /^https?:/i.test(url);
+}
+
 function shouldInspectKind(kind: YouTubeRequestKind, video: boolean, banners: boolean): boolean {
-  if (kind === 'watch') return video || banners;
+  if (kind === 'watch' || kind === 'api') return video || banners;
   if (kind === 'player' || kind === 'shorts') return video;
   if (kind === 'feed') return banners;
   return false;
@@ -61,6 +67,7 @@ function attachXhrRewrite(xhr: XMLHttpRequest, rawUrl: string, ctx: YouTubeHookC
     'readystatechange',
     () => {
       if (xhr.readyState !== 4 || xhr.status < 200 || xhr.status >= 300) return;
+      if (!isNetworkUrl(xhr.responseURL)) return;
       if (xhr.responseType !== '' && xhr.responseType !== 'text') return;
       const original = xhr.responseText;
       if (!original) return;
@@ -100,7 +107,11 @@ function installFetchHook(realm: Window, ctx: YouTubeHookContext): void {
     }
 
     const response = await Reflect.apply(target, thisArg ?? realm, args);
-    if (!response.ok || !shouldInspectKind(kind, config.video, config.banners)) {
+    if (
+      !response.ok ||
+      !isNetworkUrl(response.url) ||
+      !shouldInspectKind(kind, config.video, config.banners)
+    ) {
       return response;
     }
 
@@ -126,14 +137,15 @@ function installResponseJsonHook(realm: Window, ctx: YouTubeHookContext): void {
   const nativeResponseJson = realmGlobal.Response?.prototype?.json;
   if (typeof nativeResponseJson !== 'function') return;
 
-  // Hook Response.prototype.json so cached, cloned, or newly-renamed YouTube endpoints
-  // are pruned dynamically when parsed via response.json().
+  // Hook Response.prototype.json so cached or newly-renamed YouTube endpoints are pruned
+  // dynamically when parsed via response.json().
   realmGlobal.Response.prototype.json = proxyApply(nativeResponseJson, (target, thisArg, args) => {
     const promise = Reflect.apply(target, thisArg, args);
     const responseUrl =
       thisArg && typeof thisArg === 'object' && 'url' in thisArg && typeof thisArg.url === 'string'
         ? thisArg.url
         : '';
+    if (!isNetworkUrl(responseUrl)) return promise;
     return promise.then((parsed: unknown) => {
       const profile = extractYouTubePlayerProfile(parsed);
       if (profile?.displayName) {

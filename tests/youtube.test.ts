@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  classifyYouTubeRequest,
   isYouTubeAdRequestUrl,
   isYouTubeFeedApiUrl,
   isYouTubePlayerApiUrl,
@@ -17,6 +18,7 @@ import {
   isAntiAdblockPlayabilityError,
   pruneYouTubeDynamicObject,
   pruneYouTubeFeedPayload,
+  pruneYouTubeParsedText,
   pruneYouTubePlayerPayload,
   pruneYouTubeShortsPayload,
   rewriteYouTubeJsonText,
@@ -279,6 +281,26 @@ test('pruneYouTubeDynamicObject cleans arbitrary endpoints and respects toggle f
   const feedOutcome = pruneYouTubeDynamicObject(feedOnly, { video: false, banners: true });
   assert.equal(feedOutcome.source, 'banners');
   assert.equal(feedOnly.contents.length, 1);
+});
+
+test('page-made JSON keeps player ad keys while renamed API responses are still pruned', () => {
+  const options = { video: true, banners: true };
+  const player = { adPlacements: [{ id: 1 }], playerAds: [{ id: 2 }], adSlots: [{ id: 3 }] };
+  for (const bait of [player, { playerResponse: player }, [{ playerResponse: player }]]) {
+    const before = JSON.stringify(bait);
+    assert.equal(pruneYouTubeParsedText(bait, options).changed, false);
+    assert.equal(JSON.stringify(bait), before);
+  }
+
+  const feed = { contents: [{ promotedVideoRenderer: {} }, { videoRenderer: {} }] };
+  assert.equal(pruneYouTubeParsedText(feed, { video: true, banners: false }).changed, false);
+  assert.equal(pruneYouTubeParsedText(feed, options).changed, true);
+  assert.equal(feed.contents.length, 1);
+
+  const renamed = 'https://www.youtube.com/youtubei/v1/renamed_player';
+  assert.equal(classifyYouTubeRequest(renamed), 'api');
+  const rewritten = rewriteYouTubeJsonText(JSON.stringify(player), renamed, options);
+  assert.equal(rewritten?.text, '{}');
 });
 
 test('rewriteYouTubeJsonText handles XSSI prefixes and respects video vs banners settings', () => {

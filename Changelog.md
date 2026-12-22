@@ -1,6 +1,7 @@
 # December 23, 2026
 
 - Improved: Less background work while scrolling YouTube and during busy Kick chats.
+- Fixed: YouTube's ad-block checks no longer detect the extension.
 
 # December 22, 2026
 

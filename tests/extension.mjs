@@ -1098,8 +1098,41 @@ try {
     const pageAdText = await (await fetch('https://www.youtube.com/pagead/adview?ai=1')).text();
     const iframe = document.createElement('iframe');
     document.body.appendChild(iframe);
-    const iframeParsed = iframe.contentWindow.JSON.parse(
-      JSON.stringify({ adPlacements: [{ id: 'iframe-ad' }], videoDetails: { videoId: 'v1' } }),
+    const iframePlayer = iframe.contentWindow.JSON.parse(
+      await (
+        await iframe.contentWindow.fetch('https://www.youtube.com/youtubei/v1/player?key=demo')
+      ).text(),
+    );
+    const renamedText = JSON.parse(
+      await (await fetch('https://www.youtube.com/youtubei/v1/dynamic_test?key=demo')).text(),
+    );
+    // YouTube's ad-block check compares bait payloads against the exact object it expects back.
+    const bait = JSON.stringify({
+      adPlacements: true,
+      playerAds: true,
+      playerResponse: { adPlacements: [{ id: 1 }], adSlots: [{ id: 2 }] },
+      adSlots: [{ id: 3 }],
+    });
+    const baitUrl = 'data:application/json;base64,' + btoa(bait);
+    const disguised = new Request(baitUrl);
+    Object.defineProperty(disguised, 'url', {
+      get: () => 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+    });
+    const baitXhr = await new Promise((resolve) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('GET', baitUrl);
+      xhr.onload = () => resolve(JSON.parse(xhr.responseText));
+      xhr.send();
+    });
+    const baitResults = {
+      parse: JSON.parse(bait),
+      response: await new Response(bait).json(),
+      fetch: await (await fetch(baitUrl)).json(),
+      disguised: await (await fetch(disguised)).json(),
+      xhr: baitXhr,
+    };
+    const alteredBait = Object.keys(baitResults).filter(
+      (key) => JSON.stringify(baitResults[key]) !== bait,
     );
     const iframePageAdText = await (
       await iframe.contentWindow.fetch('https://www.youtube.com/pagead/adview?ai=2')
@@ -1138,7 +1171,10 @@ try {
         'bkaEnforcementMessageViewModel' in (dynamicJson.auxiliaryUi?.messageRenderers ?? {}),
       shortsEntries: shortsJson.entries.length,
       pageAdText,
-      iframeHasAds: 'adPlacements' in iframeParsed,
+      iframeHasAds: 'adPlacements' in iframePlayer,
+      iframeHasStreaming: Boolean(iframePlayer.streamingData),
+      renamedTextHasAds: 'adPlacements' in renamedText,
+      alteredBait,
       iframePageAdText,
       adSlotDisplay,
       nativeLookingProxy: jsonParseToString.includes('[native code]'),
@@ -1155,6 +1191,9 @@ try {
   assert.equal(youtubeChecks.shortsEntries, 1);
   assert.equal(youtubeChecks.pageAdText, '');
   assert.equal(youtubeChecks.iframeHasAds, false);
+  assert.equal(youtubeChecks.iframeHasStreaming, true);
+  assert.equal(youtubeChecks.renamedTextHasAds, false);
+  assert.deepEqual(youtubeChecks.alteredBait, []);
   assert.equal(youtubeChecks.iframePageAdText, '');
   assert.equal(youtubeChecks.adSlotDisplay, 'none');
   assert.equal(youtubeChecks.nativeLookingProxy, true);

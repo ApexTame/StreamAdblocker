@@ -27,7 +27,7 @@ const AD_HOSTS = new Set([
 const RELEVANT_URL_RE =
   /youtubei\/|\/watch|\/playlist|\/pagead\/|\/api\/stats\/ads|\/ptracking|\/get_midroll_info|initplayback|doubleclick|googlesyndication|googletagservices|googleadservices|adservice\.google|imasdk\.googleapis/i;
 
-export type YouTubeRequestKind = 'ad' | 'player' | 'shorts' | 'feed' | 'watch' | 'none';
+export type YouTubeRequestKind = 'ad' | 'player' | 'shorts' | 'feed' | 'watch' | 'api' | 'none';
 
 function parseUrl(raw: string, base = 'https://www.youtube.com/'): URL | undefined {
   if (!RELEVANT_URL_RE.test(raw) || !URL.canParse(raw, base)) return undefined;
@@ -97,6 +97,9 @@ export function classifyYouTubeRequest(raw: string, base?: string): YouTubeReque
   ) {
     return 'feed';
   }
+
+  // Renamed or new API paths still get their ad payloads pruned.
+  if (path.startsWith('/youtubei/v1/')) return 'api';
 
   return 'none';
 }

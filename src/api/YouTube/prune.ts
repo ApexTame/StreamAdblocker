@@ -1,4 +1,4 @@
-import { isYouTubeFeedApiUrl, isYouTubePlayerApiUrl, isYouTubeShortsApiUrl } from './endpoints.ts';
+import { classifyYouTubeRequest, isYouTubeFeedApiUrl } from './endpoints.ts';
 import { compilePruneRules, type ObjectPruneResult, pruneCompiledRules } from './objectPrune.ts';
 
 // Declarative YouTube player prune rules; intentionally preserves adBreakHeartbeatParams
@@ -210,8 +210,17 @@ function hasFeedMarker(value: unknown): boolean {
   return rec ? FEED_MARKER_KEYS.some((key) => key in rec) : false;
 }
 
-// Unified dynamic pruner used by JSON.parse and Response.prototype.json hooks so even
-// renamed or cached YouTube API payloads are cleaned without hardcoding every URL path.
+// Prunes feed ads from JSON text the page parses itself, such as inline mobile page data.
+// Player ad keys must survive here: YouTube parses bait player responses and treats any
+// missing key as proof of an ad blocker. Real ones are cleaned when they are fetched.
+export function pruneYouTubeParsedText(payload: unknown, options: RewriteOptions): PruneResult {
+  return options.banners && hasFeedMarker(payload)
+    ? pruneYouTubeFeedPayload(payload)
+    : { changed: false, prunedCount: 0 };
+}
+
+// Unified dynamic pruner for network payloads so even renamed or cached YouTube API responses
+// are cleaned without hardcoding every URL path.
 export function pruneYouTubeDynamicObject(
   payload: unknown,
   options: RewriteOptions,
@@ -255,9 +264,10 @@ export function rewriteYouTubeJsonText(
   options: RewriteOptions,
   base?: string,
 ): RewriteOutcome | undefined {
-  const wantPlayer = options.video && isYouTubePlayerApiUrl(url, base);
-  const wantShorts = options.video && isYouTubeShortsApiUrl(url, base);
-  const wantFeed = options.banners && isYouTubeFeedApiUrl(url, base);
+  const kind = classifyYouTubeRequest(url, base);
+  const wantPlayer = options.video && (kind === 'player' || kind === 'watch' || kind === 'api');
+  const wantShorts = options.video && (kind === 'shorts' || kind === 'api');
+  const wantFeed = options.banners && (kind === 'feed' || kind === 'watch' || kind === 'api');
   if ((!wantPlayer && !wantShorts && !wantFeed) || !hasYouTubeAdMarkers(rawText)) {
     return undefined;
   }
