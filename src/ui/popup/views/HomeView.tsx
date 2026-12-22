@@ -113,12 +113,7 @@ export function HomeView({
         onReload={onReload}
       />
 
-      <FooterBar
-        settings={settings}
-        status={tab?.status}
-        returning={returning}
-        onOpenChangelog={onOpenChangelog}
-      />
+      <FooterBar returning={returning} onOpenChangelog={onOpenChangelog} />
     </main>
   );
 }
