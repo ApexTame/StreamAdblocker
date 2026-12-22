@@ -2,9 +2,8 @@ import { api } from '../shared/api.ts';
 import { formatBadgeCount } from '../shared/format.ts';
 import type { ProtectionState } from '../shared/types.ts';
 
-const BG_DARK = '#09090b';
-const BG_BLOCKING = '#d42433';
-const TEXT_LIGHT = '#f5f5f7';
+const BADGE_COLOR = '#d42433';
+const BADGE_TEXT_COLOR = '#f5f5f7';
 
 export async function updateTabBadge(
   tabId: number,
@@ -18,12 +17,9 @@ export async function updateTabBadge(
   try {
     await api.action.setBadgeText({ tabId, text });
     if (text) {
-      await api.action.setBadgeBackgroundColor({
-        tabId,
-        color: state === 'blocking' ? BG_BLOCKING : BG_DARK,
-      });
+      await api.action.setBadgeBackgroundColor({ tabId, color: BADGE_COLOR });
       if (typeof api.action.setBadgeTextColor === 'function') {
-        await api.action.setBadgeTextColor({ tabId, color: TEXT_LIGHT });
+        await api.action.setBadgeTextColor({ tabId, color: BADGE_TEXT_COLOR });
       }
     }
   } catch {
