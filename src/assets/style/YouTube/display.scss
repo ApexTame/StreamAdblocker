@@ -28,13 +28,16 @@ ytm-companion-ad-renderer,
 }
 
 // Keep the video player visible when YouTube injects its anti-adblock error screen (answer/3037019).
-#page-manager:has(#error-screen a[href*='support.google.com/youtube/answer/3037019'])
-  ytd-watch-flexy[player-unavailable]
+// The attribute comes before :has() so normal playback never pays for :has() invalidation.
+ytd-watch-flexy[player-unavailable]:has(
+    #error-screen a[href*='support.google.com/youtube/answer/3037019']
+  )
   :is(#player-container-outer, #cinematics-container, #ytd-player > #container) {
   visibility: visible !important;
 }
 
-#page-manager:has(#error-screen a[href*='support.google.com/youtube/answer/3037019'])
-  yt-playability-error-supported-renderers#error-screen {
+yt-playability-error-supported-renderers#error-screen:has(
+    a[href*='support.google.com/youtube/answer/3037019']
+  ) {
   display: none !important;
 }

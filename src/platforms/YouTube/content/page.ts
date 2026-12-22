@@ -79,7 +79,10 @@ function installYouTubePage(): void {
 
   installYouTubeInitialDataHook(hookContext);
   installYouTubeNetworkHook(hookContext);
-  const stopShield = startYouTubePlayerShield(hookContext);
+  // Live chat frames never hold a player but add messages constantly.
+  if (!location.pathname.startsWith('/live_chat')) {
+    window.addEventListener('pagehide', startYouTubePlayerShield(hookContext));
+  }
 
   function applyIncomingSettings(raw: unknown): void {
     if (typeof raw !== 'object' || raw === null) return;
@@ -99,7 +102,6 @@ function installYouTubePage(): void {
     }
   });
 
-  window.addEventListener('pagehide', stopShield);
   window.postMessage({ youtubeAdblockerGetSettings: true }, location.origin);
 }
 

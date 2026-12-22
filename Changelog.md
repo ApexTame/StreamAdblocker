@@ -1,7 +1,8 @@
-# December 21, 2026
+# December 22, 2026
 
-- Added: New extension icon.
+- Improved: Smoother YouTube on long videos, with far less work when you move the mouse, seek, or scroll.
 - Improved: Redesigned popup that is simpler, faster to use, and easier to read, with every setting on one screen, clearer status for the current tab, and smoother switches and keyboard control.
+- Added: New extension icon.
 
 # December 20, 2026
 

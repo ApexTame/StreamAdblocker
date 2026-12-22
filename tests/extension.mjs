@@ -1129,6 +1129,80 @@ try {
   assert.equal(youtubeChecks.recoveredUnavailable, false);
   assert.equal(youtubeChecks.recoveredErrorDisplay, 'none');
 
+  // The player shield skips ads at once, restores mute, and stays idle on hover/seek class churn.
+  const shieldChecks = await youtubePage.evaluate(async () => {
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const player = document.getElementById('movie_player');
+    const video = player.querySelector('video');
+    let position = 5;
+    let inspections = 0;
+    let debugInfo = 'SSAP, CONTENT';
+    Object.defineProperties(video, {
+      paused: { configurable: true, get: () => false },
+      duration: { configurable: true, get: () => 30 },
+      currentTime: {
+        configurable: true,
+        get: () => position,
+        set(next) {
+          position = next;
+        },
+      },
+    });
+    player.getStatsForNerds = () => ({ debug_info: debugInfo });
+    player.getPlayerResponse = () => {
+      inspections += 1;
+      return { videoDetails: { videoId: 'dQw4w9WgXcQ' } };
+    };
+    await wait(250);
+
+    inspections = 0;
+    for (let i = 0; i < 40; i++) {
+      player.classList.toggle('ytp-autohide');
+      await wait(10);
+    }
+    const hoverInspections = inspections;
+
+    let skipClicks = 0;
+    const skip = document.createElement('button');
+    skip.className = 'ytp-skip-ad-button';
+    skip.addEventListener('click', () => (skipClicks += 1));
+    player.append(skip);
+    await wait(250);
+    const clicksBeforeAd = skipClicks;
+    player.classList.add('ad-showing');
+    await Promise.resolve();
+    await wait(0);
+    const duringAd = { muted: video.muted, position, skipped: skipClicks > 0 };
+    player.classList.remove('ad-showing');
+    await wait(0);
+    const mutedAfterAd = video.muted;
+
+    position = 5;
+    debugInfo = 'SSAP, AD';
+    await wait(700);
+    video.dispatchEvent(new Event('timeupdate'));
+    await wait(250);
+    const ssapPosition = position;
+    debugInfo = 'SSAP, CONTENT';
+    await wait(900);
+    const mutedAfterSsap = video.muted;
+    skip.remove();
+    return {
+      hoverInspections,
+      clicksBeforeAd,
+      duringAd,
+      mutedAfterAd,
+      ssapPosition,
+      mutedAfterSsap,
+    };
+  });
+  assert.ok(shieldChecks.hoverInspections <= 6, `${shieldChecks.hoverInspections} inspections`);
+  assert.equal(shieldChecks.clicksBeforeAd, 0);
+  assert.deepEqual(shieldChecks.duringAd, { muted: true, position: 30, skipped: true });
+  assert.equal(shieldChecks.mutedAfterAd, false);
+  assert.equal(shieldChecks.ssapPosition, 30);
+  assert.equal(shieldChecks.mutedAfterSsap, false);
+
   const ytTabId = await worker.evaluate(async () => {
     const tabs = await chrome.tabs.query({ url: 'https://www.youtube.com/*' });
     return tabs[0]?.id;

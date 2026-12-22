@@ -10,7 +10,6 @@ import type { YouTubeHookContext, YouTubeRecoveryMode } from './types.ts';
 
 const nativeFnToString = Function.prototype.toString;
 const noop = (): undefined => undefined;
-const abnormalityFnCache = new WeakMap<object, boolean>();
 
 // Wraps built-ins via Proxy so function .name, .length, and native-looking toString() remain intact.
 export function proxyApply<T extends (...args: never[]) => unknown>(
@@ -50,16 +49,12 @@ function trapWindowProperty(
 
 function isAbnormalityCallback(fn: unknown): boolean {
   if (typeof fn !== 'function') return false;
-  const cached = abnormalityFnCache.get(fn);
-  if (cached !== undefined) return cached;
-  let matched = false;
   try {
-    matched = nativeFnToString.call(fn).includes('onAbnormalityDetected');
+    return nativeFnToString.call(fn).includes('onAbnormalityDetected');
   } catch {
-    // Non-callable or revoked proxy; leave matched false.
+    // Non-callable or revoked proxy.
+    return false;
   }
-  abnormalityFnCache.set(fn, matched);
-  return matched;
 }
 
 // Neutralizes YouTube's async onAbnormalityDetected check (which swaps the visible player to
