@@ -3,7 +3,7 @@ import { formatBadgeCount } from '../shared/format.ts';
 import type { ProtectionState } from '../shared/types.ts';
 
 const BG_DARK = '#09090b';
-const BG_BLOCKING = '#7c3aed';
+const BG_BLOCKING = '#d42433';
 const TEXT_LIGHT = '#f5f5f7';
 
 export async function updateTabBadge(
