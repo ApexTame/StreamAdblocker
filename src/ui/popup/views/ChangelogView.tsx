@@ -6,6 +6,7 @@ import { Icon } from '../../elements/Icon.tsx';
 import { parseChangelog } from '../changelog.ts';
 
 const ISSUES_URL = 'https://github.com/ApexTame/StreamAdblocker/issues';
+const CHANGE_RE = /^(Added|Changed|Fixed|Improved|Removed):\s+/;
 const manifest = api.runtime.getManifest();
 const blocks = parseChangelog(changelogMarkdown);
 
@@ -22,17 +23,27 @@ function renderInline(value: string, keyPrefix: string): ReactNode[] {
   });
 }
 
+function ChangeItem({ text, keyPrefix }: { text: string; keyPrefix: string }) {
+  const change = CHANGE_RE.exec(text);
+  if (!change) return <li>{renderInline(text, keyPrefix)}</li>;
+  return (
+    <li>
+      <strong>{change[1]}</strong> {renderInline(text.slice(change[0].length), keyPrefix)}
+    </li>
+  );
+}
+
 export function ChangelogView({ onBack }: { onBack: () => void }) {
   return (
     <main className="ta-changelog-page">
-      <div className="ta-changelog-body">
-        <header className="ta-changelog-header">
-          <Button variant="icon" aria-label="Back to platforms" onClick={onBack}>
-            <Icon name="back" size={16} />
-          </Button>
-          <h1>Changelog</h1>
-        </header>
+      <header className="ta-changelog-header">
+        <Button variant="icon" aria-label="Back" autoFocus onClick={onBack}>
+          <Icon name="back" size={15} />
+        </Button>
+        <h1>What’s new</h1>
+      </header>
 
+      <div className="ta-changelog-body" tabIndex={0} role="region" aria-label="Release notes">
         {blocks.length === 0 ? (
           <p>No changelog entries yet.</p>
         ) : (
@@ -50,7 +61,7 @@ export function ChangelogView({ onBack }: { onBack: () => void }) {
             return (
               <ul key={index}>
                 {block.items.map((item, itemIndex) => (
-                  <li key={itemIndex}>{renderInline(item, `li-${index}-${itemIndex}`)}</li>
+                  <ChangeItem key={itemIndex} text={item} keyPrefix={`li-${index}-${itemIndex}`} />
                 ))}
               </ul>
             );
@@ -59,9 +70,10 @@ export function ChangelogView({ onBack }: { onBack: () => void }) {
       </div>
 
       <footer className="ta-changelog-footer">
-        <span className="ta-changelog-version">Stream Adblocker · v{manifest.version}</span>
+        <span>Stream Adblocker · v{manifest.version}</span>
         <a
-          className="ta-changelog-report"
+          className="ta-btn"
+          data-variant="text"
           href={ISSUES_URL}
           target="_blank"
           rel="noopener noreferrer"

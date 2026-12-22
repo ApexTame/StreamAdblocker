@@ -2,35 +2,17 @@ $font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, system-ui, san
 $font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
 .ta-ui {
-  --ta-bg: #050506;
-  --ta-surface: #0d0d10;
-  --ta-surface-2: #15151a;
-  --ta-hover: #1a1a21;
-  --ta-border: rgba(255, 255, 255, 0.08);
-  --ta-border-strong: rgba(255, 255, 255, 0.14);
+  --ta-bg: #0b0b0c;
+  --ta-surface: #101012;
+  --ta-hover: #18181b;
+  --ta-line: rgba(255, 255, 255, 0.09);
 
-  --ta-text: #f3f3f5;
-  --ta-text-soft: #c9c9d2;
-  --ta-muted: #848490;
-  --ta-dim: #585863;
+  --ta-text: #f4f4f5;
+  --ta-muted: #9a9aa3;
 
-  --ta-accent: #dc2626;
-  --ta-accent-hover: #ef4444;
-  --ta-accent-soft: #f87171;
-  --ta-accent-ink: #ffffff;
-
-  --ta-switch-off: #23232a;
-  --ta-switch-thumb-off: #8a8a96;
-
-  --ta-twitch: #9146ff;
-  --ta-kick: #53fc18;
-  --ta-peacock: #38bdf8;
-  --ta-youtube: #ff2e4c;
-
-  --ta-warn: #eab308;
-  --ta-warn-tint: rgba(234, 179, 8, 0.12);
-  --ta-danger: #ef4444;
-  --ta-danger-tint: rgba(239, 68, 68, 0.12);
+  --ta-on: #4ade80;
+  --ta-warn: #facc15;
+  --ta-alert: #f87171;
 
   color-scheme: dark;
   font: 13px/1.4 #{$font-sans};
@@ -47,34 +29,6 @@ $font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     display: block;
     flex: none;
   }
-}
-
-[data-platform='twitch'] {
-  --ta-accent: #9146ff;
-  --ta-accent-hover: #7c35e8;
-  --ta-accent-soft: #c4a3ff;
-  --ta-accent-ink: #ffffff;
-}
-
-[data-platform='kick'] {
-  --ta-accent: #53fc18;
-  --ta-accent-hover: #44e010;
-  --ta-accent-soft: #86efac;
-  --ta-accent-ink: #071404;
-}
-
-[data-platform='peacock'] {
-  --ta-accent: #38bdf8;
-  --ta-accent-hover: #0ea5e9;
-  --ta-accent-soft: #7dd3fc;
-  --ta-accent-ink: #06141e;
-}
-
-[data-platform='youtube'] {
-  --ta-accent: #dc2626;
-  --ta-accent-hover: #ef4444;
-  --ta-accent-soft: #f87171;
-  --ta-accent-ink: #ffffff;
 }
 
 // Shared "Blocking ads" tooltip (used inside Twitch/Kick player & popup preview)

@@ -1,0 +1,171 @@
+import type { PlatformId } from '../../shared/platforms.ts';
+import type { Settings } from '../../shared/settings.ts';
+import type { IconName } from '../elements/Icon.tsx';
+
+export interface PlatformOption {
+  id: string;
+  icon: IconName;
+  label: string;
+  checked: boolean;
+  disabled?: boolean;
+  /** The in-player notice applies to open tabs without a reload. */
+  notice?: boolean;
+  set: (on: boolean) => Settings;
+}
+
+function twitchOptions(settings: Settings): PlatformOption[] {
+  return [
+    {
+      id: 'stream',
+      icon: 'video',
+      label: 'Video ads',
+      checked: settings.stream,
+      set: (stream) => ({ ...settings, stream }),
+    },
+    {
+      id: 'display',
+      icon: 'banner',
+      label: 'Banners & overlays',
+      checked: settings.display,
+      set: (display) => ({ ...settings, display }),
+    },
+    {
+      id: 'indicator',
+      icon: 'notice',
+      label: 'Notification',
+      checked: settings.indicator,
+      disabled: !settings.stream,
+      notice: true,
+      set: (indicator) => ({ ...settings, indicator }),
+    },
+  ];
+}
+
+function kickOptions(settings: Settings): PlatformOption[] {
+  const { kick } = settings;
+  return [
+    {
+      id: 'kick-live',
+      icon: 'live',
+      label: 'Live ads',
+      checked: kick.live,
+      set: (live) => ({ ...settings, kick: { ...kick, live } }),
+    },
+    {
+      id: 'kick-vod',
+      icon: 'vod',
+      label: 'VOD ads',
+      checked: kick.vod,
+      set: (vod) => ({ ...settings, kick: { ...kick, vod } }),
+    },
+    {
+      id: 'kick-end-stream',
+      icon: 'endStream',
+      label: 'End-of-stream ads',
+      checked: kick.endStream,
+      set: (endStream) => ({ ...settings, kick: { ...kick, endStream } }),
+    },
+    {
+      id: 'kick-banners',
+      icon: 'banner',
+      label: 'Banners',
+      checked: kick.banners,
+      set: (banners) => ({ ...settings, kick: { ...kick, banners } }),
+    },
+    {
+      id: 'kick-indicator',
+      icon: 'notice',
+      label: 'Notification',
+      checked: kick.indicator,
+      disabled: !kick.live && !kick.vod,
+      notice: true,
+      set: (indicator) => ({ ...settings, kick: { ...kick, indicator } }),
+    },
+  ];
+}
+
+function peacockOptions(settings: Settings): PlatformOption[] {
+  const { peacock } = settings;
+  return [
+    {
+      id: 'peacock-vod',
+      icon: 'movies',
+      label: 'Shows & movies',
+      checked: peacock.vod,
+      set: (vod) => ({ ...settings, peacock: { ...peacock, vod } }),
+    },
+    {
+      id: 'peacock-live',
+      icon: 'live',
+      label: 'Live & sports',
+      checked: peacock.live,
+      set: (live) => ({ ...settings, peacock: { ...peacock, live } }),
+    },
+  ];
+}
+
+function youtubeOptions(settings: Settings): PlatformOption[] {
+  const { youtube } = settings;
+  return [
+    {
+      id: 'youtube-video',
+      icon: 'video',
+      label: 'Videos & Shorts',
+      checked: youtube.video,
+      set: (video) => ({ ...settings, youtube: { ...youtube, video } }),
+    },
+    {
+      id: 'youtube-banners',
+      icon: 'feed',
+      label: 'Feed & page ads',
+      checked: youtube.banners,
+      set: (banners) => ({ ...settings, youtube: { ...youtube, banners } }),
+    },
+  ];
+}
+
+const builders: Record<PlatformId, (settings: Settings) => PlatformOption[]> = {
+  twitch: twitchOptions,
+  kick: kickOptions,
+  peacock: peacockOptions,
+  youtube: youtubeOptions,
+};
+
+export function platformOptions(settings: Settings, id: PlatformId): PlatformOption[] {
+  return builders[id](settings);
+}
+
+export function setPlatformEnabled(settings: Settings, id: PlatformId, on: boolean): Settings {
+  return { ...settings, platforms: { ...settings.platforms, [id]: on } };
+}
+
+/** Whether anything on the platform is being blocked. */
+export function isPlatformBlocking(settings: Settings, id: PlatformId): boolean {
+  return (
+    settings.platforms[id] &&
+    platformOptions(settings, id).some((option) => option.checked && !option.notice)
+  );
+}
+
+export function supportsAllowList(id: PlatformId): id is 'twitch' | 'kick' {
+  return id === 'twitch' || id === 'kick';
+}
+
+export function isChannelAllowed(settings: Settings, id: PlatformId, channel: string): boolean {
+  if (!supportsAllowList(id)) return false;
+  return (id === 'kick' ? settings.kick : settings).whitelist.includes(channel);
+}
+
+export function setChannelAllowed(
+  settings: Settings,
+  id: 'twitch' | 'kick',
+  channel: string,
+  allowed: boolean,
+): Settings {
+  const current = (id === 'kick' ? settings.kick : settings).whitelist;
+  const rest = current.filter((name) => name !== channel);
+  const whitelist = allowed ? [...rest, channel] : rest;
+  return id === 'kick'
+    ? { ...settings, kick: { ...settings.kick, whitelist } }
+    : { ...settings, whitelist };
+}

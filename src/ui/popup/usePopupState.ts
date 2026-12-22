@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { isKickUrl, kickChannelFromUrl } from '../../platforms/Kick/channel.ts';
 import { isPeacockUrl, peacockAssetFromUrl } from '../../platforms/Peacock/channel.ts';
 import { channelFromUrl, isTwitchUrl } from '../../platforms/Twitch/channel.ts';
@@ -8,11 +9,8 @@ import type { PlatformId } from '../../shared/platforms.ts';
 import {
   readPlatformTotals,
   readSettings,
-  type KickSettings,
-  type PeacockSettings,
   type PlatformTotals,
   type Settings,
-  type YouTubeSettings,
 } from '../../shared/settings.ts';
 import type { TabStatus } from '../../shared/types.ts';
 
@@ -27,7 +25,7 @@ const EMPTY_TOTALS: PlatformTotals = { twitch: 0, kick: 0, peacock: 0, youtube: 
 
 function useActiveTab(settings?: Settings) {
   const [tab, setTab] = useState<ActiveTab>();
-  const [totals, setTotals] = useState<PlatformTotals>(EMPTY_TOTALS);
+  const [totals, setTotals] = useState<PlatformTotals>();
 
   useEffect(() => {
     if (!settings) return;
@@ -43,6 +41,8 @@ function useActiveTab(settings?: Settings) {
           readPlatformTotals(),
         ]);
         nextTotals = { ...storedTotals };
+        if (closed) return;
+        setTotals((previous) => previous ?? storedTotals);
         const url = active?.url ?? '';
         const platform: PlatformId | undefined = isTwitchUrl(url)
           ? 'twitch'
@@ -54,6 +54,9 @@ function useActiveTab(settings?: Settings) {
                 ? 'youtube'
                 : undefined;
         if (active?.id !== undefined && platform) {
+          // Status can wait on a profile lookup, so reserve the tab's row before it resolves.
+          const pending: ActiveTab = { id: active.id, platform, channel: undefined };
+          setTab((previous) => previous ?? pending);
           const status: TabStatus | undefined = await api.runtime.sendMessage({
             type: 'status',
             tabId: active.id,
@@ -108,81 +111,23 @@ export function usePopupState() {
   }, []);
 
   async function save(next: Settings, reloadTarget?: PlatformId) {
-    if (busy) return false;
+    if (busy) return;
+    const focused = document.activeElement;
     setBusy(true);
     setError('');
     try {
       if ((await api.runtime.sendMessage(next)) !== true) throw new Error('Save failed');
       setSettings(next);
       if (reloadTarget) setChangedPlatform(reloadTarget);
-      return true;
     } catch {
       setError('Could not save settings. Try again.');
-      return false;
     } finally {
-      setBusy(false);
+      // Browsers drop focus from a control once it is disabled, so hand it back after saving.
+      flushSync(() => setBusy(false));
+      if (document.activeElement === document.body && focused instanceof HTMLElement) {
+        focused.focus({ preventScroll: true });
+      }
     }
-  }
-
-  function update(patch: Partial<Settings>) {
-    if (!settings) return Promise.resolve(false);
-    const next: Settings = {
-      ...settings,
-      ...patch,
-      platforms: patch.platforms
-        ? { ...settings.platforms, ...patch.platforms }
-        : settings.platforms,
-      kick: patch.kick ? { ...settings.kick, ...patch.kick } : settings.kick,
-      peacock: patch.peacock ? { ...settings.peacock, ...patch.peacock } : settings.peacock,
-      youtube: patch.youtube ? { ...settings.youtube, ...patch.youtube } : settings.youtube,
-    };
-    const needsTwitchReload =
-      patch.stream !== undefined || patch.display !== undefined || patch.whitelist !== undefined;
-    return save(next, needsTwitchReload ? 'twitch' : undefined);
-  }
-
-  function updateKick(patch: Partial<KickSettings>) {
-    if (!settings) return Promise.resolve(false);
-    const next: Settings = {
-      ...settings,
-      kick: { ...settings.kick, ...patch },
-    };
-    const needsKickReload =
-      patch.live !== undefined ||
-      patch.vod !== undefined ||
-      patch.endStream !== undefined ||
-      patch.banners !== undefined ||
-      patch.whitelist !== undefined;
-    return save(next, needsKickReload ? 'kick' : undefined);
-  }
-
-  function updatePeacock(patch: Partial<PeacockSettings>) {
-    if (!settings) return Promise.resolve(false);
-    const next: Settings = {
-      ...settings,
-      peacock: { ...settings.peacock, ...patch },
-    };
-    const needsPeacockReload = patch.vod !== undefined || patch.live !== undefined;
-    return save(next, needsPeacockReload ? 'peacock' : undefined);
-  }
-
-  function updateYouTube(patch: Partial<YouTubeSettings>) {
-    if (!settings) return Promise.resolve(false);
-    const next: Settings = {
-      ...settings,
-      youtube: { ...settings.youtube, ...patch },
-    };
-    const needsYouTubeReload = patch.video !== undefined || patch.banners !== undefined;
-    return save(next, needsYouTubeReload ? 'youtube' : undefined);
-  }
-
-  function togglePlatform(id: PlatformId, enabled: boolean) {
-    if (!settings) return Promise.resolve(false);
-    const next: Settings = {
-      ...settings,
-      platforms: { ...settings.platforms, [id]: enabled },
-    };
-    return save(next, id);
   }
 
   async function reload() {
@@ -202,11 +147,7 @@ export function usePopupState() {
     busy,
     error,
     changedPlatform,
-    update,
-    updateKick,
-    updatePeacock,
-    updateYouTube,
-    togglePlatform,
+    save,
     reload,
   };
 }

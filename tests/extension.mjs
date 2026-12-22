@@ -456,66 +456,83 @@ try {
   popup.on('pageerror', (error) => errors.push(error.message));
   popup.setDefaultTimeout(5000);
   await popup.goto(worker.url().replace('background.js', 'index.html'));
-  await popup.getByText('Platforms').waitFor();
+  await popup.getByRole('heading', { name: 'Stream Adblocker', level: 1 }).waitFor();
   assert.equal(
     await popup.evaluate(() => getComputedStyle(document.body).backgroundColor),
-    'rgb(5, 5, 6)',
+    'rgb(11, 11, 12)',
   );
 
-  // Platforms home shows Twitch, Kick, Peacock, and YouTube enabled by default.
-  assert.equal(await popup.locator('#platform-twitch').isChecked(), true);
-  assert.equal(await popup.locator('#platform-kick').isChecked(), true);
-  assert.equal(await popup.locator('#platform-peacock').isChecked(), true);
-  assert.equal(await popup.locator('#platform-youtube').isChecked(), true);
-  assert.equal(await popup.getByText(/^\d+ active$/).count(), 0);
+  // Home shows Twitch, Kick, Peacock, and YouTube enabled by default with separate local counts.
+  const { blockedByPlatform } = await worker.evaluate(() =>
+    chrome.storage.local.get('blockedByPlatform'),
+  );
+  assert.ok(blockedByPlatform.twitch > 0);
+  assert.equal(
+    await popup.locator('.ta-hero-total strong').textContent(),
+    String(blockedByPlatform.twitch),
+  );
+  for (const [id, count] of [
+    ['twitch', `${blockedByPlatform.twitch} blocked`],
+    ['kick', ''],
+    ['peacock', ''],
+    ['youtube', ''],
+  ]) {
+    assert.equal(await popup.locator('#platform-' + id).isChecked(), true);
+    const row = popup.locator(`.ta-platform:has(#platform-${id})`);
+    assert.equal(await row.locator('.ta-platform-count').textContent(), count);
+  }
 
-  // Clicking the Changelog button opens the in-popup changelog view and returns cleanly.
-  await popup.getByRole('button', { name: 'Open changelog' }).click();
-  await popup.getByRole('heading', { name: 'Changelog', level: 1 }).waitFor();
+  const focused = (selector) =>
+    popup.waitForFunction((value) => document.activeElement?.matches(value), selector);
+
+  // The changelog opens inside the popup and returns focus to the button that opened it.
+  await popup.getByRole('button', { name: 'What’s new' }).click();
+  await popup.getByRole('heading', { name: 'What’s new', level: 1 }).waitFor();
   await popup.getByText('December 19, 2026').waitFor();
   await popup.getByText(`Stream Adblocker · v${version}`).waitFor();
   await popup.getByRole('link', { name: 'Have Feedback? Report it.' }).waitFor();
-  await popup.getByRole('button', { name: 'Back to platforms' }).click();
-  await popup.getByText('Platforms').waitFor();
+  await focused('[aria-label="Back"]');
+  await popup.getByRole('button', { name: 'Back' }).click();
+  await focused('.ta-footer button:first-child');
 
-  // Clicking enabled YouTube opens the YouTube settings view with its own separate 0 total.
-  await popup.getByRole('button', { name: 'Open YouTube settings' }).click();
-  await popup.getByRole('heading', { name: 'YouTube', level: 1 }).waitFor();
-  await popup.getByText('No active video').waitFor();
-  await popup.getByText('0 ads blocked total').waitFor();
-  await popup.getByText('Video ads').waitFor();
-  await popup.getByText('Page & feed ads').waitFor();
-  await popup.getByRole('button', { name: 'Back to platforms' }).click();
+  // Platforms expand in place, one at a time.
+  const openOptions = async (name) => {
+    await popup.getByRole('button', { name, expanded: false }).click();
+    await popup.getByRole('group', { name: name + ' options' }).waitFor();
+    assert.equal(await popup.getByRole('group').count(), 1);
+  };
+  for (const [name, ids] of [
+    ['YouTube', ['youtube-video', 'youtube-banners']],
+    ['Peacock', ['peacock-vod', 'peacock-live']],
+    ['Kick', ['kick-live', 'kick-vod', 'kick-end-stream', 'kick-banners']],
+  ]) {
+    await openOptions(name);
+    for (const id of ids) assert.equal(await popup.locator('#' + id).isChecked(), true);
+  }
 
-  // Clicking enabled Peacock opens the Peacock settings view with Peacock-native wording and separate 0 total.
-  await popup.getByRole('button', { name: 'Open Peacock settings' }).click();
-  await popup.getByRole('heading', { name: 'Peacock', level: 1 }).waitFor();
-  await popup.getByText('No active video').waitFor();
-  await popup.getByText('0 ads blocked total').waitFor();
-  await popup.getByText('Shows & Movies').waitFor();
-  await popup.getByText('Live & Sports').waitFor();
-  await popup.getByRole('button', { name: 'Back to platforms' }).click();
+  // Focus survives the disabled state while saving.
+  for (let press = 0; press < 2; press += 1) {
+    await popup.locator('#kick-vod').press('Space');
+    await popup.waitForSelector('#kick-vod:enabled');
+    await focused('#kick-vod');
+  }
+  assert.equal(await popup.locator('#kick-vod').isChecked(), true);
 
-  // Clicking enabled Kick opens the Kick settings view with its own separate 0 total.
-  await popup.getByRole('button', { name: 'Open Kick settings' }).click();
-  await popup.getByRole('heading', { name: 'Kick', level: 1 }).waitFor();
-  await popup.getByText('0 ads blocked total').waitFor();
-  await popup.getByText('End-of-stream ads').waitFor();
-  await popup.getByRole('button', { name: 'Back to platforms' }).click();
+  // The padding around a platform switch belongs to the switch, and switching off closes options.
+  for (const expected of [false, true]) {
+    await popup.locator('.ta-platform-control:has(#platform-kick)').click({
+      position: { x: 2, y: 4 },
+    });
+    await popup.waitForSelector('#platform-kick:enabled');
+    assert.equal(await popup.locator('#platform-kick').isChecked(), expected);
+    if (!expected) assert.equal(await popup.locator('#kick-vod').count(), 0);
+  }
 
-  // Clicking enabled Twitch opens the Twitch detail view without green Active / Protected pills.
-  await popup.getByRole('button', { name: 'Open Twitch settings' }).click();
-  await popup.getByRole('heading', { name: 'Twitch', level: 1 }).waitFor();
-  assert.equal(await popup.getByText('Active', { exact: true }).count(), 0);
-  assert.equal(await popup.getByText('Protected', { exact: true }).count(), 0);
+  await openOptions('Twitch');
   assert.equal(await popup.getByText('Proxy settings').count(), 0);
-  await popup.getByText('Adblocker notification').waitFor();
-  await popup.getByRole('button', { name: 'Preview notification' }).click();
   await popup.locator('.ta-badge time').waitFor();
   assert.equal(await popup.locator('.ta-badge').getByText('HD').count(), 0);
   assert.equal(await popup.locator('.ta-badge svg').count(), 0);
-  assert.equal(await popup.locator('.ta-badge-pulse').count(), 0);
-  await popup.getByRole('button', { name: 'Close preview' }).click();
 
   const toggle = async (id) => {
     await popup.locator('#' + id).click();
@@ -767,8 +784,11 @@ try {
   assert.equal(await banner.isVisible(), true);
   assert.equal(await fromPage(), nativeMedia);
   await popup.reload();
-  await popup.getByRole('button', { name: 'Open Twitch settings' }).click();
-  await popup.getByText('Paused').waitFor();
+  await openOptions('Twitch');
+  for (const id of ['stream', 'display']) {
+    assert.equal(await popup.locator('#' + id).isChecked(), false);
+  }
+  assert.equal(await popup.locator('#indicator').isDisabled(), true);
 
   // Re-enable Twitch, verify master Twitch & Kick platform toggles unregister & restore scripts cleanly.
   await toggle('stream');
@@ -785,7 +805,6 @@ try {
     'youtube-display',
     'youtube-page',
   ]);
-  await popup.getByRole('button', { name: 'Back to platforms' }).click();
   await toggle('platform-twitch');
   assert.deepEqual(await registrations(), [
     'kick-bridge',

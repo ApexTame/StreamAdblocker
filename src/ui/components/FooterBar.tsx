@@ -3,8 +3,8 @@ import { api } from '../../shared/api.ts';
 import type { Settings } from '../../shared/settings.ts';
 import type { TabStatus } from '../../shared/types.ts';
 import { Button } from '../elements/Button.tsx';
-import { Icon } from '../elements/Icon.tsx';
 
+const GITHUB_URL = 'https://github.com/ApexTame/StreamAdblocker';
 const manifest = api.runtime.getManifest();
 const browser = location.protocol === 'moz-extension:' ? 'Firefox' : 'Chromium';
 
@@ -40,13 +40,14 @@ function buildDebugInfo(settings: Settings, status?: TabStatus) {
   };
 }
 
-export function FooterBar({
-  settings,
-  status,
-}: {
+interface FooterBarProps {
   settings: Settings;
   status?: TabStatus | undefined;
-}) {
+  returning: boolean;
+  onOpenChangelog: () => void;
+}
+
+export function FooterBar({ settings, status, returning, onOpenChangelog }: FooterBarProps) {
   const [result, setResult] = useState('');
 
   useEffect(() => {
@@ -68,12 +69,17 @@ export function FooterBar({
 
   return (
     <footer className="ta-footer">
+      <Button variant="text" autoFocus={returning} onClick={onOpenChangelog}>
+        What’s new
+      </Button>
+      <a className="ta-btn" data-variant="text" href={GITHUB_URL} target="_blank" rel="noreferrer">
+        GitHub
+      </a>
       <Button
-        variant="ghost"
+        variant="text"
         onClick={copy}
         title="Copies version, settings and blocking counts only"
       >
-        <Icon name={result === 'Copied' ? 'check' : 'copy'} size={13} />
         <span role="status">{result || 'Copy debug info'}</span>
       </Button>
       <span className="ta-version">v{manifest.version}</span>

@@ -1,12 +1,17 @@
 import type { ButtonHTMLAttributes } from 'react';
 
-type ButtonVariant = 'row' | 'row-accent' | 'primary' | 'ghost' | 'icon';
+type ButtonVariant = 'primary' | 'secondary' | 'text' | 'icon';
 
 interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: ButtonVariant;
 }
 
-export function Button({ variant = 'row', className, type = 'button', ...props }: ButtonProps) {
+export function Button({
+  variant = 'secondary',
+  className,
+  type = 'button',
+  ...props
+}: ButtonProps) {
   return (
     <button
       type={type}

@@ -3,7 +3,7 @@ import type { PlatformId } from './platforms.ts';
 
 type PlatformFlags = Record<PlatformId, boolean>;
 
-export type KickSettings = {
+type KickSettings = {
   live: boolean;
   vod: boolean;
   endStream: boolean;
@@ -12,12 +12,12 @@ export type KickSettings = {
   whitelist: string[];
 };
 
-export type PeacockSettings = {
+type PeacockSettings = {
   vod: boolean;
   live: boolean;
 };
 
-export type YouTubeSettings = {
+type YouTubeSettings = {
   video: boolean;
   banners: boolean;
 };

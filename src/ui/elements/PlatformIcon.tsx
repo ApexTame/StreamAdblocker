@@ -34,9 +34,9 @@ export function PlatformIcon({ id, active = true, size = 22 }: PlatformIconProps
   if (id === 'kick') {
     const fill = active ? '#53fc18' : MUTED;
     return (
-      <svg aria-hidden="true" width={size} height={size} viewBox="0 0 24 24" fill="none">
+      <svg aria-hidden="true" width={size} height={size} viewBox="-3 -3 30 30" fill="none">
         <path
-          d="M4 3h5.2v5.4h2.2V6.2h2.2V3H20v6.2h-2.4v2.2h-2.2v1.2h2.2v2.2H20V21h-6.4v-3.2h-2.2v-2.2H9.2V21H4V3z"
+          d="M1.333 0h8v5.333H12V2.667h2.667V0h8v8H20v2.667h-2.667v2.666H20V16h2.667v8h-8v-2.667H12v-2.666H9.333V24h-8z"
           fill={fill}
         />
       </svg>
@@ -57,7 +57,7 @@ export function PlatformIcon({ id, active = true, size = 22 }: PlatformIconProps
   }
 
   return (
-    <svg aria-hidden="true" width={size} height={size} viewBox="0 0 24 24" fill="none">
+    <svg aria-hidden="true" width={size} height={size} viewBox="2 0.8 20 20" fill="none">
       {PEACOCK_PETALS.map((petal) => (
         <ellipse
           key={petal.angle}
