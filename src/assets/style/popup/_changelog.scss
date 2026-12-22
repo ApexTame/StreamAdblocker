@@ -22,13 +22,17 @@
   }
 
   h2 {
-    margin: 24px 0 8px;
+    margin: 20px 0 8px;
+    padding-top: 18px;
+    border-top: 1px solid var(--ta-line);
     font-size: 14px;
     font-weight: 600;
     color: var(--ta-text);
 
     &:first-child {
       margin-top: 0;
+      padding-top: 0;
+      border-top: 0;
     }
   }
 
@@ -45,12 +49,15 @@
   }
 
   ul {
-    padding: 0;
-    list-style: none;
+    padding-left: 16px;
   }
 
   li + li {
-    margin-top: 10px;
+    margin-top: 6px;
+  }
+
+  li::marker {
+    font-size: 10px;
   }
 
   strong {

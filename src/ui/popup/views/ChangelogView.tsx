@@ -6,7 +6,6 @@ import { Icon } from '../../elements/Icon.tsx';
 import { parseChangelog } from '../changelog.ts';
 
 const ISSUES_URL = 'https://github.com/ApexTame/StreamAdblocker/issues';
-const CHANGE_RE = /^(Added|Changed|Fixed|Improved|Removed):\s+/;
 const manifest = api.runtime.getManifest();
 const blocks = parseChangelog(changelogMarkdown);
 
@@ -21,16 +20,6 @@ function renderInline(value: string, keyPrefix: string): ReactNode[] {
     }
     return part;
   });
-}
-
-function ChangeItem({ text, keyPrefix }: { text: string; keyPrefix: string }) {
-  const change = CHANGE_RE.exec(text);
-  if (!change) return <li>{renderInline(text, keyPrefix)}</li>;
-  return (
-    <li>
-      <strong>{change[1]}</strong> {renderInline(text.slice(change[0].length), keyPrefix)}
-    </li>
-  );
 }
 
 export function ChangelogView({ onBack }: { onBack: () => void }) {
@@ -61,7 +50,7 @@ export function ChangelogView({ onBack }: { onBack: () => void }) {
             return (
               <ul key={index}>
                 {block.items.map((item, itemIndex) => (
-                  <ChangeItem key={itemIndex} text={item} keyPrefix={`li-${index}-${itemIndex}`} />
+                  <li key={itemIndex}>{renderInline(item, `li-${index}-${itemIndex}`)}</li>
                 ))}
               </ul>
             );
