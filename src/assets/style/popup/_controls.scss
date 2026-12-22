@@ -44,10 +44,10 @@ button {
   }
 
   &[data-variant='secondary'] {
-    background: rgba(255, 255, 255, 0.09);
+    background: rgba(255, 255, 255, 0.05);
 
     &:not(:disabled):hover {
-      background: rgba(255, 255, 255, 0.15);
+      background: rgba(255, 255, 255, 0.09);
     }
   }
 
