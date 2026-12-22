@@ -1,4 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="3.5 4 121 121" width="128" height="128" fill="none">
+  <!-- The viewBox hugs the shield so it fills the full toolbar height. -->
   <mask id="shield" maskUnits="userSpaceOnUse" x="0" y="0" width="128" height="128">
     <path
       d="M64 11L109 25V62C109 90 91 108 64 118C37 108 19 90 19 62V25Z"
