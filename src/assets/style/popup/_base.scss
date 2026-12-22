@@ -23,6 +23,32 @@ p {
   text-overflow: ellipsis;
 }
 
+.ta-header {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 44px;
+  padding: 0 24px;
+  border-bottom: 1px solid var(--ta-line);
+
+  h1 {
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--ta-text);
+  }
+
+  // Center the mark and back button on the 20px logo column below.
+  > .ta-brand-mark {
+    margin: 0 -2px;
+  }
+
+  > .ta-btn {
+    margin: 0 -5px;
+  }
+}
+
 @keyframes ta-fade-in {
   from {
     opacity: 0;
@@ -33,7 +59,7 @@ p {
 .ta-loading {
   display: grid;
   place-items: center;
-  min-height: 362px;
+  min-height: 366px;
   padding: 16px;
   color: var(--ta-muted);
 

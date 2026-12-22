@@ -6,6 +6,7 @@ import { FooterBar } from '../../components/FooterBar.tsx';
 import { PlatformRow } from '../../components/PlatformRow.tsx';
 import { ReloadNotice } from '../../components/ReloadNotice.tsx';
 import { TabCard } from '../../components/TabCard.tsx';
+import { BrandMark } from '../../elements/BrandMark.tsx';
 import {
   isChannelAllowed,
   isPlatformBlocking,
@@ -57,10 +58,10 @@ export function HomeView({
 
   return (
     <main className="ta-popup">
-      <h1 className="ta-brand">
-        <img src="icons/48.png" alt="" width={20} height={20} />
-        Stream Adblocker
-      </h1>
+      <header className="ta-header">
+        <BrandMark />
+        <h1>Stream Adblocker</h1>
+      </header>
 
       {tab ? (
         <TabCard

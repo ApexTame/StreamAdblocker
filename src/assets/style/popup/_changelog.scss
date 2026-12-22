@@ -7,25 +7,12 @@
   color: var(--ta-muted);
 }
 
-.ta-changelog-header {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 11px 16px 11px 12px;
-
-  h1 {
-    font-size: 14px;
-    font-weight: 600;
-    color: var(--ta-text);
-  }
-}
-
 .ta-changelog-body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 4px 20px 20px;
+  padding: 16px 24px 20px;
   line-height: 1.5;
   scrollbar-width: thin;
   scrollbar-color: var(--ta-hover) transparent;
@@ -85,7 +72,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 10px 20px;
+  padding: 10px 24px;
   border-top: 1px solid var(--ta-line);
   font-size: 12px;
 }

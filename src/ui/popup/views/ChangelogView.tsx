@@ -36,7 +36,7 @@ function ChangeItem({ text, keyPrefix }: { text: string; keyPrefix: string }) {
 export function ChangelogView({ onBack }: { onBack: () => void }) {
   return (
     <main className="ta-changelog-page">
-      <header className="ta-changelog-header">
+      <header className="ta-header">
         <Button variant="icon" aria-label="Back" autoFocus onClick={onBack}>
           <Icon name="back" size={15} />
         </Button>
