@@ -43,6 +43,7 @@ function installYouTubePage(): void {
   const state = {
     config: readCachedConfig(),
     recoveryMode: undefined as YouTubeRecoveryMode | undefined,
+    initialAdVideoId: undefined as string | undefined,
     lastReportedKey: '',
     lastReportedAt: 0,
   };
@@ -74,6 +75,10 @@ function installYouTubePage(): void {
     getRecoveryMode: () => state.recoveryMode,
     setRecoveryMode: (mode: YouTubeRecoveryMode | undefined) => {
       state.recoveryMode = mode;
+    },
+    getInitialAdVideoId: () => state.initialAdVideoId,
+    setInitialAdVideoId: (videoId: string) => {
+      state.initialAdVideoId = videoId;
     },
   };
 

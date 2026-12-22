@@ -1261,6 +1261,58 @@ try {
     const mutedAfterSsap = video.muted;
     skip.remove();
 
+    // A blocked video retries without ads, then once more as a plain request.
+    const readParams = () =>
+      JSON.parse(JSON.stringify({ context: {}, playbackContext: {}, videoId: 'x' })).params ??
+      'plain';
+    const defaultParams = readParams();
+    const reloads = [];
+    Object.defineProperty(video, 'paused', { configurable: true, get: () => true });
+    player.getPlayerResponse = () => ({
+      videoDetails: { videoId: 'blocked1234' },
+      playabilityStatus: {
+        status: 'UNPLAYABLE',
+        errorScreen: {
+          playerErrorMessageRenderer: {
+            subreason: {
+              runs: [
+                {
+                  webPageType: 'WEB_PAGE_TYPE_UNKNOWN',
+                  url: 'https://support.google.com/youtube/answer/3037019',
+                },
+              ],
+            },
+          },
+        },
+      },
+    });
+    player.loadVideoById = () => setTimeout(() => reloads.push(readParams()), 400);
+    video.dispatchEvent(new Event('timeupdate'));
+    await wait(4_200);
+    const paramsAfterRecovery = readParams();
+
+    // A server hold is retried sooner when ads were just removed from the page's own response.
+    player.getPlayerStateObject = () => ({ isBuffering: true });
+    player.getStatsForNerds = () => ({ buffer_health_seconds: '0.00 s', resolution: '0x0' });
+    const timeStall = async (videoId) => {
+      player.getPlayerResponse = () => ({ videoDetails: { videoId } });
+      const started = performance.now();
+      const reloaded = new Promise((resolve) => {
+        player.loadVideoById = () => resolve(performance.now() - started);
+      });
+      video.dispatchEvent(new Event('timeupdate'));
+      return Promise.race([reloaded, wait(5_000)]);
+    };
+    globalThis.ytInitialPlayerResponse = {
+      videoDetails: { videoId: 'inlineAds12', author: 'Demo' },
+      adPlacements: [{ id: 1 }],
+    };
+    const inlineStallMs = await timeStall('inlineAds12');
+    const otherStallMs = await timeStall('otherVideo1');
+    delete player.getPlayerStateObject;
+    delete player.loadVideoById;
+    delete player.getPlayerResponse;
+
     const addEnforcement = (wrapper) => {
       const element = document.createElement(wrapper);
       element.append(document.createElement('ytd-enforcement-message-view-model'));
@@ -1283,6 +1335,11 @@ try {
       mutedAfterSsap,
       dialogLeft,
       nestedLeft,
+      defaultParams,
+      reloads,
+      paramsAfterRecovery,
+      inlineStallMs,
+      otherStallMs,
     };
   });
   assert.ok(shieldChecks.hoverInspections <= 6, `${shieldChecks.hoverInspections} inspections`);
@@ -1293,6 +1350,11 @@ try {
   assert.equal(shieldChecks.mutedAfterSsap, false);
   assert.equal(shieldChecks.dialogLeft, false);
   assert.equal(shieldChecks.nestedLeft, false);
+  assert.equal(shieldChecks.defaultParams, 'eAE');
+  assert.deepEqual(shieldChecks.reloads, ['eAE', 'plain']);
+  assert.equal(shieldChecks.paramsAfterRecovery, 'eAE');
+  assert.ok(shieldChecks.inlineStallMs < 2_500, `inline ${shieldChecks.inlineStallMs}`);
+  assert.ok(shieldChecks.otherStallMs >= 3_000, `other ${shieldChecks.otherStallMs}`);
 
   const ytTabId = await worker.evaluate(async () => {
     const tabs = await chrome.tabs.query({ url: 'https://www.youtube.com/*' });

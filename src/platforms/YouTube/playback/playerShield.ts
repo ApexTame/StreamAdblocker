@@ -16,12 +16,14 @@ const PLAYER_VISIBLE_SELECTORS = [
   '#ytd-player > #container',
 ] as const;
 
-const RECOVERY_MODES: readonly YouTubeRecoveryMode[] = ['channel', 'oaeb', 'eafg'];
+const RECOVERY_MODES: readonly YouTubeRecoveryMode[] = ['noAds', 'plain'];
 const COALESCE_DELAY_MS = 180;
 const SSAP_CHECK_INTERVAL_MS = 600;
 const ENFORCEMENT_SEARCH_INTERVAL_MS = 1_000;
 const RELOAD_COOLDOWN_MS = 1_500;
 const STALL_TRIGGER_MS = 3_000;
+// The inline response cannot be requested without ads, so its server hold is expected.
+const INITIAL_AD_STALL_TRIGGER_MS = 1_000;
 
 interface YouTubePlayerElement extends HTMLElement {
   getStatsForNerds?: () =>
@@ -278,7 +280,7 @@ function unmaskHiddenPlayer(
   ctx.onBlocked({ source: 'video', quality: 'Recovered' });
 }
 
-function isYouTubePremiumUser(): boolean {
+export function isYouTubePremiumUser(): boolean {
   const masthead = document.getElementById('masthead');
   return masthead?.getAttribute('logo-type') === 'YOUTUBE_PREMIUM_LOGO';
 }
@@ -334,14 +336,20 @@ function recoverUnplayableResponse(
   } else {
     state.stallStartedAt = 0;
   }
-  const stallExpired = stalled && now - state.stallStartedAt >= STALL_TRIGGER_MS;
+  const stallTrigger =
+    state.recoveryAttempt === 0 && videoId === ctx.getInitialAdVideoId()
+      ? INITIAL_AD_STALL_TRIGGER_MS
+      : STALL_TRIGGER_MS;
+  const stallExpired = stalled && now - state.stallStartedAt >= stallTrigger;
 
   const attemptsLeft = state.recoveryAttempt < RECOVERY_MODES.length;
   if (!isUnplayable && !stallExpired) return buffering && attemptsLeft;
 
-  if (now - state.lastReloadAt < RELOAD_COOLDOWN_MS || !attemptsLeft) {
+  // Keep the mode while a reload is pending, because its request goes out a moment later.
+  if (now - state.lastReloadAt < RELOAD_COOLDOWN_MS) return true;
+  if (!attemptsLeft) {
     ctx.setRecoveryMode(undefined);
-    return attemptsLeft;
+    return false;
   }
 
   const nextMode = RECOVERY_MODES[state.recoveryAttempt++];

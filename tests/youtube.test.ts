@@ -8,6 +8,7 @@ import {
   isYouTubeShortsApiUrl,
 } from '../src/api/YouTube/endpoints.ts';
 import { hasObjectPath, pruneObjectPaths } from '../src/api/YouTube/objectPrune.ts';
+import { withNoAdsRequest } from '../src/api/YouTube/playerRequest.ts';
 import {
   cleanYouTubeTabTitle,
   extractYouTubePlayerProfile,
@@ -301,6 +302,37 @@ test('page-made JSON keeps player ad keys while renamed API responses are still 
   assert.equal(classifyYouTubeRequest(renamed), 'api');
   const rewritten = rewriteYouTubeJsonText(JSON.stringify(player), renamed, options);
   assert.equal(rewritten?.text, '{}');
+});
+
+test('withNoAdsRequest tags only player requests and keeps existing params', () => {
+  const context = { client: { clientName: 'WEB' } };
+  const player = { context, playbackContext: {}, videoId: 'abcDEF12345' };
+  assert.deepEqual(withNoAdsRequest(player), { ...player, params: 'eAE' });
+  assert.equal('params' in player, false);
+
+  // Existing params keep their bytes, whether plain, URL-safe, or percent-encoded.
+  const decode = (value: string) => Buffer.from(value, 'base64url').toString('latin1');
+  for (const params of ['ygUGbGFwdG9w', 'YAE=', 'YAE%3D', '-_-_']) {
+    const tagged = withNoAdsRequest({ ...player, params }) as { params: string };
+    assert.equal(decode(tagged.params), decode(decodeURIComponent(params)) + '\x78\x01', params);
+    assert.match(tagged.params, /^[\w-]+$/);
+  }
+  assert.deepEqual(withNoAdsRequest({ ...player, params: '%' }), { ...player, params: '%' });
+
+  const watch = { context, playerRequest: player, watchNextRequest: { videoId: 'x' } };
+  assert.deepEqual(withNoAdsRequest(watch), {
+    ...watch,
+    playerRequest: { ...player, params: 'eAE' },
+  });
+
+  for (const other of [
+    { context, browseId: 'FEwhat_to_watch' },
+    { playbackContext: {} },
+    [1],
+    'x',
+  ]) {
+    assert.equal(withNoAdsRequest(other), other);
+  }
 });
 
 test('rewriteYouTubeJsonText handles XSSI prefixes and respects video vs banners settings', () => {

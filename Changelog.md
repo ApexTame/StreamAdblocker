@@ -2,6 +2,7 @@
 
 - Improved: Less background work while scrolling YouTube and during busy Kick chats.
 - Fixed: YouTube's ad-block checks no longer detect the extension.
+- Fixed: YouTube videos no longer take about 10 seconds to start after an ad is blocked.
 
 # December 22, 2026
 

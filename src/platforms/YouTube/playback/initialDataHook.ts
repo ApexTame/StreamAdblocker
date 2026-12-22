@@ -1,3 +1,4 @@
+import { withNoAdsRequest } from '../../../api/YouTube/playerRequest.ts';
 import { extractYouTubePlayerProfile } from '../../../api/YouTube/profile.ts';
 import {
   hasYouTubeAdMarkers,
@@ -6,7 +7,8 @@ import {
   pruneYouTubePlayerPayload,
   pruneYouTubeShortsPayload,
 } from '../../../api/YouTube/prune.ts';
-import type { YouTubeHookContext, YouTubeRecoveryMode } from './types.ts';
+import { isYouTubePremiumUser } from './playerShield.ts';
+import type { YouTubeHookContext } from './types.ts';
 
 const nativeFnToString = Function.prototype.toString;
 const noop = (): undefined => undefined;
@@ -73,38 +75,6 @@ export function installYouTubePromiseGuard(realm: Window, ctx: YouTubeHookContex
   });
 }
 
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
-
-// Applies bounded client fallback tags to outbound /youtubei/v1/player payloads only
-// when recovery mode is active after an anti-adblock UNPLAYABLE response or stall.
-function applyRecoveryTags(value: unknown, mode: YouTubeRecoveryMode): void {
-  const root = asRecord(value);
-  if (!root || !('playbackContext' in root) || !('context' in root)) return;
-
-  const client = asRecord(asRecord(root.context)?.client);
-  if (client) {
-    if (
-      mode === 'channel' &&
-      (client.clientName === 'WEB' || client.clientName === 'WEB_EMBEDDED_PLAYER')
-    ) {
-      client.clientScreen = 'CHANNEL';
-    } else if (mode === 'oaeb') {
-      root.params = 'oAEBogYBLg';
-    } else if (mode === 'eafg') {
-      root.params = 'eAFgAQ';
-    }
-  }
-
-  const contentContext = asRecord(asRecord(root.playbackContext)?.contentPlaybackContext);
-  if (contentContext && typeof contentContext.referer === 'string') {
-    contentContext.referer = contentContext.referer.replace(/(?:#reloadxhr)?$/, '#reloadxhr');
-  }
-}
-
 export function installYouTubeJsonParseHook(realm: Window, ctx: YouTubeHookContext): void {
   const realmGlobal = realm as unknown as typeof globalThis;
   const nativeParse = realmGlobal.JSON.parse;
@@ -128,9 +98,9 @@ export function installYouTubeJsonParseHook(realm: Window, ctx: YouTubeHookConte
 
   const nativeStringify = realmGlobal.JSON.stringify;
   realmGlobal.JSON.stringify = proxyApply(nativeStringify, (target, thisArg, args) => {
-    const mode = ctx.getRecoveryMode();
-    if (mode && ctx.getConfig().video && args[0] && typeof args[0] === 'object') {
-      applyRecoveryTags(args[0], mode);
+    if (ctx.getConfig().video && ctx.getRecoveryMode() !== 'plain') {
+      const tagged = withNoAdsRequest(args[0]);
+      if (tagged !== args[0] && !isYouTubePremiumUser()) args[0] = tagged;
     }
     return Reflect.apply(target, thisArg, args);
   });
@@ -151,7 +121,10 @@ export function installYouTubeInitialDataHook(
     const config = ctx.getConfig();
     if (!config.video || !value || typeof value !== 'object') return value;
     const { changed } = pruneYouTubePlayerPayload(value);
-    if (changed) ctx.onBlocked({ source: 'video', quality: 'Video' });
+    if (changed) {
+      if (profile) ctx.setInitialAdVideoId(profile.id);
+      ctx.onBlocked({ source: 'video', quality: 'Video' });
+    }
     return value;
   };
 

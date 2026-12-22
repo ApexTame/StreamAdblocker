@@ -8,7 +8,8 @@ export interface YouTubeBlockEvent {
   quality?: string;
 }
 
-export type YouTubeRecoveryMode = 'channel' | 'oaeb' | 'eafg';
+// 'plain' sends player requests untouched, in case YouTube stops accepting the no-ads request.
+export type YouTubeRecoveryMode = 'noAds' | 'plain';
 
 export interface YouTubeHookContext {
   getConfig: () => YouTubeRuntimeConfig;
@@ -16,4 +17,7 @@ export interface YouTubeHookContext {
   onProfile?: (profile: { id: string; displayName: string }) => void;
   getRecoveryMode: () => YouTubeRecoveryMode | undefined;
   setRecoveryMode: (mode: YouTubeRecoveryMode | undefined) => void;
+  /** Video whose ads were removed from the page's inline player response. */
+  getInitialAdVideoId: () => string | undefined;
+  setInitialAdVideoId: (videoId: string) => void;
 }
