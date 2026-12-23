@@ -119,7 +119,7 @@ const settingsWatcher = createSettingsWatcher((settings) => {
   );
 });
 
-watchNavigation(syncChannel);
+watchNavigation(syncChannel, reportBadge);
 
 window.addEventListener('message', (event) => {
   if (event.source !== window || event.origin !== location.origin || !event.data) return;

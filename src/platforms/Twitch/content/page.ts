@@ -288,9 +288,9 @@ function installTwitchPage(): void {
 
   const stopGapJumper = startGapJumper({
     shouldCatchUp: () => {
+      if (catchUpUntil <= Date.now()) return false;
       const channel = channelFromUrl(location.href);
-      if (!channel || channel !== recoveryChannel || isBypassed(channel)) return false;
-      return catchUpUntil > Date.now();
+      return Boolean(channel && channel === recoveryChannel && !isBypassed(channel));
     },
     onCatchUp: () => {
       catchUpUntil = 0;

@@ -84,7 +84,7 @@ const settingsWatcher = createSettingsWatcher((settings) => {
   );
 });
 
-watchNavigation(syncVideo);
+watchNavigation(syncVideo, reportBadge);
 document.addEventListener('yt-navigate-finish', syncVideo);
 
 window.addEventListener('message', (event) => {

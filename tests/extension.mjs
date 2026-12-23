@@ -202,6 +202,14 @@ await context.route('https://**/*', async (route) => {
       'application/json',
     );
   }
+  if (url.startsWith('https://www.youtube.com/youtubei/v1/browse')) {
+    return serve(
+      JSON.stringify({
+        contents: [{ adSlotRenderer: { id: 'feed-ad' } }, { videoRenderer: { videoId: 'real1' } }],
+      }),
+      'application/json',
+    );
+  }
   if (url.startsWith('https://www.youtube.com/youtubei/v1/dynamic_test')) {
     return serve(
       JSON.stringify({
@@ -574,6 +582,28 @@ try {
     await popup.locator('#' + id).click();
     await popup.waitForSelector('#' + id + ':enabled');
   };
+  // Turning a platform off hides its badge, and turning it back on restores the count.
+  const waitForBadge = async (tabId, expected) => {
+    let text;
+    for (let i = 0; i < 30; i++) {
+      text = await worker.evaluate((id) => chrome.action.getBadgeText({ tabId: id }), tabId);
+      if (text === expected) break;
+      await delay(100);
+    }
+    assert.equal(text, expected);
+  };
+  await waitForBadge(twitchTabId, '3');
+  await toggle('platform-twitch');
+  await waitForBadge(twitchTabId, '');
+  await toggle('platform-twitch');
+  await waitForBadge(twitchTabId, '3');
+  // Tab listeners would wake the background for every tab on every site.
+  assert.deepEqual(
+    await worker.evaluate(() =>
+      ['onActivated', 'onUpdated', 'onRemoved'].map((name) => chrome.tabs[name].hasListeners()),
+    ),
+    [false, false, false],
+  );
   // Toggling Adblocker notification ON shows the notice immediately on an already-open tab (no reload needed).
   await toggle('indicator');
   assert.deepEqual(await registrations(), [
@@ -1131,6 +1161,10 @@ try {
     const dynamicJson = await (
       await fetch('https://www.youtube.com/youtubei/v1/dynamic_test?key=demo')
     ).json();
+    const feedJson = await (
+      await fetch('https://www.youtube.com/youtubei/v1/browse?key=demo')
+    ).json();
+    const feedTextJson = JSON.parse('{"contents":[{"adSlotRenderer":{}},{"videoRenderer":{}}]}');
     // YouTube peeks at a clone, cancels it, then reads the original body as a stream.
     const watchResponse = await fetch('https://www.youtube.com/youtubei/v1/get_watch?key=demo');
     const watchPeek = watchResponse.clone().body.getReader();
@@ -1215,6 +1249,8 @@ try {
       dynamicHasAds: 'adPlacements' in dynamicJson,
       dynamicMessages: Object.keys(dynamicJson.auxiliaryUi?.messageRenderers ?? {}),
       shortsEntries: shortsJson.entries.length,
+      feedContents: feedJson.contents,
+      feedTextContents: feedTextJson.contents,
       watchUrl: watchResponse.url,
       watchFirstByte,
       watchJson: JSON.parse(watchText),
@@ -1238,6 +1274,8 @@ try {
   assert.equal(youtubeChecks.dynamicHasAds, false);
   assert.deepEqual(youtubeChecks.dynamicMessages, ['bkaEnforcementMessageViewModel']);
   assert.equal(youtubeChecks.shortsEntries, 1);
+  assert.deepEqual(youtubeChecks.feedContents, [{ videoRenderer: { videoId: 'real1' } }]);
+  assert.deepEqual(youtubeChecks.feedTextContents, [{ videoRenderer: {} }]);
   assert.equal(youtubeChecks.watchUrl, 'https://www.youtube.com/youtubei/v1/get_watch?key=demo');
   assert.equal(youtubeChecks.watchFirstByte, '['.charCodeAt(0));
   assert.deepEqual(youtubeChecks.watchJson, [

@@ -202,10 +202,16 @@ function hasFeedMarker(value: unknown): boolean {
 // Prunes feed ads from JSON text the page parses itself, such as inline mobile page data.
 // Player ad keys must survive here: YouTube parses bait player responses and treats any
 // missing key as proof of an ad blocker. Real ones are cleaned when they are fetched.
-export function pruneYouTubeParsedText(payload: unknown, options: RewriteOptions): PruneResult {
-  return options.banners && hasFeedMarker(payload)
-    ? pruneYouTubeFeedPayload(payload)
-    : { changed: false, prunedCount: 0 };
+export function pruneYouTubeParsedText(
+  payload: unknown,
+  options: RewriteOptions,
+  rawText?: unknown,
+): PruneResult {
+  if (!options.banners || !hasFeedMarker(payload)) return { changed: false, prunedCount: 0 };
+  if (typeof rawText === 'string' && !hasYouTubeAdMarkers(rawText)) {
+    return { changed: false, prunedCount: 0 };
+  }
+  return pruneYouTubeFeedPayload(payload);
 }
 
 // Unified dynamic pruner for network payloads so even renamed or cached YouTube API responses

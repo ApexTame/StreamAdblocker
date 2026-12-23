@@ -11,6 +11,7 @@ import type { YouTubeHookContext } from './types.ts';
 
 const STRIP_RESPONSE_HEADERS = ['content-length', 'content-encoding', 'etag', 'content-range'];
 const hookedRealms = new WeakSet<Window>();
+const feedCleanedResponses = new WeakSet<object>();
 
 function replaceResponseBody(realm: Window, response: Response, body: BodyInit): Response {
   const realmGlobal = realm as unknown as typeof globalThis;
@@ -52,6 +53,9 @@ function streamRewrittenBody(
 function isNetworkUrl(url: string): boolean {
   return /^https?:/i.test(url);
 }
+
+// The fetch hook already removed feed ads from these, so walking the parsed copy is wasted work.
+const FEED_CLEANED_KINDS = new Set<YouTubeRequestKind>(['feed', 'watch', 'api']);
 
 function shouldInspectKind(kind: YouTubeRequestKind, video: boolean, banners: boolean): boolean {
   if (kind === 'watch' || kind === 'api') return video || banners;
@@ -135,6 +139,11 @@ function installFetchHook(realm: Window, ctx: YouTubeHookContext): void {
       return response;
     }
 
+    const markCleaned = (result: Response): Response => {
+      if (config.banners && FEED_CLEANED_KINDS.has(kind)) feedCleanedResponses.add(result);
+      return result;
+    };
+
     let reported = false;
     const rewrite = (original: string): string | undefined => {
       const rewritten = rewriteYouTubeJsonText(original, rawUrl, config, base);
@@ -149,10 +158,8 @@ function installFetchHook(realm: Window, ctx: YouTubeHookContext): void {
     };
 
     if (kind === 'watch' && response.body) {
-      return replaceResponseBody(
-        realm,
-        response,
-        streamRewrittenBody(realm, response.body, rewrite),
+      return markCleaned(
+        replaceResponseBody(realm, response, streamRewrittenBody(realm, response.body, rewrite)),
       );
     }
 
@@ -163,7 +170,9 @@ function installFetchHook(realm: Window, ctx: YouTubeHookContext): void {
     if (!text) return response;
 
     const rewritten = rewrite(text);
-    return rewritten === undefined ? response : replaceResponseBody(realm, response, rewritten);
+    return markCleaned(
+      rewritten === undefined ? response : replaceResponseBody(realm, response, rewritten),
+    );
   });
 }
 
@@ -181,14 +190,16 @@ function installResponseJsonHook(realm: Window, ctx: YouTubeHookContext): void {
         ? thisArg.url
         : '';
     if (!isNetworkUrl(responseUrl)) return promise;
+    const feedCleaned = feedCleanedResponses.has(thisArg as object);
     return promise.then((parsed: unknown) => {
       const profile = extractYouTubePlayerProfile(parsed);
       if (profile?.displayName) {
         ctx.onProfile?.({ id: profile.id, displayName: profile.displayName });
       }
+      const config = ctx.getConfig();
       const outcome = pruneYouTubeDynamicObject(
         parsed,
-        ctx.getConfig(),
+        { video: config.video, banners: config.banners && !feedCleaned },
         responseUrl,
         location.href,
       );

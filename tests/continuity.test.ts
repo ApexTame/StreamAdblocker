@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { findGapTarget, findLiveCatchUpTarget } from '../src/platforms/Twitch/player/continuity.ts';
+import {
+  findGapTarget,
+  findLiveCatchUpTarget,
+  startGapJumper,
+} from '../src/platforms/Twitch/player/continuity.ts';
 import type { BackupPool } from '../src/platforms/Twitch/playback/backups.ts';
 import { recovery } from '../src/platforms/Twitch/playback/recovery.ts';
 import type { Activity } from '../src/shared/types.ts';
@@ -93,6 +97,61 @@ test('cancelling a poll throws AbortError without emitting stale activity', asyn
   };
   await assert.rejects(poll(windowAt(12, 500, true), controller.signal), { name: 'AbortError' });
   assert.deepEqual(events, []);
+});
+
+test('the gap jumper sleeps until a video plays and still crosses a stall', (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const listeners = new Map<string, () => void>();
+  const video = {
+    paused: true,
+    seeking: false,
+    ended: false,
+    readyState: 4,
+    duration: Infinity,
+    currentTime: 10.1,
+    buffered: { length: 2, start: (i: number) => [0, 11.5][i]!, end: (i: number) => [10, 20][i]! },
+  };
+  let scans = 0;
+  const globals = {
+    window: globalThis,
+    document: {
+      querySelectorAll: () => {
+        scans += 1;
+        return [video];
+      },
+      addEventListener: (type: string, listener: () => void) => listeners.set(type, listener),
+      removeEventListener: (type: string) => listeners.delete(type),
+    },
+  };
+  Object.assign(globalThis, globals);
+  t.after(() => {
+    for (const name of Object.keys(globals)) Reflect.deleteProperty(globalThis, name);
+  });
+
+  const dispose = startGapJumper();
+  t.mock.timers.tick(5_000);
+  assert.equal(scans, 0);
+
+  video.paused = false;
+  listeners.get('timeupdate')?.();
+  t.mock.timers.tick(1_500);
+  assert.equal(video.currentTime, 11.55);
+
+  video.paused = true;
+  t.mock.timers.tick(500);
+  const idleScans = scans;
+  t.mock.timers.tick(5_000);
+  assert.equal(scans, idleScans);
+
+  video.paused = false;
+  listeners.get('play')?.();
+  t.mock.timers.tick(500);
+  assert.equal(scans, idleScans + 1);
+
+  dispose();
+  t.mock.timers.tick(5_000);
+  assert.equal(scans, idleScans + 1);
+  assert.equal(listeners.size, 0);
 });
 
 test('findGapTarget jumps over small buffer holes and leaves normal playback alone', () => {

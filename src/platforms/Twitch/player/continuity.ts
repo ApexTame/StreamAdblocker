@@ -7,6 +7,7 @@ const NUDGE_S = 0.05;
 const MAX_LIVE_DRIFT_S = 18;
 const TARGET_LIVE_BUFFER_S = 4;
 const CATCHUP_COOLDOWN_MS = 10_000;
+const START_EVENTS = ['play', 'playing', 'waiting', 'timeupdate'] as const;
 
 export function findGapTarget(buffered: TimeRanges, currentTime: number): number | undefined {
   for (let i = 0; i < buffered.length; i++) {
@@ -46,13 +47,24 @@ export interface ContinuityOptions {
 
 // Nudges a playing <video> past tiny MSE buffer holes and performs one-shot post-break
 // live catch-up if severe buffer drift accumulated during an archive/blank fallback.
+// The timer only runs while a video is playing. A player may start before it joins the page,
+// where its play event is missed, so later playback events also start the timer.
 export function startGapJumper(options: ContinuityOptions = {}) {
   const seen = new WeakMap<HTMLVideoElement, { time: number; ticks: number }>();
   const lastCatchUp = new WeakMap<HTMLVideoElement, number>();
-  const timer = window.setInterval(() => {
+  let timer: number | undefined;
+
+  const stop = () => {
+    window.clearInterval(timer);
+    timer = undefined;
+  };
+
+  const tick = () => {
+    let playing = false;
     const allowCatchUp = options.shouldCatchUp?.() ?? false;
     const now = Date.now();
     for (const video of document.querySelectorAll('video')) {
+      if (!video.paused) playing = true;
       try {
         if (video.paused || video.seeking || video.ended || video.readyState < 2) {
           seen.delete(video);
@@ -88,6 +100,16 @@ export function startGapJumper(options: ContinuityOptions = {}) {
         seen.delete(video);
       }
     }
-  }, TICK_MS);
-  return () => window.clearInterval(timer);
+    if (!playing) stop();
+  };
+
+  const start = () => {
+    timer ??= window.setInterval(tick, TICK_MS);
+  };
+  for (const type of START_EVENTS) document.addEventListener(type, start, true);
+
+  return () => {
+    for (const type of START_EVENTS) document.removeEventListener(type, start, true);
+    stop();
+  };
 }

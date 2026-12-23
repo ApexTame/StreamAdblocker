@@ -12,7 +12,12 @@ import {
 } from '../shared/settings.ts';
 import type { ProtectionState, TabStatus } from '../shared/types.ts';
 import { clearTabBadge, updateTabBadge } from './badge.ts';
-import { PLATFORM_HANDLERS, PLATFORM_REGISTRY, platformFromUrl } from './registry.ts';
+import {
+  PLATFORM_HANDLERS,
+  PLATFORM_REGISTRY,
+  platformFromUrl,
+  type PlatformHandler,
+} from './registry.ts';
 
 function resolveProtectionState(
   platform: PlatformId,
@@ -144,6 +149,9 @@ async function syncBadgesForSettings(settings: Settings) {
         const channel = handler.channelFromUrl(tab.url ?? '');
         if (!active || handler.isWhitelisted(settings, channel)) {
           await clearTabBadge(tab.id);
+        } else {
+          // Frozen tabs may never answer, so saving settings must not wait for them.
+          void restoreTabBadge(tab.id, handler, settings, channel);
         }
       }
     }
@@ -152,7 +160,7 @@ async function syncBadgesForSettings(settings: Settings) {
   }
 }
 
-const tabRouteKeys = new Map<number, string>();
+let lastBadgeGen = 0;
 const tabBadgeGen = new Map<number, number>();
 const KICK_PROFILE_TTL_MS = 10 * 60_000;
 const kickProfileCache = new Map<
@@ -224,9 +232,36 @@ async function fetchYouTubeFallbackProfile(
 }
 
 function bumpBadgeGen(tabId: number): number {
-  const next = (tabBadgeGen.get(tabId) ?? 0) + 1;
-  tabBadgeGen.set(tabId, next);
-  return next;
+  lastBadgeGen += 1;
+  setBounded(tabBadgeGen, tabId, lastBadgeGen, 64);
+  return lastBadgeGen;
+}
+
+async function readTabCounters(tabId: number, channel: string | undefined) {
+  const info = await api.tabs
+    .sendMessage(tabId, { type: 'counters' }, { frameId: 0 })
+    .catch(() => undefined);
+  return info?.channel === channel ? info : undefined;
+}
+
+async function restoreTabBadge(
+  tabId: number,
+  handler: PlatformHandler,
+  settings: Settings,
+  channel: string | undefined,
+): Promise<void> {
+  const gen = bumpBadgeGen(tabId);
+  const current = await readTabCounters(tabId, channel);
+  if (!current || tabBadgeGen.get(tabId) !== gen) return;
+  const state = resolveProtectionState(
+    handler.id,
+    settings,
+    channel,
+    current.state === 'blocking',
+    false,
+    current.subscribed === true,
+  );
+  await updateTabBadge(tabId, sanitizeCount(current.blocked), state);
 }
 
 async function tabStatus(tabId: number): Promise<TabStatus> {
@@ -240,11 +275,7 @@ async function tabStatus(tabId: number): Promise<TabStatus> {
   const platform = platformFromUrl(url) ?? 'twitch';
   const handler = PLATFORM_REGISTRY[platform];
   const channel = handler.channelFromUrl(url);
-  tabRouteKeys.set(tabId, `${platform}:${channel ?? ''}`);
-  const info = await api.tabs
-    .sendMessage(tabId, { type: 'counters' }, { frameId: 0 })
-    .catch(() => undefined);
-  const current = info?.channel === channel ? info : undefined;
+  const current = await readTabCounters(tabId, channel);
 
   const state = resolveProtectionState(
     platform,
@@ -305,21 +336,6 @@ async function tabStatus(tabId: number): Promise<TabStatus> {
   };
 }
 
-async function syncActivatedTabBadge(tabId: number): Promise<void> {
-  try {
-    const tab = await api.tabs.get(tabId);
-    const url = tab.url ?? '';
-    if (!platformFromUrl(url)) {
-      bumpBadgeGen(tabId);
-      await clearTabBadge(tabId);
-      return;
-    }
-    await tabStatus(tabId);
-  } catch {
-    // Ignore tabs that closed or cannot be queried.
-  }
-}
-
 api.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
   const keys = Object.keys(changes);
@@ -336,40 +352,8 @@ api.runtime.onStartup.addListener(() => {
   void refresh();
 });
 
-api.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (changeInfo.status === 'loading') {
-    tabRouteKeys.delete(tabId);
-    bumpBadgeGen(tabId);
-    void clearTabBadge(tabId);
-    return;
-  }
-  if (!changeInfo.url) return;
-  const platform = platformFromUrl(changeInfo.url);
-  if (!platform) {
-    tabRouteKeys.delete(tabId);
-    bumpBadgeGen(tabId);
-    void clearTabBadge(tabId);
-    return;
-  }
-  const channel = PLATFORM_REGISTRY[platform].channelFromUrl(changeInfo.url) ?? '';
-  const nextKey = `${platform}:${channel}`;
-  const prevKey = tabRouteKeys.get(tabId);
-  tabRouteKeys.set(tabId, nextKey);
-  if (prevKey !== undefined && prevKey !== nextKey) {
-    bumpBadgeGen(tabId);
-    void clearTabBadge(tabId);
-  }
-});
-
-api.tabs.onActivated.addListener(({ tabId }) => {
-  void syncActivatedTabBadge(tabId);
-});
-
-api.tabs.onRemoved.addListener((tabId) => {
-  tabRouteKeys.delete(tabId);
-  tabBadgeGen.delete(tabId);
-});
-
+// Browsers keep a tab's badge until it loads a new page, and content scripts report in-page
+// navigation. Tab listeners would only wake this worker for every tab on every site.
 api.runtime.onMessage.addListener((message, sender, reply) => {
   if (sender.id !== api.runtime.id || !message || typeof message !== 'object') return;
 
@@ -383,7 +367,6 @@ api.runtime.onMessage.addListener((message, sender, reply) => {
     const url = sender.tab.url ?? sender.url ?? '';
     const platform = platformFromUrl(url) ?? 'twitch';
     const channel = PLATFORM_REGISTRY[platform].channelFromUrl(url);
-    tabRouteKeys.set(tabId, `${platform}:${channel ?? ''}`);
     const gen = bumpBadgeGen(tabId);
     if (!subscribed) addTotalBlocked(platform, delta);
     void getSettingsCached().then((settings) => {

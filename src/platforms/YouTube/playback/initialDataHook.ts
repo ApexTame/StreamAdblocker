@@ -1,7 +1,6 @@
 import { withNoAdsRequest } from '../../../api/YouTube/playerRequest.ts';
 import { extractYouTubePlayerProfile } from '../../../api/YouTube/profile.ts';
 import {
-  hasYouTubeAdMarkers,
   pruneYouTubeFeedPayload,
   pruneYouTubeParsedText,
   pruneYouTubePlayerPayload,
@@ -88,9 +87,7 @@ export function installYouTubeJsonParseHook(realm: Window, ctx: YouTubeHookConte
         ctx.onProfile?.({ id: profile.id, displayName: profile.displayName });
       }
     }
-    if (typeof raw === 'string' && !hasYouTubeAdMarkers(raw)) return parsed;
-
-    if (pruneYouTubeParsedText(parsed, ctx.getConfig()).changed) {
+    if (pruneYouTubeParsedText(parsed, ctx.getConfig(), raw).changed) {
       ctx.onBlocked({ source: 'banners' });
     }
     return parsed;

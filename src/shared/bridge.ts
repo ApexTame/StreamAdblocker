@@ -9,6 +9,8 @@ export interface BadgeReport {
 }
 
 export function reportTabBadge(report: BadgeReport): void {
+  // The badge only counts the top frame, so embedded frames must not wake the background.
+  if (window !== window.top) return;
   try {
     void api.runtime.sendMessage({ type: 'badge', ...report }).catch(() => {});
   } catch {
@@ -16,8 +18,12 @@ export function reportTabBadge(report: BadgeReport): void {
   }
 }
 
-export function watchNavigation(onNavigate: () => void): void {
-  window.addEventListener('pageshow', onNavigate);
+export function watchNavigation(onNavigate: () => void, onRestore: () => void): void {
+  window.addEventListener('pageshow', (event) => {
+    onNavigate();
+    // Browsers clear the badge on navigation, including back to a page kept in memory.
+    if (event.persisted) onRestore();
+  });
   window.addEventListener('popstate', onNavigate);
   window.navigation?.addEventListener('currententrychange', onNavigate);
 }

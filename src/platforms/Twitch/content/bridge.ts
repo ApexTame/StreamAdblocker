@@ -134,7 +134,7 @@ const settingsWatcher = createSettingsWatcher((settings) => {
   );
 });
 
-watchNavigation(() => syncChannel(true));
+watchNavigation(() => syncChannel(true), reportBadge);
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
   const channel = syncChannel(true);
