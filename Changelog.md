@@ -1,6 +1,10 @@
+# December 24, 2026
+
+- Improved: The Blocking ads notice on Twitch now counts down to the end of the ad break when Twitch shares its length.
+- Fixed: Twitch streams buffer less during and after ad breaks, including on streams with longer segments.
+
 # December 23, 2026
 
-- Fixed: Twitch streams buffer less during and after ad breaks, including on streams with longer segments.
 - Improved: YouTube videos start as fast as they do without the extension.
 - Improved: Less background work while scrolling YouTube and during busy Kick chats.
 - Fixed: YouTube's ad-block checks no longer detect the extension.

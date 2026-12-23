@@ -819,6 +819,15 @@ try {
   });
   await badge.getByText('Blocking ads').waitFor();
   assert.equal(await badge.getByText('HD').count(), 0);
+  // Twitch's commercial length turns the notice timer into a countdown.
+  const readSeconds = async () => {
+    const [minutes, seconds] = (await badge.locator('time').textContent()).split(':').map(Number);
+    return minutes * 60 + seconds;
+  };
+  const firstReading = await readSeconds();
+  assert.ok(firstReading > 170 && firstReading <= 180, `unexpected countdown ${firstReading}`);
+  await delay(1500);
+  assert.ok((await readSeconds()) < firstReading);
   let hermesBadge = '';
   for (let i = 0; i < 20; i++) {
     hermesBadge = await worker.evaluate(

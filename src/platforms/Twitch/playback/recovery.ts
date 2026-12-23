@@ -88,6 +88,7 @@ export function recovery({
   let generation = 0;
   let breakEpoch = 0;
   let changed = false;
+  let remainingSec: number | undefined;
   let lastSeq: number | undefined;
   let advancedAt = 0;
   let lastHdUpgradeAt = 0;
@@ -167,7 +168,13 @@ export function recovery({
     if (source) {
       changed = true;
       active = true;
-      onActivity?.({ id: channel, state: 'blocking', source, ...(quality ? { quality } : {}) });
+      onActivity?.({
+        id: channel,
+        state: 'blocking',
+        source,
+        ...(quality ? { quality } : {}),
+        ...(remainingSec !== undefined ? { remainingSec } : {}),
+      });
     }
   }
 
@@ -251,6 +258,7 @@ export function recovery({
     const current = ++generation;
     const detection = detectAds(body);
     const now = Date.now();
+    remainingSec = detection.remainingSec;
 
     if (detection.kind === 'none') {
       const native = alignLive(body, timeline, changed);

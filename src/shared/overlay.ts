@@ -41,9 +41,11 @@ function mountOverlay(player: HTMLElement) {
   return {
     attached: (target?: HTMLElement) => target === player && host.parentElement === player,
     connected: () => host.isConnected && player.isConnected,
-    update(start: number) {
-      const elapsed = formatTime(Math.floor((performance.now() - start) / 1000));
-      if (time && time.textContent !== elapsed) time.textContent = elapsed;
+    update({ start, end }: { start: number; end: number | undefined }) {
+      const now = performance.now();
+      const seconds = end === undefined ? (now - start) / 1000 : Math.ceil((end - now) / 1000);
+      const text = formatTime(seconds);
+      if (time && time.textContent !== text) time.textContent = text;
     },
     remove() {
       host.remove();
@@ -90,6 +92,9 @@ interface AdShieldOptions {
 }
 
 const OVERLAY_TICK_MS = 1_000;
+// Playlist-derived estimates move in whole segments, so only a larger change (a chained ad
+// break) moves a running countdown.
+const COUNTDOWN_DRIFT_MS = 8_000;
 
 export function createAdShield({
   currentId,
@@ -98,7 +103,7 @@ export function createAdShield({
   readCssEnabled = false,
 }: AdShieldOptions = {}): AdShield {
   let enabled: boolean | undefined = readCssEnabled ? undefined : false;
-  let activity: { id: string; start: number; expires: number } | undefined;
+  let activity: { id: string; start: number; end: number | undefined; expires: number } | undefined;
   let overlay: ReturnType<typeof mountOverlay> | undefined;
   let timer: number | undefined;
 
@@ -139,7 +144,7 @@ export function createAdShield({
       return;
     }
     if (!relocate && overlay?.connected()) {
-      overlay.update(activity.start);
+      overlay.update(activity);
       return;
     }
     const player = findActivePlayer();
@@ -152,7 +157,7 @@ export function createAdShield({
       overlay?.remove();
       overlay = mountOverlay(player);
     }
-    overlay.update(activity.start);
+    overlay.update(activity);
   }
 
   const relocate = () => sync(true);
@@ -184,9 +189,16 @@ export function createAdShield({
         return;
       }
       const now = performance.now();
+      const previous = activity?.id === event.id ? activity : undefined;
+      let end = previous?.end;
+      if (event.remainingSec !== undefined) {
+        const next = now + event.remainingSec * 1_000;
+        if (end === undefined || Math.abs(next - end) > COUNTDOWN_DRIFT_MS) end = next;
+      }
       activity = {
         id: event.id,
-        start: activity?.id === event.id ? activity.start : now,
+        start: previous?.start ?? now,
+        end,
         expires: now + ttlMs,
       };
       if (isEnabled()) {

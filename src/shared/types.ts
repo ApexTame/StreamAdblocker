@@ -17,6 +17,7 @@ export interface Activity {
   state: 'blocking' | 'idle';
   source?: BlockSource;
   quality?: string;
+  remainingSec?: number;
 }
 
 export interface AdBlockedEvent {
@@ -67,6 +68,9 @@ export function isActivity(value: unknown): value is Activity {
     if (typeof value.quality !== 'string' || !/^[A-Za-z0-9]{1,12}$/.test(value.quality)) {
       return false;
     }
+  }
+  if ('remainingSec' in value && value.remainingSec !== undefined) {
+    if (!Number.isFinite(value.remainingSec) || Number(value.remainingSec) < 0) return false;
   }
   return true;
 }

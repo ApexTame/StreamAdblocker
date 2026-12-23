@@ -18,7 +18,7 @@ import {
   streamFromUrl,
 } from '../src/platforms/Twitch/playback/hls.ts';
 import { filterPlaylists } from '../src/platforms/Twitch/playback/playback.ts';
-import type { Activity } from '../src/shared/types.ts';
+import { isActivity, type Activity } from '../src/shared/types.ts';
 
 const origin = 'https://usher.ttvnw.net/api/v2/channel/hls/';
 const cdn = 'https://test.playlist.ttvnw.net/v1/playlist/';
@@ -474,6 +474,50 @@ test('non-stitched active ad markers over live video strip cleanly and emit HD b
     await poll();
   }
   assert.equal(events.at(-1)?.state, 'idle');
+});
+
+test('reports the time left in an ad break from Twitch pod metadata', async () => {
+  const at = (sec: number) => new Date(Date.UTC(2026, 0, 1) + sec * 1000).toISOString();
+  const pod = (position: number, start: number, filled: number) =>
+    `#EXT-X-DATERANGE:ID="stitched-ad-${start}",CLASS="twitch-stitched-ad",START-DATE="${at(start)}",DURATION=30.235,` +
+    `X-TV-TWITCH-AD-POD-FILLED-DURATION="${filled}",X-TV-TWITCH-AD-POD-POSITION="${position}"`;
+  const segment = (start: number, title: string) =>
+    `#EXT-X-PROGRAM-DATE-TIME:${at(start)}\n#EXTINF:2.000,${title}\nhttps://a.ttvnw.net/${start}.ts`;
+  const left = (...lines: string[]) => detectAds(['#EXTM3U', ...lines].join('\n')).remainingSec;
+
+  // Announced ahead of the first ad segment, then counted against the playlist's newest segment.
+  assert.equal(left(segment(96, 'live'), pod(0, 100, 180)), 182);
+  assert.equal(left(pod(0, 100, 180), segment(100, 'Amazon|1')), 178);
+  // Later ads repeat the pod length and must not extend it.
+  assert.equal(left(pod(0, 100, 180), pod(1, 130, 180), segment(130, 'Amazon|2')), 148);
+  // A chained pod does extend it, and a finished one reports nothing.
+  assert.equal(left(pod(0, 100, 30), pod(0, 130, 60), segment(130, 'Amazon|2')), 58);
+  assert.equal(left(pod(0, 100, 30), segment(130, 'live')), undefined);
+  assert.equal(
+    left(
+      `#EXT-X-DATERANGE:ID="slot",CLASS="twitch-maf-ad",START-DATE="${at(100)}",PLANNED-DURATION=60.000`,
+      segment(100, 'live'),
+    ),
+    58,
+  );
+  // Without pod metadata or segment times the length is unknown.
+  assert.equal(detectAds(ad(20)).remainingSec, undefined);
+  assert.equal(left(pod(0, 100, 180), '#EXTINF:2,Amazon|1\nhttps://a.ttvnw.net/1.ts'), undefined);
+
+  const { fetch, state, events, poll } = fixture();
+  await (await fetch(master)).text();
+  state.native = [
+    '#EXTM3U',
+    '#EXT-X-MEDIA-SEQUENCE:20',
+    pod(0, 100, 180),
+    segment(100, 'Amazon|1'),
+  ].join('\n');
+  await poll();
+  assert.equal(events.at(-1)?.state, 'blocking');
+  assert.equal(events.at(-1)?.remainingSec, 178);
+  assert.equal(isActivity(events.at(-1)), true);
+  assert.equal(isActivity({ id: 'demo', state: 'blocking', remainingSec: Number.NaN }), false);
+  assert.equal(isActivity({ id: 'demo', state: 'blocking', remainingSec: '178' }), false);
 });
 
 test('parseCommercialEvent extracts Hermes/PubSub ad break durations and ignores unrelated messages', () => {

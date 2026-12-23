@@ -10,6 +10,7 @@ export interface AdDetection {
   trailingLiveOnly: boolean;
   stitched: boolean;
   activeMarker: boolean;
+  remainingSec?: number | undefined;
 }
 
 interface ParsedSegment {
@@ -206,6 +207,32 @@ function collectStitchedMetadata(lines: string[]) {
   return { ranges, sources };
 }
 
+// Every ad in a Twitch pod repeats the whole pod's length, and the pod's first marker stays
+// listed until the break ends. Measured against the newest segment instead of the viewer's
+// clock, which can be wrong.
+function remainingAdSeconds(lines: string[], segments: ParsedSegment[]): number | undefined {
+  const last = segments.at(-1);
+  if (last?.time === undefined) return;
+  const edge = last.time + last.duration * 1000;
+
+  let end = edge;
+  for (const line of lines) {
+    if (!line.startsWith('#EXT-X-DATERANGE:')) continue;
+    let length: number;
+    if (isStitchedMarker(line)) {
+      if (Number(quotedAttr(line, 'X-TV-TWITCH-AD-POD-POSITION')) !== 0) continue;
+      length = parseFloat(quotedAttr(line, 'X-TV-TWITCH-AD-POD-FILLED-DURATION'));
+    } else if (quotedAttr(line, 'CLASS') === 'twitch-maf-ad') {
+      length = numericAttr(line, 'PLANNED-DURATION');
+    } else {
+      continue;
+    }
+    const podEnd = Date.parse(quotedAttr(line, 'START-DATE')) + length * 1000;
+    if (podEnd > end) end = podEnd;
+  }
+  return end > edge ? (end - edge) / 1000 : undefined;
+}
+
 export function detectAds(body: string): AdDetection {
   if (!ANY_AD_HINT_RE.test(body)) {
     return {
@@ -258,6 +285,7 @@ export function detectAds(body: string): AdDetection {
   }
 
   const activeMarker = trimmed.some(isActiveAdMarker);
+  const remainingSec = remainingAdSeconds(trimmed, segments);
   const liveSegments = segments.length - adSegments.length;
   const trailingLiveOnly =
     adSegments.length > 0 &&
@@ -265,7 +293,15 @@ export function detectAds(body: string): AdDetection {
     adSegments[adSegments.length - 1] === adSegments.length - 1;
 
   if (adSegments.length > 0) {
-    return { kind: 'ssai', adSegments, liveSegments, trailingLiveOnly, stitched, activeMarker };
+    return {
+      kind: 'ssai',
+      adSegments,
+      liveSegments,
+      trailingLiveOnly,
+      stitched,
+      activeMarker,
+      remainingSec,
+    };
   }
   if (trimmed.some(isAdDaterange)) {
     return {
@@ -275,6 +311,7 @@ export function detectAds(body: string): AdDetection {
       trailingLiveOnly: false,
       stitched,
       activeMarker,
+      remainingSec,
     };
   }
   return {

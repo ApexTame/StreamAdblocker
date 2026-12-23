@@ -31,12 +31,19 @@ export function installHermesObserver({
 
   function start(channel: string, durationSec: number): void {
     clear(false);
+    const endsAt = performance.now() + durationSec * 1_000;
     const pulse = () => {
       if (getChannel() !== channel || !shouldTrack(channel)) {
         clear(true);
         return;
       }
-      onActivity({ id: channel, state: 'blocking', source: 'embed', quality: 'HD' });
+      onActivity({
+        id: channel,
+        state: 'blocking',
+        source: 'embed',
+        quality: 'HD',
+        remainingSec: Math.max(0, (endsAt - performance.now()) / 1_000),
+      });
     };
     pulse();
     const heartbeat = window.setInterval(pulse, 8_000);
