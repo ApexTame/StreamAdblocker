@@ -24,6 +24,7 @@ import {
   pruneYouTubeShortsPayload,
   rewriteYouTubeJsonText,
 } from '../src/api/YouTube/prune.ts';
+import { createJsonObjectRewriter } from '../src/api/YouTube/watchStream.ts';
 import {
   isTrustedYouTubeAvatarUrl,
   isYouTubeUrl,
@@ -405,4 +406,69 @@ test('YouTube profile helpers extract creator names from player payloads, oEmbed
     return new Response(JSON.stringify({ author_name: 'Flix n Feels' }), { status: 200 });
   }, 'EPAAAM9i6ug');
   assert.deepEqual(oembed, { displayName: 'Flix n Feels' });
+});
+
+const WATCH_URL = 'https://www.youtube.com/youtubei/v1/get_watch';
+
+function streamWatch(body: string, chunkSize: number): string[] {
+  const bytes = new TextEncoder().encode(body);
+  const rewriter = createJsonObjectRewriter(
+    (text) => rewriteYouTubeJsonText(text, WATCH_URL, { video: true, banners: true })?.text,
+  );
+  const parts: Uint8Array[] = [];
+  for (let index = 0; index < bytes.length; index += chunkSize) {
+    parts.push(...rewriter.push(bytes.subarray(index, index + chunkSize)));
+  }
+  parts.push(...rewriter.flush());
+  assert.ok(parts.every((part) => part.length > 0));
+  const decoder = new TextDecoder();
+  return parts.map((part) => decoder.decode(part, { stream: true }));
+}
+
+test('streamed get_watch objects are cleaned at every chunk boundary', () => {
+  const title = 'Braces } { and \\"quotes\\" \\\\ in 日本語 🎬';
+  const player = `{"playerResponse":{"videoDetails":{"title":"${title}"},"adPlacements":[{"a":"}"}]}}`;
+  const next = `{"watchNextResponse":{"title":"${title}"}}`;
+  const body = `[${player},\r\n${next}]\n`;
+
+  for (const chunkSize of [1, 2, 3, 7, 64, 4096]) {
+    const output = streamWatch(body, chunkSize).join('');
+    const [first, second] = JSON.parse(output) as [
+      { playerResponse: Record<string, unknown> },
+      unknown,
+    ];
+    assert.equal('adPlacements' in first.playerResponse, false);
+    assert.deepEqual(
+      first.playerResponse.videoDetails,
+      JSON.parse(player).playerResponse.videoDetails,
+    );
+    assert.deepEqual(second, JSON.parse(next));
+    assert.ok(output.endsWith(`,\r\n${next}]\n`));
+  }
+});
+
+test('streamed get_watch bodies pass through unchanged without ads or when malformed', () => {
+  for (const body of [
+    '[{"a":{"b":"}"}},\r\n{"c":1}]',
+    '{"playerResponse":{"videoDetails":{}}}',
+    ')]}\'\n{"ok":true}',
+    '[{"playerResponse":{"adPlacements":[{"cut',
+    '[{"playerResponse":{"adPlacements":[broken]}}]',
+    '',
+  ]) {
+    for (const chunkSize of [1, 5, 4096]) {
+      assert.equal(streamWatch(body, chunkSize).join(''), body);
+    }
+  }
+});
+
+test('streamed get_watch objects are released before the next one arrives', () => {
+  const rewriter = createJsonObjectRewriter(() => undefined);
+  const encode = (text: string) => new TextEncoder().encode(text);
+  const decode = (parts: Uint8Array[]) => parts.map((part) => new TextDecoder().decode(part));
+
+  assert.deepEqual(decode(rewriter.push(encode('[{"first":'))), ['[']);
+  assert.deepEqual(decode(rewriter.push(encode('1},\r\n{"sec'))), ['{"first":1}', ',\r\n']);
+  assert.deepEqual(decode(rewriter.push(encode('ond":2}]'))), ['{"second":2}', ']']);
+  assert.deepEqual(rewriter.flush(), []);
 });

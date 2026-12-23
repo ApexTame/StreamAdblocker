@@ -23,7 +23,7 @@ const ENFORCEMENT_SEARCH_INTERVAL_MS = 1_000;
 const RELOAD_COOLDOWN_MS = 1_500;
 const STALL_TRIGGER_MS = 3_000;
 // The inline response cannot be requested without ads, so its server hold is expected.
-const INITIAL_AD_STALL_TRIGGER_MS = 1_000;
+const INITIAL_AD_STALL_TRIGGER_MS = 0;
 
 interface YouTubePlayerElement extends HTMLElement {
   getStatsForNerds?: () =>
@@ -66,7 +66,7 @@ function createShieldState(): ShieldState {
     recoveryVideoId: '',
     recoveryAttempt: 0,
     stallStartedAt: 0,
-    lastReloadAt: 0,
+    lastReloadAt: Number.NEGATIVE_INFINITY,
     lastSsapCheckAt: 0,
     microtaskPending: false,
     coalesceTimer: undefined,

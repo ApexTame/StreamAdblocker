@@ -1,6 +1,7 @@
 import { classifyYouTubeRequest, type YouTubeRequestKind } from '../../../api/YouTube/endpoints.ts';
 import { extractYouTubePlayerProfile } from '../../../api/YouTube/profile.ts';
 import { pruneYouTubeDynamicObject, rewriteYouTubeJsonText } from '../../../api/YouTube/prune.ts';
+import { createJsonObjectRewriter } from '../../../api/YouTube/watchStream.ts';
 import {
   installYouTubeJsonParseHook,
   installYouTubePromiseGuard,
@@ -11,12 +12,12 @@ import type { YouTubeHookContext } from './types.ts';
 const STRIP_RESPONSE_HEADERS = ['content-length', 'content-encoding', 'etag', 'content-range'];
 const hookedRealms = new WeakSet<Window>();
 
-function replaceResponseText(realm: Window, response: Response, text: string): Response {
+function replaceResponseBody(realm: Window, response: Response, body: BodyInit): Response {
   const realmGlobal = realm as unknown as typeof globalThis;
   const headers = new realmGlobal.Headers(response.headers);
   for (const name of STRIP_RESPONSE_HEADERS) headers.delete(name);
 
-  const rebuilt = new realmGlobal.Response(text, {
+  const rebuilt = new realmGlobal.Response(body, {
     headers,
     status: response.status,
     statusText: response.statusText,
@@ -25,6 +26,25 @@ function replaceResponseText(realm: Window, response: Response, text: string): R
     Object.defineProperty(rebuilt, key, { value: response[key] });
   }
   return rebuilt;
+}
+
+function streamRewrittenBody(
+  realm: Window,
+  body: ReadableStream<Uint8Array<ArrayBuffer>>,
+  rewrite: (text: string) => string | undefined,
+): ReadableStream<Uint8Array> {
+  const realmGlobal = realm as unknown as typeof globalThis;
+  const rewriter = createJsonObjectRewriter(rewrite);
+  return body.pipeThrough(
+    new realmGlobal.TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        for (const part of rewriter.push(chunk)) controller.enqueue(part);
+      },
+      flush(controller) {
+        for (const part of rewriter.flush()) controller.enqueue(part);
+      },
+    }),
+  );
 }
 
 // YouTube's ad-block check builds bait responses with new Response() or a data: URL, and fakes
@@ -115,20 +135,35 @@ function installFetchHook(realm: Window, ctx: YouTubeHookContext): void {
       return response;
     }
 
+    let reported = false;
+    const rewrite = (original: string): string | undefined => {
+      const rewritten = rewriteYouTubeJsonText(original, rawUrl, config, base);
+      if (rewritten && !reported) {
+        reported = true;
+        ctx.onBlocked({
+          source: rewritten.source,
+          ...(rewritten.source === 'video' ? { quality: 'Video' } : {}),
+        });
+      }
+      return rewritten?.text;
+    };
+
+    if (kind === 'watch' && response.body) {
+      return replaceResponseBody(
+        realm,
+        response,
+        streamRewrittenBody(realm, response.body, rewrite),
+      );
+    }
+
     const text = await response
       .clone()
       .text()
       .catch(() => undefined);
     if (!text) return response;
 
-    const rewritten = rewriteYouTubeJsonText(text, rawUrl, config, base);
-    if (!rewritten) return response;
-
-    ctx.onBlocked({
-      source: rewritten.source,
-      ...(rewritten.source === 'video' ? { quality: 'Video' } : {}),
-    });
-    return replaceResponseText(realm, response, rewritten.text);
+    const rewritten = rewrite(text);
+    return rewritten === undefined ? response : replaceResponseBody(realm, response, rewritten);
   });
 }
 

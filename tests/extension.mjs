@@ -139,6 +139,27 @@ await context.route('https://**/*', async (route) => {
       'text/html',
     );
   }
+  if (url === 'https://www.youtube.com/watch?v=heldVideo12') {
+    return serve(
+      `<title>Held Video - YouTube</title><script>
+        var ytInitialPlayerResponse = {
+          videoDetails: { videoId: 'heldVideo12', author: 'Demo' }, adPlacements: [{ id: 1 }],
+        };
+        const player = document.createElement('div');
+        player.id = 'movie_player';
+        player.append(document.createElement('video'));
+        player.getPlayerResponse = () => ytInitialPlayerResponse;
+        player.getPlayerStateObject = () => ({ isBuffering: true });
+        player.getStatsForNerds = () => ({ buffer_health_seconds: '0.00 s', resolution: '0x0' });
+        const createdAt = performance.now();
+        player.loadVideoById = () => {
+          globalThis.reloadDelay ??= performance.now() - createdAt;
+        };
+        document.documentElement.append(player);
+      </script>`,
+      'text/html',
+    );
+  }
   if (url.startsWith('https://www.youtube.com/youtubei/v1/player')) {
     return serve(
       JSON.stringify({
@@ -148,6 +169,21 @@ await context.route('https://**/*', async (route) => {
         adSlots: [{ adSlotRenderer: {} }],
         streamingData: { formats: [{ itag: 22 }] },
       }),
+      'application/json',
+    );
+  }
+  if (url.startsWith('https://www.youtube.com/youtubei/v1/get_watch')) {
+    return serve(
+      '[' +
+        JSON.stringify({
+          playerResponse: {
+            videoDetails: { videoId: 'dQw4w9WgXcQ', title: 'Demo } "Video" 🎬' },
+            adPlacements: [{ id: 'watch-ad' }],
+          },
+        }) +
+        ',\r\n' +
+        JSON.stringify({ watchNextResponse: { title: 'Next' } }) +
+        ']',
       'application/json',
     );
   }
@@ -1095,6 +1131,16 @@ try {
     const dynamicJson = await (
       await fetch('https://www.youtube.com/youtubei/v1/dynamic_test?key=demo')
     ).json();
+    // YouTube peeks at a clone, cancels it, then reads the original body as a stream.
+    const watchResponse = await fetch('https://www.youtube.com/youtubei/v1/get_watch?key=demo');
+    const watchPeek = watchResponse.clone().body.getReader();
+    const watchFirstByte = (await watchPeek.read()).value[0];
+    watchPeek.cancel().catch(() => {});
+    const watchReader = watchResponse.body.pipeThrough(new TextDecoderStream()).getReader();
+    let watchText = '';
+    for (let part = await watchReader.read(); !part.done; part = await watchReader.read()) {
+      watchText += part.value;
+    }
     const pageAdText = await (await fetch('https://www.youtube.com/pagead/adview?ai=1')).text();
     const iframe = document.createElement('iframe');
     document.body.appendChild(iframe);
@@ -1170,6 +1216,9 @@ try {
         'adPlacements' in dynamicJson ||
         'bkaEnforcementMessageViewModel' in (dynamicJson.auxiliaryUi?.messageRenderers ?? {}),
       shortsEntries: shortsJson.entries.length,
+      watchUrl: watchResponse.url,
+      watchFirstByte,
+      watchJson: JSON.parse(watchText),
       pageAdText,
       iframeHasAds: 'adPlacements' in iframePlayer,
       iframeHasStreaming: Boolean(iframePlayer.streamingData),
@@ -1189,6 +1238,12 @@ try {
   assert.equal(youtubeChecks.playerHasStreaming, true);
   assert.equal(youtubeChecks.dynamicHasAds, false);
   assert.equal(youtubeChecks.shortsEntries, 1);
+  assert.equal(youtubeChecks.watchUrl, 'https://www.youtube.com/youtubei/v1/get_watch?key=demo');
+  assert.equal(youtubeChecks.watchFirstByte, '['.charCodeAt(0));
+  assert.deepEqual(youtubeChecks.watchJson, [
+    { playerResponse: { videoDetails: { videoId: 'dQw4w9WgXcQ', title: 'Demo } "Video" 🎬' } } },
+    { watchNextResponse: { title: 'Next' } },
+  ]);
   assert.equal(youtubeChecks.pageAdText, '');
   assert.equal(youtubeChecks.iframeHasAds, false);
   assert.equal(youtubeChecks.iframeHasStreaming, true);
@@ -1355,6 +1410,14 @@ try {
   assert.equal(shieldChecks.paramsAfterRecovery, 'eAE');
   assert.ok(shieldChecks.inlineStallMs < 2_500, `inline ${shieldChecks.inlineStallMs}`);
   assert.ok(shieldChecks.otherStallMs >= 3_000, `other ${shieldChecks.otherStallMs}`);
+
+  // A directly opened video with inline ads reloads at once, even right after the page opens.
+  const heldPage = await context.newPage();
+  await heldPage.goto('https://www.youtube.com/watch?v=heldVideo12');
+  await heldPage.waitForFunction(() => globalThis.reloadDelay !== undefined);
+  const reloadDelay = await heldPage.evaluate(() => globalThis.reloadDelay);
+  assert.ok(reloadDelay < 500, `reload after ${reloadDelay}`);
+  await heldPage.close();
 
   const ytTabId = await worker.evaluate(async () => {
     const tabs = await chrome.tabs.query({ url: 'https://www.youtube.com/*' });
