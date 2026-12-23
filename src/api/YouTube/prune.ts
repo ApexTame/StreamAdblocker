@@ -1,22 +1,13 @@
 import { classifyYouTubeRequest, isYouTubeFeedApiUrl } from './endpoints.ts';
 import { compilePruneRules, type ObjectPruneResult, pruneCompiledRules } from './objectPrune.ts';
 
-// Declarative YouTube player prune rules; intentionally preserves adBreakHeartbeatParams
-// because removing it can trip YouTube's player integrity checks.
+// Never prune adBreakHeartbeatParams or auxiliaryUi's bkaEnforcementMessageViewModel. YouTube
+// compares responses with a signed copy, and a missing enforcement message makes it replace the
+// video with an error, which playlists then skip after 5 seconds.
 const PLAYER_PRUNE_RULES = compilePruneRules([
   {
-    anyRequiredPaths: [
-      'adPlacements',
-      'playerAds',
-      'adSlots',
-      'auxiliaryUi.messageRenderers.bkaEnforcementMessageViewModel',
-    ],
-    paths: [
-      'adPlacements',
-      'playerAds',
-      'adSlots',
-      'auxiliaryUi.messageRenderers.bkaEnforcementMessageViewModel',
-    ],
+    anyRequiredPaths: ['adPlacements', 'playerAds', 'adSlots'],
+    paths: ['adPlacements', 'playerAds', 'adSlots'],
   },
   {
     anyRequiredPaths: ['playerResponse', '[].playerResponse'],
@@ -24,11 +15,9 @@ const PLAYER_PRUNE_RULES = compilePruneRules([
       'playerResponse.adPlacements',
       'playerResponse.playerAds',
       'playerResponse.adSlots',
-      'playerResponse.auxiliaryUi.messageRenderers.bkaEnforcementMessageViewModel',
       '[].playerResponse.adPlacements',
       '[].playerResponse.playerAds',
       '[].playerResponse.adSlots',
-      '[].playerResponse.auxiliaryUi.messageRenderers.bkaEnforcementMessageViewModel',
     ],
   },
   {
@@ -98,7 +87,7 @@ const FEED_MARKER_KEYS = [
 
 // Fast string-level pre-check so non-ad JSON skips object walking and re-serialization entirely.
 const AD_MARKER_RE =
-  /adPlacements|playerAds|adSlots|bkaEnforcement|adClientParams|adSlotRenderer|promotedSparkles|promotedVideo|compactPromotedVideo|displayAdRenderer|inFeedAdLayout|bannerPromo|primetimePromo|videoMastheadAd|statementBanner|brandVideoSingleton|CompanionAd|companionSlots|playerCompanionAds|engagement-panel-ads/;
+  /adPlacements|playerAds|adSlots|adClientParams|adSlotRenderer|promotedSparkles|promotedVideo|compactPromotedVideo|displayAdRenderer|inFeedAdLayout|bannerPromo|primetimePromo|videoMastheadAd|statementBanner|brandVideoSingleton|CompanionAd|companionSlots|playerCompanionAds|engagement-panel-ads/;
 
 const ANTI_ADBLOCK_HELP_URL = 'https://support.google.com/youtube/answer/3037019';
 const XSSI_PREFIX = /^\)\]\}'\r?\n/;

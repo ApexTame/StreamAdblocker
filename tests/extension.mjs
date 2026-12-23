@@ -1212,9 +1212,8 @@ try {
       playerHasAds:
         'adPlacements' in playerJson || 'playerAds' in playerJson || 'adSlots' in playerJson,
       playerHasStreaming: Boolean(playerJson.streamingData),
-      dynamicHasAds:
-        'adPlacements' in dynamicJson ||
-        'bkaEnforcementMessageViewModel' in (dynamicJson.auxiliaryUi?.messageRenderers ?? {}),
+      dynamicHasAds: 'adPlacements' in dynamicJson,
+      dynamicMessages: Object.keys(dynamicJson.auxiliaryUi?.messageRenderers ?? {}),
       shortsEntries: shortsJson.entries.length,
       watchUrl: watchResponse.url,
       watchFirstByte,
@@ -1237,6 +1236,7 @@ try {
   assert.equal(youtubeChecks.playerHasAds, false);
   assert.equal(youtubeChecks.playerHasStreaming, true);
   assert.equal(youtubeChecks.dynamicHasAds, false);
+  assert.deepEqual(youtubeChecks.dynamicMessages, ['bkaEnforcementMessageViewModel']);
   assert.equal(youtubeChecks.shortsEntries, 1);
   assert.equal(youtubeChecks.watchUrl, 'https://www.youtube.com/youtubei/v1/get_watch?key=demo');
   assert.equal(youtubeChecks.watchFirstByte, '['.charCodeAt(0));
@@ -1305,11 +1305,27 @@ try {
     await wait(0);
     const mutedAfterAd = video.muted;
 
+    // A stitched ad shares the <video> with a 30s song, so only the ad's own end may be seeked to.
+    const ssapSeeks = [];
+    let progress = { current: 1, duration: 15 };
+    player.seekTo = (seconds) => ssapSeeks.push(seconds);
+    player.getProgressState = () => progress;
+    player.getPlayerResponse = () => ({
+      videoDetails: { videoId: 'dQw4w9WgXcQ', lengthSeconds: '30' },
+    });
+    const checkSsap = async () => {
+      await wait(700);
+      video.dispatchEvent(new Event('timeupdate'));
+      await wait(250);
+      return ssapSeeks.splice(0);
+    };
     position = 5;
     debugInfo = 'SSAP, AD';
+    const adSeeks = await checkSsap();
+    progress = { current: 5, duration: 30 };
     await wait(700);
-    video.dispatchEvent(new Event('timeupdate'));
-    await wait(250);
+    ssapSeeks.length = 0;
+    const songSeeks = await checkSsap();
     const ssapPosition = position;
     debugInfo = 'SSAP, CONTENT';
     await wait(900);
@@ -1387,6 +1403,8 @@ try {
       duringAd,
       mutedAfterAd,
       ssapPosition,
+      adSeeks,
+      songSeeks,
       mutedAfterSsap,
       dialogLeft,
       nestedLeft,
@@ -1401,7 +1419,10 @@ try {
   assert.equal(shieldChecks.clicksBeforeAd, 0);
   assert.deepEqual(shieldChecks.duringAd, { muted: true, position: 30, skipped: true });
   assert.equal(shieldChecks.mutedAfterAd, false);
-  assert.equal(shieldChecks.ssapPosition, 30);
+  assert.equal(shieldChecks.ssapPosition, 5);
+  assert.ok(shieldChecks.adSeeks.length > 0);
+  assert.ok(shieldChecks.adSeeks.every((seconds) => seconds === 15));
+  assert.deepEqual(shieldChecks.songSeeks, []);
   assert.equal(shieldChecks.mutedAfterSsap, false);
   assert.equal(shieldChecks.dialogLeft, false);
   assert.equal(shieldChecks.nestedLeft, false);

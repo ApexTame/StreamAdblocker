@@ -119,7 +119,7 @@ test('pruneObjectPaths supports dot, [], [-], {}, *, requiredPaths, and matchVal
   assert.equal(payload.groups.b.keep, 'ok');
 });
 
-test('pruneYouTubePlayerPayload strips ad keys and enforcement while preserving heartbeat params', () => {
+test('pruneYouTubePlayerPayload strips ad keys while preserving heartbeat params and the signed enforcement message', () => {
   const payload = {
     videoDetails: { videoId: 'dQw4w9WgXcQ', title: 'Demo Video' },
     adPlacements: [{ adPlacementRenderer: { config: {} } }],
@@ -137,13 +137,15 @@ test('pruneYouTubePlayerPayload strips ad keys and enforcement while preserving 
 
   const result = pruneYouTubePlayerPayload(payload);
   assert.equal(result.changed, true);
-  assert.equal(result.prunedCount, 5);
+  assert.equal(result.prunedCount, 4);
   assert.equal('adPlacements' in payload, false);
   assert.equal('playerAds' in payload, false);
   assert.equal('adSlots' in payload, false);
   assert.equal(payload.adBreakHeartbeatParams, 'keep-me');
-  assert.equal('bkaEnforcementMessageViewModel' in payload.auxiliaryUi.messageRenderers, false);
-  assert.deepEqual(payload.auxiliaryUi.messageRenderers.otherMessage, { keep: true });
+  assert.deepEqual(payload.auxiliaryUi.messageRenderers, {
+    bkaEnforcementMessageViewModel: { title: 'Ad blockers violate ToS' },
+    otherMessage: { keep: true },
+  });
   assert.deepEqual(payload.streamingData, { formats: [{ itag: 22 }] });
 
   const prefetch = {
@@ -270,12 +272,11 @@ test('pruneYouTubeDynamicObject cleans arbitrary endpoints and respects toggle f
   );
   assert.equal(outcome.source, 'video');
   assert.equal(outcome.quality, 'Video');
-  assert.equal(outcome.prunedCount, 2);
+  assert.equal(outcome.prunedCount, 1);
   assert.equal('adPlacements' in unlistedPayload, false);
-  assert.equal(
-    'bkaEnforcementMessageViewModel' in unlistedPayload.auxiliaryUi.messageRenderers,
-    false,
-  );
+  assert.deepEqual(unlistedPayload.auxiliaryUi.messageRenderers, {
+    bkaEnforcementMessageViewModel: { active: true },
+  });
 
   const feedOnly = {
     contents: [{ promotedVideoRenderer: { id: 'p1' } }, { videoRenderer: { id: 'v1' } }],

@@ -127,6 +127,30 @@ function readPlayerVideoId(playerResponse: unknown): string | undefined {
     : undefined;
 }
 
+function readContentSeconds(playerResponse: unknown): number | undefined {
+  if (!playerResponse || typeof playerResponse !== 'object') return undefined;
+  const details = (playerResponse as { videoDetails?: { lengthSeconds?: unknown } }).videoDetails;
+  const seconds = Number(details?.lengthSeconds);
+  return seconds > 0 ? seconds : undefined;
+}
+
+// Finds where the ad ends. A stitched (SSAP) ad shares one <video> with the content, so its
+// duration covers both and seeking there would end the whole video and advance the playlist.
+function readAdEnd(
+  player: YouTubePlayerElement,
+  video: HTMLVideoElement,
+  ssapAd: boolean,
+): number | undefined {
+  const adEnd =
+    !ssapAd && Number.isFinite(video.duration) && video.duration > 0
+      ? video.duration
+      : readProgressDuration(player);
+  const content = readContentSeconds(readPlayerResponse(player));
+  if (adEnd === undefined || content === undefined) return adEnd;
+  const isContentEnd = ssapAd ? adEnd >= content - 1 : Math.abs(adEnd - content) <= 1;
+  return isContentEnd ? undefined : adEnd;
+}
+
 function readStartSeconds(playerResponse: unknown): number {
   if (playerResponse && typeof playerResponse === 'object') {
     const start = (
@@ -376,19 +400,16 @@ function skipActiveAd(
     if (state.savedMuted === undefined) state.savedMuted = video.muted;
     if (!video.muted) video.muted = true;
 
-    const targetEnd =
-      Number.isFinite(video.duration) && video.duration > 0
-        ? video.duration
-        : readProgressDuration(player);
-    if (targetEnd !== undefined && video.currentTime < targetEnd - 0.1) {
-      video.currentTime = targetEnd;
-      if (ssapAd && typeof player.seekTo === 'function') {
-        try {
-          player.seekTo(targetEnd, true);
-        } catch {
-          // Ignore player seek errors if the internal API is mid-transition.
-        }
+    const adEnd = readAdEnd(player, video, ssapAd);
+    if (adEnd !== undefined && ssapAd) {
+      try {
+        const current = player.getProgressState?.()?.current;
+        if (typeof current === 'number' && adEnd - current > 1) player.seekTo?.(adEnd, true);
+      } catch {
+        // Ignore player seek errors if the internal API is mid-transition.
       }
+    } else if (adEnd !== undefined && video.currentTime < adEnd - 0.1) {
+      video.currentTime = adEnd;
     }
   }
 
