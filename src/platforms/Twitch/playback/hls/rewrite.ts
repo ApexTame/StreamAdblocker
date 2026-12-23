@@ -18,22 +18,59 @@ function resolveTrustedUri(value: string, base: string): string {
   return url.href;
 }
 
-// A new playback session can start at media sequence zero even hours into a stream.
-// Use Twitch's shared live sequence to stay on the player's original timeline.
-export function alignLive(body: string, timeline: { offset?: number }, switching: boolean): string {
+// A new playback session can start at media sequence zero even hours into a stream,
+// and Twitch bumps #EXT-X-DISCONTINUITY-SEQUENCE on the native playlist after each ad break.
+// Keep both sequence timelines continuous across native <-> backup transitions.
+export function alignLive(
+  body: string,
+  timeline: { offset?: number; discontinuity?: number },
+  switching: boolean,
+): string {
   const media = /^#EXT-X-MEDIA-SEQUENCE:(\d+)/m.exec(body);
   const live = /^#EXT-X-TWITCH-LIVE-SEQUENCE:(\d+)/m.exec(body);
   if (!media || !live || body.includes('#EXT-X-KEY:')) return body;
 
+  const discMatch = /^#EXT-X-DISCONTINUITY-SEQUENCE:(\d+)/m.exec(body);
+  const currentDisc = discMatch ? Number(discMatch[1]) : 0;
+
   const nativeOffset = Number(media[1]) - Number(live[1]);
   timeline.offset ??= nativeOffset;
+  if (!switching) {
+    timeline.discontinuity = currentDisc;
+  } else {
+    timeline.discontinuity ??= currentDisc;
+  }
 
-  if (!switching || timeline.offset === nativeOffset) return body;
+  let output = body;
 
-  const sequence = Number(live[1]) + timeline.offset;
-  if (!Number.isSafeInteger(sequence) || sequence < 0) return body;
+  if (switching && timeline.offset !== nativeOffset) {
+    const sequence = Number(live[1]) + timeline.offset;
+    if (Number.isSafeInteger(sequence) && sequence >= 0) {
+      output = output.replace(media[0], `#EXT-X-MEDIA-SEQUENCE:${sequence}`);
+    }
+  }
 
-  return body.replace(media[0], `#EXT-X-MEDIA-SEQUENCE:${sequence}`);
+  if (
+    switching &&
+    timeline.discontinuity !== undefined &&
+    timeline.discontinuity !== currentDisc &&
+    !output.includes('#EXT-X-DISCONTINUITY\n') &&
+    !output.includes('#EXT-X-DISCONTINUITY\r\n')
+  ) {
+    if (discMatch) {
+      output =
+        timeline.discontinuity === 0
+          ? output.replace(/^#EXT-X-DISCONTINUITY-SEQUENCE:\d+\r?\n/m, '')
+          : output.replace(discMatch[0], `#EXT-X-DISCONTINUITY-SEQUENCE:${timeline.discontinuity}`);
+    } else if (timeline.discontinuity > 0) {
+      output = output.replace(
+        /^#EXT-X-MEDIA-SEQUENCE:\d+/m,
+        (line) => `${line}\n#EXT-X-DISCONTINUITY-SEQUENCE:${timeline.discontinuity}`,
+      );
+    }
+  }
+
+  return output;
 }
 
 export function resolveMedia(body: string, base: string): string | undefined {

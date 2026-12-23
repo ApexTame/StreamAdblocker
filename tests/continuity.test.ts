@@ -33,6 +33,7 @@ function setup() {
     setMasterUrl() {},
     registerPbpMaster() {},
     prewarm() {},
+    invalidateCandidate() {},
     async fetchCleanBackup() {
       state.lookups++;
       const body = await state.read();

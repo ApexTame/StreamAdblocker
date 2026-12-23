@@ -387,6 +387,7 @@ test('prefers anonymous HD live, keeps real-time 480p ahead of delayed archive, 
         Authorization: 'OAuth user-session',
         'X-Device-Id': 'dev-123',
         'Client-Session-Id': 'sess-456',
+        'Client-Integrity': 'integrity-789',
       }),
       candidates: [
         { id: 'site@android', playerType: 'site', platform: 'android', hd: true },
@@ -422,6 +423,7 @@ test('prefers anonymous HD live, keeps real-time 480p ahead of delayed archive, 
     assert.equal(h.Authorization, undefined);
     assert.equal(h['X-Device-Id'], undefined);
     assert.equal(h['Client-Session-Id'], undefined);
+    assert.equal(h['Client-Integrity'], undefined);
   }
 
   // 2. Now all HD live backups are dirty even though archive is available -> picks real-time 480p live (NOT 22s-behind archive).
@@ -742,4 +744,108 @@ test('backup probe wave resolves immediately when a full-target HD candidate win
   assert.equal(winner?.candidateId, 'fast@web');
   assert.equal(slowAborted, true);
   assert.ok(elapsedMs < 500, `expected early wave exit, took ${elapsedMs}ms`);
+});
+
+test('keeps 4s-segment HD backups active past 4.5s, aligns discontinuity-sequence across breaks, and rotates off dirty pinned backups without retrying them', async (t) => {
+  const now = t.mock.method(Date, 'now', () => 50_000);
+  const backupCalls: string[] = [];
+  const state = {
+    native: [
+      '#EXTM3U',
+      '#EXT-X-VERSION:3',
+      '#EXT-X-TARGETDURATION:6',
+      '#EXT-X-MEDIA-SEQUENCE:100',
+      '#EXT-X-TWITCH-LIVE-SEQUENCE:100',
+      '#EXTINF:4.167,live',
+      'https://test.ttvnw.net/100.ts',
+    ].join('\n'),
+    b1Seq: 101,
+    b1Dirty: false,
+    b2Seq: 102,
+  };
+
+  const makeLongWindow = (seq: number, live = seq, dseq?: number) =>
+    [
+      '#EXTM3U',
+      '#EXT-X-VERSION:3',
+      '#EXT-X-TARGETDURATION:6',
+      `#EXT-X-MEDIA-SEQUENCE:${seq}`,
+      ...(dseq !== undefined ? [`#EXT-X-DISCONTINUITY-SEQUENCE:${dseq}`] : []),
+      `#EXT-X-TWITCH-LIVE-SEQUENCE:${live}`,
+      '#EXTINF:4.167,live',
+      `https://test.ttvnw.net/${live}.ts`,
+    ].join('\n');
+
+  const fetch = filterPlaylists(
+    async (input, init) => {
+      const url = new URL(String(input));
+      if (url.hostname === 'gql.twitch.tv') {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        return Response.json({
+          data: {
+            streamPlaybackAccessToken: {
+              value: JSON.stringify({ player_type: body.variables?.playerType }),
+              signature: `sig-${body.variables?.playerType}-${body.variables?.platform}`,
+            },
+          },
+        });
+      }
+      if (url.hostname === 'usher.ttvnw.net') {
+        const sig = url.searchParams.get('sig') ?? '';
+        if (sig.includes('embed')) return new Response(playlist('b1'));
+        if (sig.includes('ps4')) return new Response(playlist('b2'));
+        return new Response(playlist('native'));
+      }
+      if (url.href.startsWith(media)) return new Response(state.native);
+      if (url.href.startsWith(cdn + 'b1')) {
+        backupCalls.push('b1');
+        return new Response(state.b1Dirty ? ad(state.b1Seq) : makeLongWindow(state.b1Seq));
+      }
+      if (url.href.startsWith(cdn + 'b2')) {
+        backupCalls.push('b2');
+        return new Response(makeLongWindow(state.b2Seq));
+      }
+      return new Response('not found', { status: 404 });
+    },
+    {
+      candidates: [
+        { id: 'embed@web', playerType: 'embed', platform: 'web', hd: true },
+        { id: 'site@ps4', playerType: 'site', platform: 'ps4', hd: true },
+      ],
+    },
+  );
+
+  const poll = async () => (await fetch(media)).text();
+  await fetch(master);
+  assert.equal(await poll(), state.native);
+
+  // Mid-roll #1 starts -> switches to b1 (4.167s segments, TARGETDURATION:6).
+  state.native = ad(101);
+  const firstBackup = await poll();
+  assert.ok(firstBackup.includes('101.ts'));
+
+  // 5.5s later (past the old 4.5s hardcoded cutoff, still within TARGETDURATION:6 + 2.5s),
+  // b1 is still healthy on the same segment and must NOT fail over to b2.
+  now.mock.mockImplementation(() => 55_500);
+  backupCalls.length = 0;
+  const stillB1 = await poll();
+  assert.ok(stillB1.includes('101.ts'));
+  assert.deepEqual(backupCalls, ['b1']);
+
+  // Now b1 turns dirty mid-break -> pollVariant invalidates b1 immediately and failover
+  // rotates straight to b2 without re-fetching b1 again in the same poll.
+  now.mock.mockImplementation(() => 57_500);
+  state.b1Dirty = true;
+  backupCalls.length = 0;
+  const rotated = await poll();
+  assert.ok(rotated.includes('102.ts'));
+  assert.deepEqual(backupCalls, ['b1', 'b2']);
+
+  // Break ends: native playlist now carries #EXT-X-DISCONTINUITY-SEQUENCE:2 from the ad break.
+  // alignLive keeps discontinuity-sequence at 0 so IVS never sees a 0 -> 2 jump or 2 -> 0 drop.
+  now.mock.mockImplementation(() => 64_500);
+  state.native = makeLongWindow(118, 103, 2);
+  const postBreak = await poll();
+  assert.ok(postBreak.includes('#EXT-X-MEDIA-SEQUENCE:103'));
+  assert.equal(postBreak.includes('#EXT-X-DISCONTINUITY-SEQUENCE:'), false);
 });

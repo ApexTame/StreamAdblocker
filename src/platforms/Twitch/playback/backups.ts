@@ -67,6 +67,7 @@ export interface BackupPool {
   setMasterUrl(url: string): void;
   registerPbpMaster(body: string, url: string): void;
   prewarm(): void;
+  invalidateCandidate(candidateId: string, cooldown?: boolean): void;
   fetchCleanBackup(
     target: Variant,
     signal?: AbortSignal | null,
@@ -440,6 +441,12 @@ export function createBackupPool({
     },
 
     prewarm: prewarmHd,
+
+    invalidateCandidate(candidateId: string, cooldown = false) {
+      masters.delete(candidateId);
+      if (pinned === candidateId) pinned = undefined;
+      if (cooldown) cooldowns.set(candidateId, Date.now() + COOLDOWN_MS);
+    },
 
     async fetchCleanBackup(
       target: Variant,

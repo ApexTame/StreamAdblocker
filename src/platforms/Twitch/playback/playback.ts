@@ -104,37 +104,12 @@ export function filterPlaylists(
     return entry;
   }
 
-  return async (input, init) => {
-    const raw = input instanceof Request ? input.url : String(input);
-
-    const blankFormat = blanks.get(raw);
-    if (blankFormat) {
-      return blankSegmentResponse(raw, blankFormat);
-    }
-
-    if (isCsaiOrVodAdUrl(raw, getPathname())) {
-      onAdBlocked?.('csai');
-      return new Response('', { status: 200 });
-    }
-
-    const method = (
-      init?.method ?? (input instanceof Request ? input.method : 'GET')
-    ).toUpperCase();
-    if (!/\.m3u8(?:[?#]|$)/i.test(raw) || !URL.canParse(raw) || method !== 'GET') {
-      return request(input, init);
-    }
-
-    const url = new URL(raw);
-    if (
-      url.protocol !== 'https:' ||
-      url.port ||
-      url.username ||
-      url.password ||
-      !isPlaylistHost(url.hostname)
-    ) {
-      return request(input, init);
-    }
-
+  async function handlePlaylistFetch(
+    input: RequestInfo | URL,
+    init: RequestInit | undefined,
+    raw: string,
+    url: URL,
+  ): Promise<Response> {
     const stream = streamFromUrl(url);
     if (stream) {
       const whitelisted = isWhitelisted(stream.id);
@@ -199,5 +174,40 @@ export function filterPlaylists(
       signal?.throwIfAborted();
       return response;
     }
+  }
+
+  // Keep non-playlist media segments and IVS bandwidth probes on a direct synchronous passthrough.
+  return (input, init) => {
+    const raw = input instanceof Request ? input.url : String(input);
+
+    const blankFormat = blanks.get(raw);
+    if (blankFormat) {
+      return Promise.resolve(blankSegmentResponse(raw, blankFormat));
+    }
+
+    if (isCsaiOrVodAdUrl(raw, getPathname())) {
+      onAdBlocked?.('csai');
+      return Promise.resolve(new Response('', { status: 200 }));
+    }
+
+    const method = (
+      init?.method ?? (input instanceof Request ? input.method : 'GET')
+    ).toUpperCase();
+    if (!/\.m3u8(?:[?#]|$)/i.test(raw) || !URL.canParse(raw) || method !== 'GET') {
+      return request(input, init);
+    }
+
+    const url = new URL(raw);
+    if (
+      url.protocol !== 'https:' ||
+      url.port ||
+      url.username ||
+      url.password ||
+      !isPlaylistHost(url.hostname)
+    ) {
+      return request(input, init);
+    }
+
+    return handlePlaylistFetch(input, init, raw, url);
   };
 }

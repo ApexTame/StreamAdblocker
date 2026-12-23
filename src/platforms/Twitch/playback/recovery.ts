@@ -12,18 +12,38 @@ import {
   type Variant,
 } from './hls.ts';
 
-const RECOVERY_DEADLINE_MS = 2200;
-const HD_PROBE_DEADLINE_MS = 1000;
+const RECOVERY_DEADLINE_MS = 2800;
+const HD_PROBE_DEADLINE_MS = 1500;
 const HD_UPGRADE_INTERVAL_MS = 10_000;
 const HD_UPGRADE_DEADLINE_MS = 1800;
 const HD_UPGRADE_MAX_AGE_MS = 3000;
-const ADVANCE_STALL_MS = 4500;
+const MIN_ADVANCE_STALL_MS = 4500;
+const MAX_ADVANCE_STALL_MS = 12_000;
+const ADVANCE_STALL_MARGIN_MS = 2500;
 const BACKUP_SWITCH_LAG_SEGS = 2;
 
 function lastSequence(text: string): number | undefined {
   const first = /^#EXT-X-MEDIA-SEQUENCE:(\d+)/m.exec(text);
   const count = text.match(/^#EXTINF:/gm)?.length;
   if (first && count) return Number(first[1]) + count - 1;
+}
+
+// Adapts stall detection to the stream's actual segment length (e.g. 4.167s / TARGETDURATION:6
+// streams naturally hold the same media sequence for 4–6s between segment rolls).
+function advanceStallMs(text: string): number {
+  const target = /^#EXT-X-TARGETDURATION:(\d+(?:\.\d+)?)/m.exec(text);
+  let maxSec = target ? Number(target[1]) : 0;
+  if (!(maxSec > 0)) {
+    for (const match of text.matchAll(/^#EXTINF:(\d+(?:\.\d+)?),/gm)) {
+      const sec = Number(match[1]);
+      if (sec > maxSec) maxSec = sec;
+    }
+  }
+  if (!(maxSec > 0)) return MIN_ADVANCE_STALL_MS;
+  return Math.max(
+    MIN_ADVANCE_STALL_MS,
+    Math.min(MAX_ADVANCE_STALL_MS, Math.ceil(maxSec * 1000) + ADVANCE_STALL_MARGIN_MS),
+  );
 }
 
 function qualityTag(variant?: Variant): string {
@@ -58,8 +78,9 @@ export function recovery({
   onBlankUri,
   onActivity,
 }: RecoveryOptions) {
-  const timeline: { offset?: number } = {};
+  const timeline: { offset?: number; discontinuity?: number } = {};
   let activeBackup: Variant | undefined;
+  let activeCandidateId: string | undefined;
   let archiveState: { base: number; newest: number } | undefined;
   let lastAd = 0;
   let cleanCount = 0;
@@ -76,6 +97,7 @@ export function recovery({
   function clearBreakState() {
     breakEpoch++;
     activeBackup = undefined;
+    activeCandidateId = undefined;
     archiveState = undefined;
     pendingHdUpgrade = undefined;
     if (active) onActivity?.({ id: channel, state: 'idle' });
@@ -88,27 +110,44 @@ export function recovery({
       lastSeq === undefined ||
       end === undefined ||
       end > lastSeq ||
-      (end === lastSeq && Date.now() - advancedAt < ADVANCE_STALL_MS)
+      (end === lastSeq && Date.now() - advancedAt < advanceStallMs(aligned))
     );
   }
 
-  async function pollVariant(variant: Variant, signal: AbortSignal): Promise<string | undefined> {
+  async function pollVariant(
+    variant: Variant,
+    candidateId: string | undefined,
+    signal: AbortSignal,
+  ): Promise<string | undefined> {
     try {
       const response = await request(variant.url, {
         signal,
         credentials: 'omit',
         cache: 'no-store',
       });
-      if (!response.ok) return;
+      if (!response.ok) {
+        if (candidateId) pool.invalidateCandidate(candidateId, false);
+        return;
+      }
 
       const body = await response.text();
-      if (!body || body.includes('#EXT-X-ENDLIST') || !isCleanBackup(body)) return;
+      if (!body || body.includes('#EXT-X-ENDLIST')) {
+        if (candidateId) pool.invalidateCandidate(candidateId, false);
+        return;
+      }
+      if (!isCleanBackup(body)) {
+        if (candidateId) pool.invalidateCandidate(candidateId, true);
+        return;
+      }
 
       const clean = resolveMedia(body, variant.url);
       if (!clean) return;
 
       const aligned = alignLive(clean, timeline, true);
-      if (!isAdvancing(aligned)) return;
+      if (!isAdvancing(aligned)) {
+        if (candidateId) pool.invalidateCandidate(candidateId, false);
+        return;
+      }
 
       return aligned;
     } catch {
@@ -145,6 +184,7 @@ export function recovery({
     if (!isFreshForSwitch(aligned)) return;
 
     activeBackup = found.variant;
+    activeCandidateId = found.candidateId;
     archiveState = undefined;
     recordOutput(aligned, 'backup', qualityTag(found.variant));
     return aligned;
@@ -166,6 +206,7 @@ export function recovery({
 
     archiveState = { base: windowed.base, newest: windowed.newest };
     activeBackup = undefined;
+    activeCandidateId = undefined;
     recordOutput(windowed.text, 'archive', 'Archive');
     return windowed.text;
   }
@@ -294,7 +335,7 @@ export function recovery({
         }
 
         const upgradeTask = startHdUpgradeProbe();
-        const text = await pollVariant(activeBackup, limited);
+        const text = await pollVariant(activeBackup, activeCandidateId, limited);
         signal?.throwIfAborted();
 
         // If the background HD probe already resolved before or alongside the bridge poll,
@@ -312,9 +353,12 @@ export function recovery({
           return text;
         }
 
-        if (current === generation) activeBackup = undefined;
+        if (current === generation) {
+          activeBackup = undefined;
+          activeCandidateId = undefined;
+        }
       } else {
-        const text = await pollVariant(activeBackup, limited);
+        const text = await pollVariant(activeBackup, activeCandidateId, limited);
         signal?.throwIfAborted();
 
         if (text && current === generation) {
@@ -323,7 +367,10 @@ export function recovery({
           return text;
         }
 
-        if (current === generation) activeBackup = undefined;
+        if (current === generation) {
+          activeBackup = undefined;
+          activeCandidateId = undefined;
+        }
       }
     }
 
