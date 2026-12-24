@@ -87,7 +87,7 @@ const FEED_MARKER_KEYS = [
 
 // Fast string-level pre-check so non-ad JSON skips object walking and re-serialization entirely.
 const AD_MARKER_RE =
-  /adPlacements|playerAds|adSlots|adClientParams|adSlotRenderer|promotedSparkles|promotedVideo|compactPromotedVideo|displayAdRenderer|inFeedAdLayout|bannerPromo|primetimePromo|videoMastheadAd|statementBanner|brandVideoSingleton|CompanionAd|companionSlots|playerCompanionAds|engagement-panel-ads|answer\/3037019/;
+  /adPlacements|playerAds|adSlots|adClientParams|adSlotRenderer|promotedSparkles|promotedVideo|compactPromotedVideo|displayAdRenderer|inFeedAdLayout|bannerPromo|primetimePromo|videoMastheadAd|statementBanner|brandVideoSingleton|CompanionAd|companionSlots|playerCompanionAds|engagement-panel-ads|muteOnStart|answer\/3037019/;
 
 const ANTI_ADBLOCK_HELP_URL = 'https://support.google.com/youtube/answer/3037019';
 const XSSI_PREFIX = /^\)\]\}'\r?\n/;
@@ -99,6 +99,8 @@ export type PruneResult = ObjectPruneResult;
 export interface RewriteOptions {
   video: boolean;
   banners: boolean;
+  /** Videos whose player response was requested without ads. */
+  adFreeVideos?: ReadonlySet<string>;
 }
 
 export interface DynamicPruneOutcome {
@@ -232,6 +234,7 @@ export function pruneYouTubeDynamicObject(
 
   if (options.video) {
     keepRefusedVideos(payload);
+    removeForcedMute(payload, options.adFreeVideos);
     videoPruned = pruneYouTubePlayerPayload(payload).prunedCount;
     shortsPruned = pruneYouTubeShortsPayload(payload).prunedCount;
   }
@@ -283,12 +286,13 @@ export function rewriteYouTubeJsonText(
   let feedPruned = 0;
 
   const keptRefused = wantPlayer && keepRefusedVideos(parsed);
+  const unmuted = wantPlayer && removeForcedMute(parsed, options.adFreeVideos);
   if (wantPlayer) videoPruned += pruneYouTubePlayerPayload(parsed).prunedCount;
   if (wantShorts) videoPruned += pruneYouTubeShortsPayload(parsed).prunedCount;
   if (wantFeed) feedPruned += pruneYouTubeFeedPayload(parsed).prunedCount;
 
   const total = videoPruned + feedPruned;
-  if (total === 0 && !keptRefused) return undefined;
+  if (total === 0 && !keptRefused && !unmuted) return undefined;
 
   return {
     text: prefix + JSON.stringify(parsed),
@@ -337,6 +341,19 @@ function playerResponses(payload: unknown): Record<string, unknown>[] {
     const nested = asRecord(record?.playerResponse);
     return [record, nested].filter((response) => response !== undefined);
   });
+}
+
+// YouTube tells the player to start muted when a video is requested without ads.
+function removeForcedMute(payload: unknown, adFreeVideos?: ReadonlySet<string>): boolean {
+  let changed = false;
+  for (const response of playerResponses(payload)) {
+    const videoId = asRecord(response.videoDetails)?.videoId;
+    const audio = asRecord(asRecord(response.playerConfig)?.audioConfig);
+    if (typeof videoId !== 'string' || !adFreeVideos?.has(videoId) || !audio?.muteOnStart) continue;
+    delete audio.muteOnStart;
+    changed = true;
+  }
+  return changed;
 }
 
 // A playlist skips a video YouTube refused after 5 seconds, even when the player recovers it

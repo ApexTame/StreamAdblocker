@@ -95,7 +95,12 @@ function attachXhrRewrite(xhr: XMLHttpRequest, rawUrl: string, ctx: YouTubeHookC
       if (xhr.responseType !== '' && xhr.responseType !== 'text') return;
       const original = xhr.responseText;
       if (!original) return;
-      const rewritten = rewriteYouTubeJsonText(original, rawUrl, ctx.getConfig(), location.href);
+      const rewritten = rewriteYouTubeJsonText(
+        original,
+        rawUrl,
+        { ...ctx.getConfig(), adFreeVideos: ctx.adFreeVideos },
+        location.href,
+      );
       if (!rewritten) return;
       try {
         Object.defineProperty(xhr, 'responseText', { configurable: true, value: rewritten.text });
@@ -148,7 +153,12 @@ function installFetchHook(realm: Window, ctx: YouTubeHookContext): void {
 
     let reported = false;
     const rewrite = (original: string): string | undefined => {
-      const rewritten = rewriteYouTubeJsonText(original, rawUrl, config, base);
+      const rewritten = rewriteYouTubeJsonText(
+        original,
+        rawUrl,
+        { ...config, adFreeVideos: ctx.adFreeVideos },
+        base,
+      );
       if (rewritten && rewritten.prunedCount > 0 && !reported) {
         reported = true;
         ctx.onBlocked({
@@ -201,7 +211,11 @@ function installResponseJsonHook(realm: Window, ctx: YouTubeHookContext): void {
       const config = ctx.getConfig();
       const outcome = pruneYouTubeDynamicObject(
         parsed,
-        { video: config.video, banners: config.banners && !feedCleaned },
+        {
+          video: config.video,
+          banners: config.banners && !feedCleaned,
+          adFreeVideos: ctx.adFreeVideos,
+        },
         responseUrl,
         location.href,
       );

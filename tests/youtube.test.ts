@@ -195,6 +195,39 @@ test('refused videos stay on screen while other unplayable videos still skip', (
   assert.equal(rewrite({ playerResponse: refused('https://example.com/removed') }), undefined);
 });
 
+test('videos requested without ads start with sound, while hover previews stay muted', () => {
+  const url = 'https://www.youtube.com/youtubei/v1/get_watch';
+  const payload = JSON.stringify([
+    {
+      playerResponse: {
+        videoDetails: { videoId: 'dQw4w9WgXcQ' },
+        playabilityStatus: { status: 'OK' },
+        playerConfig: { audioConfig: { muteOnStart: true, loudnessDb: 6 } },
+      },
+    },
+  ]);
+  const options = { video: true, banners: true };
+  const restored = rewriteYouTubeJsonText(payload, url, {
+    ...options,
+    adFreeVideos: new Set(['dQw4w9WgXcQ']),
+  });
+  assert.equal(restored?.prunedCount, 0);
+  const [{ playerResponse }] = JSON.parse(restored.text);
+  assert.deepEqual(playerResponse.playerConfig.audioConfig, { loudnessDb: 6 });
+  assert.equal(
+    rewriteYouTubeJsonText(payload, url, { ...options, adFreeVideos: new Set() }),
+    undefined,
+  );
+
+  const preview = {
+    context: {},
+    playbackContext: {},
+    videoId: 'a',
+    params: btoa('\x60\x01\xc8\x01\x01'),
+  };
+  assert.equal(withNoAdsRequest(preview), preview);
+});
+
 test('isAntiAdblockPlayabilityError identifies answer/3037019 errors and ignores real captchas', () => {
   const antiAdblockError = {
     playabilityStatus: {

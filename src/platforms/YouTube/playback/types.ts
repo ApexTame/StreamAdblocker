@@ -13,6 +13,8 @@ export type YouTubeRecoveryMode = 'noAds' | 'plain';
 
 export interface YouTubeHookContext {
   getConfig: () => YouTubeRuntimeConfig;
+  /** Videos last requested without ads. */
+  adFreeVideos: Set<string>;
   onBlocked: (event: YouTubeBlockEvent) => void;
   onProfile?: (profile: { id: string; displayName: string }) => void;
   getRecoveryMode: () => YouTubeRecoveryMode | undefined;

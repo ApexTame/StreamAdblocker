@@ -68,6 +68,7 @@ function installYouTubePage(): void {
 
   const hookContext = {
     getConfig: () => state.config,
+    adFreeVideos: new Set<string>(),
     onBlocked: reportBlocked,
     onProfile: (profile: { id: string; displayName: string }) => {
       window.postMessage({ youtubeAdblockerProfile: profile }, location.origin);

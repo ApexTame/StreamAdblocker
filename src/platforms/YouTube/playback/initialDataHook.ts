@@ -1,4 +1,4 @@
-import { withNoAdsRequest } from '../../../api/YouTube/playerRequest.ts';
+import { readRequestedVideoId, withNoAdsRequest } from '../../../api/YouTube/playerRequest.ts';
 import { extractYouTubePlayerProfile } from '../../../api/YouTube/profile.ts';
 import {
   keepRefusedVideos,
@@ -7,6 +7,7 @@ import {
   pruneYouTubePlayerPayload,
   pruneYouTubeShortsPayload,
 } from '../../../api/YouTube/prune.ts';
+import { addBounded } from '../../../shared/bounded.ts';
 import { isYouTubePremiumUser } from './playerShield.ts';
 import type { YouTubeHookContext } from './types.ts';
 
@@ -97,8 +98,14 @@ export function installYouTubeJsonParseHook(realm: Window, ctx: YouTubeHookConte
   const nativeStringify = realmGlobal.JSON.stringify;
   realmGlobal.JSON.stringify = proxyApply(nativeStringify, (target, thisArg, args) => {
     if (ctx.getConfig().video && ctx.getRecoveryMode() !== 'plain') {
+      const videoId = readRequestedVideoId(args[0]);
       const tagged = withNoAdsRequest(args[0]);
-      if (tagged !== args[0] && !isYouTubePremiumUser()) args[0] = tagged;
+      if (tagged !== args[0] && !isYouTubePremiumUser()) {
+        args[0] = tagged;
+        if (videoId) addBounded(ctx.adFreeVideos, videoId, 32);
+      } else if (videoId) {
+        ctx.adFreeVideos.delete(videoId);
+      }
     }
     return Reflect.apply(target, thisArg, args);
   });

@@ -1,6 +1,7 @@
 # December 24, 2026
 
 - Improved: The Blocking ads notice on Twitch now counts down to the end of the ad break when Twitch shares its length.
+- Fixed: YouTube videos no longer start muted.
 - Fixed: YouTube playlists no longer skip videos that YouTube at first refuses to play.
 - Fixed: Twitch streams buffer less during and after ad breaks, including on streams with longer segments.
 
