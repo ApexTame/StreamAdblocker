@@ -204,9 +204,10 @@ function isUrgentMutation(records: readonly MutationRecord[], state: ShieldState
       if (hasAdClass(state.player) || state.savedMuted !== undefined) return true;
       continue;
     }
-    for (const node of record.addedNodes) {
-      if (node.nodeType !== Node.ELEMENT_NODE) continue;
-      const { localName } = node as Element;
+    const { addedNodes } = record;
+    for (let i = 0; i < addedNodes.length; i++) {
+      const node = addedNodes[i] as Element;
+      const { localName } = node;
       if (
         localName === 'ytd-enforcement-message-view-model' ||
         localName === 'tp-yt-paper-dialog'
@@ -216,7 +217,7 @@ function isUrgentMutation(records: readonly MutationRecord[], state: ShieldState
       }
       if (
         localName === 'yt-playability-error-supported-renderers' ||
-        (localName === 'div' && (node as Element).className.includes('ytp-error'))
+        (localName === 'div' && node.className.includes('ytp-error'))
       ) {
         return true;
       }

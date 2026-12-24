@@ -11,7 +11,6 @@ import type { YouTubeHookContext } from './types.ts';
 
 const STRIP_RESPONSE_HEADERS = ['content-length', 'content-encoding', 'etag', 'content-range'];
 const hookedRealms = new WeakSet<Window>();
-const feedCleanedResponses = new WeakSet<object>();
 
 function replaceResponseBody(realm: Window, response: Response, body: BodyInit): Response {
   const realmGlobal = realm as unknown as typeof globalThis;
@@ -54,15 +53,7 @@ function isNetworkUrl(url: string): boolean {
   return /^https?:/i.test(url);
 }
 
-// The fetch hook already removed feed ads from these, so walking the parsed copy is wasted work.
-const FEED_CLEANED_KINDS = new Set<YouTubeRequestKind>(['feed', 'watch', 'api']);
-
-function shouldInspectKind(kind: YouTubeRequestKind, video: boolean, banners: boolean): boolean {
-  if (kind === 'watch' || kind === 'api') return video || banners;
-  if (kind === 'player' || kind === 'shorts') return video;
-  if (kind === 'feed') return banners;
-  return false;
-}
+const REWRITTEN_KINDS = new Set<YouTubeRequestKind>(['player', 'watch', 'shorts', 'api']);
 
 function classifyRequest(rawUrl: string, ctx: YouTubeHookContext): YouTubeRequestKind {
   const config = ctx.getConfig();
@@ -112,12 +103,7 @@ function attachXhrRewrite(xhr: XMLHttpRequest, rawUrl: string, ctx: YouTubeHookC
       try {
         Object.defineProperty(xhr, 'responseText', { configurable: true, value: rewritten.text });
         Object.defineProperty(xhr, 'response', { configurable: true, value: rewritten.text });
-        if (rewritten.prunedCount > 0) {
-          ctx.onBlocked({
-            source: rewritten.source,
-            ...(rewritten.source === 'video' ? { quality: 'Video' } : {}),
-          });
-        }
+        if (rewritten.prunedCount > 0) ctx.onBlocked({ source: 'video', quality: 'Video' });
       } catch {
         // Leave response untouched if XHR properties cannot be redefined.
       }
@@ -146,17 +132,13 @@ function installFetchHook(realm: Window, ctx: YouTubeHookContext): void {
 
     const response = await Reflect.apply(target, thisArg ?? realm, args);
     if (
+      !config.video ||
+      !REWRITTEN_KINDS.has(kind) ||
       !response.ok ||
-      !isNetworkUrl(response.url) ||
-      !shouldInspectKind(kind, config.video, config.banners)
+      !isNetworkUrl(response.url)
     ) {
       return response;
     }
-
-    const markCleaned = (result: Response): Response => {
-      if (config.banners && FEED_CLEANED_KINDS.has(kind)) feedCleanedResponses.add(result);
-      return result;
-    };
 
     let reported = false;
     const rewrite = (original: string): string | undefined => {
@@ -168,17 +150,16 @@ function installFetchHook(realm: Window, ctx: YouTubeHookContext): void {
       );
       if (rewritten && rewritten.prunedCount > 0 && !reported) {
         reported = true;
-        ctx.onBlocked({
-          source: rewritten.source,
-          ...(rewritten.source === 'video' ? { quality: 'Video' } : {}),
-        });
+        ctx.onBlocked({ source: 'video', quality: 'Video' });
       }
       return rewritten?.text;
     };
 
     if (kind === 'watch' && response.body) {
-      return markCleaned(
-        replaceResponseBody(realm, response, streamRewrittenBody(realm, response.body, rewrite)),
+      return replaceResponseBody(
+        realm,
+        response,
+        streamRewrittenBody(realm, response.body, rewrite),
       );
     }
 
@@ -189,9 +170,7 @@ function installFetchHook(realm: Window, ctx: YouTubeHookContext): void {
     if (!text) return response;
 
     const rewritten = rewrite(text);
-    return markCleaned(
-      rewritten === undefined ? response : replaceResponseBody(realm, response, rewritten),
-    );
+    return rewritten === undefined ? response : replaceResponseBody(realm, response, rewritten);
   });
 }
 
@@ -209,7 +188,6 @@ function installResponseJsonHook(realm: Window, ctx: YouTubeHookContext): void {
         ? thisArg.url
         : '';
     if (!isNetworkUrl(responseUrl)) return promise;
-    const feedCleaned = feedCleanedResponses.has(thisArg as object);
     return promise.then((parsed: unknown) => {
       ctx.onProfile(parsed);
       const config = ctx.getConfig();
@@ -217,7 +195,7 @@ function installResponseJsonHook(realm: Window, ctx: YouTubeHookContext): void {
         parsed,
         {
           video: config.video,
-          banners: config.banners && !feedCleaned,
+          banners: config.banners,
           allowsAds: ctx.allowsAds,
           adFreeVideos: ctx.adFreeVideos,
         },
@@ -272,8 +250,7 @@ function installXhrHook(realm: Window, ctx: YouTubeHookContext): void {
       return;
     }
     const entry = xhrUrls.get(thisArg);
-    const config = ctx.getConfig();
-    if (entry && shouldInspectKind(entry.kind, config.video, config.banners)) {
+    if (entry && ctx.getConfig().video && REWRITTEN_KINDS.has(entry.kind)) {
       attachXhrRewrite(thisArg, entry.url, ctx);
     }
     Reflect.apply(target, thisArg, args);

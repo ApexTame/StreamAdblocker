@@ -1,3 +1,7 @@
+# December 25, 2026
+
+- Improved: Less work on YouTube when searching, scrolling, and opening videos.
+
 # December 24, 2026
 
 - Added: Allow ads on YouTube channels you want to support.

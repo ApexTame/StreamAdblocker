@@ -9,7 +9,6 @@ import {
   fetchYouTubeOembedProfile,
 } from '../src/api/YouTube/profile.ts';
 import {
-  hasYouTubeAdMarkers,
   isAntiAdblockPlayabilityError,
   pruneYouTubeDynamicObject,
   pruneYouTubeFeedPayload,
@@ -161,7 +160,7 @@ test('refused videos stay on screen while other unplayable videos still skip', (
     );
   const adblockHelp = 'https://support.google.com/youtube/answer/3037019';
   const kept = rewrite({ playerResponse: refused(adblockHelp) });
-  assert.equal(kept?.source, 'video');
+  assert.equal(kept?.prunedCount, 0);
   assert.deepEqual(JSON.parse(kept.text).playerResponse.playabilityStatus.skip, {
     playabilityErrorSkipConfig: { skipOnPlayabilityError: false, delay: 5 },
   });
@@ -343,6 +342,14 @@ test('page-made JSON keeps player ad keys while renamed API responses are still 
   assert.equal(pruneYouTubeParsedText(feed, options).changed, true);
   assert.equal(feed.contents.length, 1);
 
+  // YouTube reads search pages and the watch page's second half this way.
+  for (const key of ['onResponseReceivedCommands', 'watchNextResponse', 'continuationContents']) {
+    const results = [{ adSlotRenderer: {} }, { videoRenderer: {} }];
+    const page = { [key]: { itemSectionRenderer: { contents: results } } };
+    assert.equal(pruneYouTubeParsedText(page, options).prunedCount, 1, key);
+    assert.deepEqual(results, [{ videoRenderer: {} }]);
+  }
+
   const renamed = 'https://www.youtube.com/youtubei/v1/renamed_player';
   assert.equal(classifyYouTubeRequest(renamed), 'api');
   const rewritten = rewriteYouTubeJsonText(JSON.stringify(player), renamed, options);
@@ -380,7 +387,7 @@ test('withNoAdsRequest tags only player requests and keeps existing params', () 
   }
 });
 
-test('rewriteYouTubeJsonText handles XSSI prefixes and respects video vs banners settings', () => {
+test('rewriteYouTubeJsonText handles XSSI prefixes and leaves feeds to the parse hooks', () => {
   const raw =
     ")]}'\n" +
     JSON.stringify([
@@ -400,18 +407,13 @@ test('rewriteYouTubeJsonText handles XSSI prefixes and respects video vs banners
     banners: true,
   });
   assert.ok(rewritten);
-  assert.equal(rewritten.source, 'video');
   assert.ok(rewritten.text.startsWith(")]}'\n"));
   const parsed = JSON.parse(rewritten.text.slice(5)) as Array<{
     playerResponse: Record<string, unknown>;
     response: { contents: unknown[] };
   }>;
   assert.equal('adPlacements' in parsed[0]!.playerResponse, false);
-  assert.equal(parsed[0]!.response.contents.length, 1);
-
-  assert.equal(hasYouTubeAdMarkers('{"videoDetails":{"videoId":"abc12345678"}}'), false);
-  assert.equal(hasYouTubeAdMarkers('{"adPlacements":[{"id":1}]}'), true);
-  assert.equal(hasYouTubeAdMarkers('{"tiny":1}'), false);
+  assert.equal(parsed[0]!.response.contents.length, 2);
 
   assert.equal(
     rewriteYouTubeJsonText(raw, 'https://www.youtube.com/youtubei/v1/get_watch', {

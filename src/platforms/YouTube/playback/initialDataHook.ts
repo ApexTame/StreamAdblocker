@@ -19,11 +19,7 @@ export function proxyApply<T extends (...args: never[]) => unknown>(
   target: T,
   handler: (original: T, thisArg: ThisParameterType<T>, args: Parameters<T>) => ReturnType<T>,
 ): T {
-  return new Proxy(target, {
-    apply(fn, thisArg, argArray) {
-      return handler(fn as T, thisArg as ThisParameterType<T>, argArray as Parameters<T>);
-    },
-  });
+  return new Proxy(target, { apply: handler });
 }
 
 function trapWindowProperty(
@@ -86,7 +82,7 @@ export function installYouTubeJsonParseHook(realm: Window, ctx: YouTubeHookConte
     if (typeof raw === 'string' && raw.includes('"videoDetails"')) {
       ctx.onProfile(parsed);
     }
-    if (pruneYouTubeParsedText(parsed, ctx.getConfig(), raw).changed) {
+    if (pruneYouTubeParsedText(parsed, ctx.getConfig()).changed) {
       ctx.onBlocked({ source: 'banners' });
     }
     return parsed;
