@@ -170,74 +170,48 @@ async function syncBadgesForSettings(settings: Settings) {
 
 let lastBadgeGen = 0;
 const tabBadgeGen = new Map<number, number>();
-const KICK_PROFILE_TTL_MS = 10 * 60_000;
-const kickProfileCache = new Map<
-  string,
-  { avatar?: string; displayName?: string; fetchedAt: number }
->();
-const kickProfilePending = new Map<
-  string,
-  Promise<{ avatar?: string; displayName?: string } | undefined>
->();
 
-async function fetchKickFallbackProfile(
-  channel: string,
-): Promise<{ avatar?: string; displayName?: string } | undefined> {
-  const cached = kickProfileCache.get(channel);
-  if (cached && Date.now() - cached.fetchedAt < KICK_PROFILE_TTL_MS) return cached;
-
-  const inflight = kickProfilePending.get(channel);
-  if (inflight) return inflight;
-
-  const task = fetchKickChannel(channel, AbortSignal.timeout(2_500))
-    .then((data) => {
-      const extracted = extractKickChannelProfile(data, channel);
-      if (!extracted) return undefined;
-      const entry = {
-        ...(extracted.avatar ? { avatar: extracted.avatar } : {}),
-        ...(extracted.displayName ? { displayName: extracted.displayName } : {}),
-        fetchedAt: Date.now(),
-      };
-      setBounded(kickProfileCache, channel, entry, 64, channel);
-      return entry;
-    })
-    .catch(() => undefined)
-    .finally(() => {
-      kickProfilePending.delete(channel);
-    });
-
-  kickProfilePending.set(channel, task);
-  return task;
+interface Profile {
+  avatar?: string;
+  displayName?: string;
 }
 
-const YOUTUBE_PROFILE_TTL_MS = 10 * 60_000;
-const youtubeProfileCache = new Map<string, { displayName?: string; fetchedAt: number }>();
-const youtubeProfilePending = new Map<string, Promise<{ displayName?: string } | undefined>>();
+const PROFILE_TTL_MS = 10 * 60_000;
 
-async function fetchYouTubeFallbackProfile(
-  videoId: string,
-): Promise<{ displayName?: string } | undefined> {
-  const cached = youtubeProfileCache.get(videoId);
-  if (cached && Date.now() - cached.fetchedAt < YOUTUBE_PROFILE_TTL_MS) return cached;
+function createProfileLookup(
+  load: (id: string, signal: AbortSignal) => Promise<Profile | undefined>,
+): (id: string) => Promise<Profile | undefined> {
+  const cache = new Map<string, { profile: Profile; fetchedAt: number }>();
+  const pendingLookups = new Map<string, Promise<Profile | undefined>>();
 
-  const inflight = youtubeProfilePending.get(videoId);
-  if (inflight) return inflight;
+  return async (id) => {
+    const cached = cache.get(id);
+    if (cached && Date.now() - cached.fetchedAt < PROFILE_TTL_MS) return cached.profile;
 
-  const task = fetchYouTubeOembedProfile(fetch, videoId, AbortSignal.timeout(2_500))
-    .then((extracted) => {
-      if (!extracted?.displayName) return undefined;
-      const entry = { displayName: extracted.displayName, fetchedAt: Date.now() };
-      setBounded(youtubeProfileCache, videoId, entry, 64, videoId);
-      return entry;
-    })
-    .catch(() => undefined)
-    .finally(() => {
-      youtubeProfilePending.delete(videoId);
-    });
+    const inflight = pendingLookups.get(id);
+    if (inflight) return inflight;
 
-  youtubeProfilePending.set(videoId, task);
-  return task;
+    const task = load(id, AbortSignal.timeout(2_500))
+      .then((profile) => {
+        if (profile) setBounded(cache, id, { profile, fetchedAt: Date.now() }, 64);
+        return profile;
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        pendingLookups.delete(id);
+      });
+
+    pendingLookups.set(id, task);
+    return task;
+  };
 }
+
+const fetchKickFallbackProfile = createProfileLookup(async (channel, signal) =>
+  extractKickChannelProfile(await fetchKickChannel(channel, signal), channel),
+);
+const fetchYouTubeFallbackProfile = createProfileLookup((videoId, signal) =>
+  fetchYouTubeOembedProfile(fetch, videoId, signal),
+);
 
 function bumpBadgeGen(tabId: number): number {
   lastBadgeGen += 1;
