@@ -32,6 +32,8 @@ describe('parseChangelog', () => {
     const markdown = readFileSync('Changelog.md', 'utf8');
     const blocks = parseChangelog(markdown);
     assert.ok(blocks.length >= 2);
-    assert.deepEqual(blocks[0], { kind: 'heading', level: 1, text: 'December 23, 2026' });
+    const [latest] = blocks;
+    assert.ok(latest?.kind === 'heading' && latest.level === 1);
+    assert.match(latest.text, /^[A-Z][a-z]+ \d{1,2}, \d{4}$/);
   });
 });
