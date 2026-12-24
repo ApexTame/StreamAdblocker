@@ -2,8 +2,6 @@
 // Path grammar supports dot-separated keys plus:
 //   - "[]"  traverse every element of an array
 //   - "[-]" remove array elements where the remaining sub-path matches (and passes matchValue)
-//   - "{}"  traverse every own enumerable property of a plain object
-//   - "*"   traverse array elements or object property values
 
 export interface PruneRule {
   readonly paths: readonly string[];
@@ -40,13 +38,8 @@ function countRemovedValue(value: unknown): number {
 }
 
 function childValues(node: unknown, segment: string): unknown[] | undefined {
-  if (segment === '[]' || segment === '[-]') return Array.isArray(node) ? node : undefined;
-  if (segment === '{}') return isRecord(node) ? Object.values(node) : undefined;
-  if (segment === '*') {
-    if (Array.isArray(node)) return node;
-    if (isRecord(node)) return Object.values(node);
-  }
-  return undefined;
+  const isArraySegment = segment === '[]' || segment === '[-]';
+  return isArraySegment && Array.isArray(node) ? node : undefined;
 }
 
 function hasPathSegments(
@@ -144,11 +137,6 @@ export function compilePruneRules(rules: readonly PruneRule[]): readonly Compile
   }));
 }
 
-export function hasObjectPath(root: unknown, path: string): boolean {
-  const segments = splitPath(path);
-  return segments.length > 0 && hasPathSegments(root, segments, 0);
-}
-
 export function pruneCompiledRules(
   root: unknown,
   rules: readonly CompiledPruneRule[],
@@ -171,8 +159,4 @@ export function pruneCompiledRules(
   }
 
   return { changed: prunedCount > 0, prunedCount };
-}
-
-export function pruneObjectPaths(root: unknown, rules: readonly PruneRule[]): ObjectPruneResult {
-  return pruneCompiledRules(root, compilePruneRules(rules));
 }

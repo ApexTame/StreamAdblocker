@@ -104,20 +104,7 @@ export function classifyYouTubeRequest(raw: string, base?: string): YouTubeReque
   return 'none';
 }
 
-export function isYouTubePlayerApiUrl(raw: string, base?: string): boolean {
-  const kind = classifyYouTubeRequest(raw, base);
-  return kind === 'player' || kind === 'watch';
-}
-
-export function isYouTubeShortsApiUrl(raw: string, base?: string): boolean {
-  return classifyYouTubeRequest(raw, base) === 'shorts';
-}
-
 export function isYouTubeFeedApiUrl(raw: string, base?: string): boolean {
   const kind = classifyYouTubeRequest(raw, base);
   return kind === 'feed' || kind === 'watch';
-}
-
-export function isYouTubeAdRequestUrl(raw: string, base?: string): boolean {
-  return classifyYouTubeRequest(raw, base) === 'ad';
 }

@@ -1,13 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {
-  classifyYouTubeRequest,
-  isYouTubeAdRequestUrl,
-  isYouTubeFeedApiUrl,
-  isYouTubePlayerApiUrl,
-  isYouTubeShortsApiUrl,
-} from '../src/api/YouTube/endpoints.ts';
-import { hasObjectPath, pruneObjectPaths } from '../src/api/YouTube/objectPrune.ts';
+import { classifyYouTubeRequest, isYouTubeFeedApiUrl } from '../src/api/YouTube/endpoints.ts';
+import { compilePruneRules, pruneCompiledRules } from '../src/api/YouTube/objectPrune.ts';
 import { withNoAdsRequest } from '../src/api/YouTube/playerRequest.ts';
 import {
   cleanYouTubeTabTitle,
@@ -53,70 +47,49 @@ test('YouTube URL, video ID, and avatar host helpers match valid surfaces safely
 });
 
 test('YouTube endpoint classifiers separate player, Shorts, feed, and ad-only endpoints', () => {
-  assert.equal(isYouTubePlayerApiUrl('https://www.youtube.com/youtubei/v1/player?key=abc'), true);
-  assert.equal(isYouTubePlayerApiUrl('https://www.youtube.com/youtubei/v1/get_watch'), true);
-  assert.equal(isYouTubePlayerApiUrl('https://www.youtube.com/youtubei/v1/browse'), false);
-
-  assert.equal(
-    isYouTubeShortsApiUrl('https://www.youtube.com/youtubei/v1/reel/reel_watch_sequence?key=abc'),
-    true,
-  );
+  const kinds = {
+    'https://www.youtube.com/youtubei/v1/player?key=abc': 'player',
+    'https://www.youtube.com/youtubei/v1/get_watch': 'watch',
+    'https://www.youtube.com/youtubei/v1/browse': 'feed',
+    'https://www.youtube.com/youtubei/v1/reel/reel_watch_sequence?key=abc': 'shorts',
+    'https://www.youtube.com/pagead/adview?ai=1': 'ad',
+    'https://www.youtube.com/api/stats/ads?ns=yt': 'ad',
+    'https://googleads.g.doubleclick.net/pagead/ads': 'ad',
+    'https://rr1---sn-demo.googlevideo.com/initplayback?source=youtube&oad=1': 'ad',
+    // Real playback and watchtime stats must never be treated as ad-only requests.
+    'https://rr1---sn-demo.googlevideo.com/videoplayback?expire=123': 'none',
+    'https://www.youtube.com/api/stats/watchtime?ns=yt': 'none',
+  };
+  for (const [url, kind] of Object.entries(kinds)) {
+    assert.equal(classifyYouTubeRequest(url), kind, url);
+  }
   assert.equal(isYouTubeFeedApiUrl('https://www.youtube.com/youtubei/v1/next?key=abc'), true);
-
-  assert.equal(isYouTubeAdRequestUrl('https://www.youtube.com/pagead/adview?ai=1'), true);
-  assert.equal(isYouTubeAdRequestUrl('https://www.youtube.com/api/stats/ads?ns=yt'), true);
-  assert.equal(isYouTubeAdRequestUrl('https://googleads.g.doubleclick.net/pagead/ads'), true);
-  assert.equal(
-    isYouTubeAdRequestUrl(
-      'https://rr1---sn-demo.googlevideo.com/initplayback?source=youtube&oad=1',
-    ),
-    true,
-  );
-  // Real playback and watchtime stats must never be treated as ad-only requests.
-  assert.equal(
-    isYouTubeAdRequestUrl('https://rr1---sn-demo.googlevideo.com/videoplayback?expire=123'),
-    false,
-  );
-  assert.equal(isYouTubeAdRequestUrl('https://www.youtube.com/api/stats/watchtime?ns=yt'), false);
 });
 
-test('pruneObjectPaths supports dot, [], [-], {}, *, requiredPaths, and matchValue', () => {
+test('prune rules support dot, [], [-], required paths, and matchValue', () => {
   const payload = {
     marker: true,
     items: [
-      { id: 'keep', flags: { ad: false } },
+      { id: 'keep', flags: { ad: false }, secretAd: [1, 2] },
       { id: 'drop', flags: { ad: true } },
     ],
-    groups: {
-      a: { secretAd: [1, 2] },
-      b: { keep: 'ok' },
-    },
   };
+  const prune = (...rules: Parameters<typeof compilePruneRules>[0]) =>
+    pruneCompiledRules(payload, compilePruneRules(rules));
 
-  assert.equal(hasObjectPath(payload, 'groups.{}.secretAd'), true);
-  assert.equal(hasObjectPath(payload, 'groups.{}.missing'), false);
-
-  const skipped = pruneObjectPaths(payload, [
-    { anyRequiredPaths: ['nonexistent'], paths: ['items.[-].flags.ad'] },
-  ]);
+  const skipped = prune({ anyRequiredPaths: ['nonexistent'], paths: ['items.[-].flags.ad'] });
   assert.equal(skipped.changed, false);
 
-  const pruned = pruneObjectPaths(payload, [
+  const pruned = prune(
     {
       anyRequiredPaths: ['marker'],
       paths: ['items.[-].flags.ad'],
-      matchValue: (v) => v === true,
+      matchValue: (value) => value === true,
     },
-    {
-      paths: ['groups.*.secretAd'],
-    },
-  ]);
-  assert.equal(pruned.changed, true);
-  assert.equal(pruned.prunedCount, 3);
-  assert.equal(payload.items.length, 1);
-  assert.equal(payload.items[0]?.id, 'keep');
-  assert.equal('secretAd' in payload.groups.a, false);
-  assert.equal(payload.groups.b.keep, 'ok');
+    { paths: ['items.[].secretAd'] },
+  );
+  assert.deepEqual(pruned, { changed: true, prunedCount: 3 });
+  assert.deepEqual(payload.items, [{ id: 'keep', flags: { ad: false } }]);
 });
 
 test('pruneYouTubePlayerPayload strips ad keys while preserving heartbeat params and the signed enforcement message', () => {
