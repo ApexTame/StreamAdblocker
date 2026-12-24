@@ -40,4 +40,4 @@ npm run build
 - `release/stream-adblocker-firefox-mv3.zip` (Firefox Add-ons)
 - `release/stream-adblocker-source.zip` (Firefox AMO source review)
 
-Run `npm run check` to lint, format-check, typecheck, run knip, run unit tests, and build all packages.
+Run `npm run test:live` to check playback on the real sites, and `npm run check` to lint, format-check, typecheck, run knip, run unit tests, and build all packages.

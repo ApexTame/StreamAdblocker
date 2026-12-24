@@ -18,6 +18,7 @@
     "test": "node --test tests/*.test.ts",
     "test:extension": "npm run build && node tests/extension.mjs",
     "test:firefox": "npm run build && node tests/firefox.mjs",
+    "test:live": "npm run build && node tests/live.mjs",
     "check": "npm run lint && npm run format:check && npm run typecheck && npm run knip && npm test && npm run build"
   },
   "devDependencies": {

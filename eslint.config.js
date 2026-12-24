@@ -30,7 +30,7 @@ export default defineConfig(
   },
   { files: ['**/*.mjs', 'eslint.config.js'], languageOptions: { globals: globals.node } },
   {
-    files: ['tests/firefox.mjs'],
+    files: ['tests/firefox.mjs', 'tests/live.mjs'],
     languageOptions: {
       globals: {
         browser: 'readonly',
