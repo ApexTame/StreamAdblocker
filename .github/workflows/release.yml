@@ -3,8 +3,6 @@ name: Release
 on:
   push:
     tags: ['v*']
-  # Started by hand, this only checks that the Chrome Web Store login works.
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -14,7 +12,6 @@ concurrency:
 
 jobs:
   version:
-    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -58,39 +55,6 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" --verify-tag \
             --title "Stream Adblocker $GITHUB_REF_NAME" --notes-file notes.md \
-            release/stream-adblocker-chrome-mv3.zip release/stream-adblocker-firefox-mv3.zip
+            release/*.zip
         env:
           GH_TOKEN: ${{ github.token }}
-
-  # Skipped until the Chrome Web Store variables are set on the repository.
-  chrome:
-    needs: check
-    if: ${{ !cancelled() && vars.CWS_EXTENSION_ID && (github.event_name == 'workflow_dispatch' || needs.check.result == 'success') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    environment: chrome-web-store
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@v5
-      - if: github.event_name == 'push'
-        uses: actions/download-artifact@v8
-        with:
-          name: packages
-          path: release
-      # Google issues a short-lived token to this job, so no key is stored.
-      - id: google
-        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
-        with:
-          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
-          token_format: access_token
-          access_token_scopes: https://www.googleapis.com/auth/chromewebstore
-          create_credentials_file: false
-      - run: node scripts/chromeWebStore.mjs "$COMMAND"
-        env:
-          COMMAND: ${{ github.event_name == 'push' && 'publish' || 'status' }}
-          CWS_ACCESS_TOKEN: ${{ steps.google.outputs.access_token }}
-          CWS_PUBLISHER_ID: ${{ vars.CWS_PUBLISHER_ID }}
-          CWS_EXTENSION_ID: ${{ vars.CWS_EXTENSION_ID }}

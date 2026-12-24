@@ -26,8 +26,11 @@ jobs:
       - run: npm ci
       - run: npx playwright-core install --with-deps chromium
       - run: npm run check
-      - run: node tests/extension.mjs
-      - run: node tests/firefox.mjs
+      - name: Test Chromium and Firefox
+        run: |
+          node tests/firefox.mjs &
+          node tests/extension.mjs
+          wait $!
       - if: github.ref_type == 'tag'
         uses: actions/upload-artifact@v7
         with:
