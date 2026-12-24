@@ -38,9 +38,10 @@ Exercise the applicable cases and state clearly what was tested with controlled 
 | Build both browsers + ZIPs | `npm run build` (`vite build` -> `dist/chromium`, `dist/firefox`, and ZIP archives)                      |
 | Unit tests only            | `npm test` (`node --test tests/*.test.ts`)                                                               |
 | Chromium integration test  | `npm run test:extension` (Playwright against `dist/chromium`)                                            |
+| Firefox integration test   | `npm run test:firefox` (WebDriver BiDi against `dist/firefox`; set `FIREFOX_PATH` if it is not found)    |
 | Format all files           | `npm run format`                                                                                         |
 
-- Fix lint, format, typecheck, knip, and test failures before handoff. Run `npm run check` and `npm run test:extension` after changes affecting playback, background, content scripts, or popup/overlay UI.
+- Fix lint, format, typecheck, knip, and test failures before handoff. Run `npm run check`, `npm run test:extension`, and `npm run test:firefox` after changes affecting playback, background, content scripts, or popup/overlay UI.
 - Run `git diff --check` before committing or handing off. Distinguish controlled Playwright/unit checks from live Twitch observations and note any unverified browser or live ad-break paths.
 
 ## Runtime ownership
