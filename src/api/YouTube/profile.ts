@@ -1,6 +1,9 @@
+import { isYouTubeCreatorId } from '../../platforms/YouTube/channel.ts';
+
 export interface YouTubeVideoProfile {
   id: string;
   displayName?: string;
+  creatorId?: string;
 }
 
 const MAX_DISPLAY_NAME = 100;
@@ -41,7 +44,9 @@ export function extractYouTubePlayerProfile(payload: unknown): YouTubeVideoProfi
     const id = typeof details?.videoId === 'string' ? details.videoId.trim() : '';
     if (!id || !/^[a-zA-Z0-9_-]{6,32}$/.test(id)) return undefined;
     const displayName = normalizeName(details?.author);
-    return displayName ? { id, displayName } : undefined;
+    const creatorId = isYouTubeCreatorId(details?.channelId) ? details.channelId : undefined;
+    if (!displayName && !creatorId) return undefined;
+    return { id, ...(displayName ? { displayName } : {}), ...(creatorId ? { creatorId } : {}) };
   };
 
   if (Array.isArray(payload)) {

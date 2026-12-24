@@ -35,6 +35,10 @@ export function youtubeIdFromUrl(value: string): string | undefined {
   return undefined;
 }
 
+export function isYouTubeCreatorId(value: unknown): value is string {
+  return typeof value === 'string' && /^UC[a-zA-Z0-9_-]{22}$/.test(value);
+}
+
 export function isTrustedYouTubeAvatarUrl(value: string): boolean {
   if (!URL.canParse(value)) return false;
   const url = new URL(value);

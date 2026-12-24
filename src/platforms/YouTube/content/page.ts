@@ -1,10 +1,13 @@
+import { extractYouTubePlayerProfile } from '../../../api/YouTube/profile.ts';
+import { setBounded } from '../../../shared/bounded.ts';
 import type { Activity } from '../../../shared/types.ts';
-import { youtubeIdFromUrl } from '../channel.ts';
+import { isYouTubeCreatorId, youtubeIdFromUrl } from '../channel.ts';
 import { installYouTubeInitialDataHook } from '../playback/initialDataHook.ts';
 import { installYouTubeNetworkHook } from '../playback/networkHook.ts';
 import { startYouTubePlayerShield } from '../playback/playerShield.ts';
 import type {
   YouTubeBlockEvent,
+  YouTubeHookContext,
   YouTubeRecoveryMode,
   YouTubeRuntimeConfig,
 } from '../playback/types.ts';
@@ -44,6 +47,8 @@ function installYouTubePage(): void {
     config: readCachedConfig(),
     recoveryMode: undefined as YouTubeRecoveryMode | undefined,
     initialAdVideoId: undefined as string | undefined,
+    allowedCreators: new Set<string>(),
+    settingsReceived: false,
     lastReportedKey: '',
     lastReportedAt: 0,
   };
@@ -66,13 +71,32 @@ function installYouTubePage(): void {
     window.postMessage({ youtubeAdblockerActivity: activity }, location.origin);
   }
 
-  const hookContext = {
+  const creators = new Map<string, string>();
+
+  function reportProfile(payload: unknown): void {
+    const profile = extractYouTubePlayerProfile(payload);
+    if (!profile) return;
+    if (profile.creatorId) setBounded(creators, profile.id, profile.creatorId, 64);
+    window.postMessage({ youtubeAdblockerProfile: profile }, location.origin);
+  }
+
+  const hookContext: YouTubeHookContext = {
     getConfig: () => state.config,
-    adFreeVideos: new Set<string>(),
-    onBlocked: reportBlocked,
-    onProfile: (profile: { id: string; displayName: string }) => {
-      window.postMessage({ youtubeAdblockerProfile: profile }, location.origin);
+    allowsAds: (payload) => {
+      if (state.allowedCreators.size === 0) return false;
+      const profile = extractYouTubePlayerProfile(payload);
+      if (!profile?.creatorId) return false;
+      setBounded(creators, profile.id, profile.creatorId, 64);
+      return state.allowedCreators.has(profile.creatorId);
     },
+    hasAllowedCreators: () => state.allowedCreators.size > 0,
+    isVideoAllowed: (videoId) => {
+      const creatorId = videoId === undefined ? undefined : creators.get(videoId);
+      return creatorId !== undefined && state.allowedCreators.has(creatorId);
+    },
+    adFreeVideos: new Set(),
+    onBlocked: reportBlocked,
+    onProfile: reportProfile,
     getRecoveryMode: () => state.recoveryMode,
     setRecoveryMode: (mode: YouTubeRecoveryMode | undefined) => {
       state.recoveryMode = mode;
@@ -92,7 +116,16 @@ function installYouTubePage(): void {
 
   function applyIncomingSettings(raw: unknown): void {
     if (typeof raw !== 'object' || raw === null) return;
-    const next = raw as Partial<YouTubeRuntimeConfig>;
+    const next = raw as Partial<YouTubeRuntimeConfig> & { whitelist?: unknown };
+    if (Array.isArray(next.whitelist)) {
+      const allowed = new Set(next.whitelist.filter(isYouTubeCreatorId));
+      // Allowing a creator mid-video applies from the next load instead of restarting it.
+      if (state.settingsReceived && allowed.size !== state.allowedCreators.size) {
+        hookContext.adFreeVideos.clear();
+      }
+      state.allowedCreators = allowed;
+      state.settingsReceived = true;
+    }
     state.config = {
       video: typeof next.video === 'boolean' ? next.video : state.config.video,
       banners: typeof next.banners === 'boolean' ? next.banners : state.config.banners,

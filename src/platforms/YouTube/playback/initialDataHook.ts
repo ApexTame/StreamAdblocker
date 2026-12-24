@@ -84,10 +84,7 @@ export function installYouTubeJsonParseHook(realm: Window, ctx: YouTubeHookConte
     const parsed = Reflect.apply(target, thisArg, args);
     const raw = args[0];
     if (typeof raw === 'string' && raw.includes('"videoDetails"')) {
-      const profile = extractYouTubePlayerProfile(parsed);
-      if (profile?.displayName) {
-        ctx.onProfile?.({ id: profile.id, displayName: profile.displayName });
-      }
+      ctx.onProfile(parsed);
     }
     if (pruneYouTubeParsedText(parsed, ctx.getConfig(), raw).changed) {
       ctx.onBlocked({ source: 'banners' });
@@ -99,7 +96,7 @@ export function installYouTubeJsonParseHook(realm: Window, ctx: YouTubeHookConte
   realmGlobal.JSON.stringify = proxyApply(nativeStringify, (target, thisArg, args) => {
     if (ctx.getConfig().video && ctx.getRecoveryMode() !== 'plain') {
       const videoId = readRequestedVideoId(args[0]);
-      const tagged = withNoAdsRequest(args[0]);
+      const tagged = ctx.isVideoAllowed(videoId) ? args[0] : withNoAdsRequest(args[0]);
       if (tagged !== args[0] && !isYouTubePremiumUser()) {
         args[0] = tagged;
         if (videoId) addBounded(ctx.adFreeVideos, videoId, 32);
@@ -119,16 +116,17 @@ export function installYouTubeInitialDataHook(
   realm: Window = window,
 ): void {
   const cleanPlayer = (value: unknown): unknown => {
-    const profile = extractYouTubePlayerProfile(value);
-    if (profile?.displayName) {
-      ctx.onProfile?.({ id: profile.id, displayName: profile.displayName });
-    }
+    ctx.onProfile(value);
     const config = ctx.getConfig();
-    if (!config.video || !value || typeof value !== 'object') return value;
+    if (!config.video || !value || typeof value !== 'object' || ctx.allowsAds(value)) return value;
     keepRefusedVideos(value);
     const { changed } = pruneYouTubePlayerPayload(value);
     if (changed) {
-      if (profile) ctx.setInitialAdVideoId(profile.id);
+      const profile = extractYouTubePlayerProfile(value);
+      if (profile) {
+        ctx.setInitialAdVideoId(profile.id);
+        addBounded(ctx.adFreeVideos, profile.id, 32);
+      }
       ctx.onBlocked({ source: 'video', quality: 'Video' });
     }
     return value;

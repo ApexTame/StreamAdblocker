@@ -329,14 +329,13 @@ function hasEmptyBuffer(player: YouTubePlayerElement): boolean {
 // Returns true while recovery still needs another look without waiting for a page change.
 function recoverUnplayableResponse(
   player: YouTubePlayerElement,
+  response: unknown,
+  videoId: string | undefined,
   video: HTMLVideoElement | null,
   state: ShieldState,
   ctx: YouTubeHookContext,
 ): boolean {
-  if (isYouTubePremiumUser()) return false;
-  const response = readPlayerResponse(player);
-  const videoId = readPlayerVideoId(response);
-  if (!videoId) return false;
+  if (!videoId || isYouTubePremiumUser()) return false;
 
   if (videoId !== state.recoveryVideoId) {
     state.recoveryVideoId = videoId;
@@ -434,8 +433,25 @@ function inspectPlayer(state: ShieldState, ctx: YouTubeHookContext): boolean {
   if (!player) return false;
 
   const video = player.querySelector<HTMLVideoElement>('video.html5-main-video, video');
+  const response = readPlayerResponse(player);
+  const videoId = readPlayerVideoId(response);
+  // Muting an ad before its creator is known would leave an allowed creator's ad muted.
+  if (!videoId && ctx.hasAllowedCreators()) return hasAdClass(player);
+  if (ctx.allowsAds(response)) {
+    restoreMute(video, state);
+    ctx.setRecoveryMode(undefined);
+    // The creator is only known once the video has loaded, so load it again with its ads.
+    if (videoId && ctx.adFreeVideos.delete(videoId)) {
+      try {
+        player.loadVideoById?.(videoId, readStartSeconds(response));
+      } catch {
+        // Ignore player reload errors if the player element is transitioning.
+      }
+    }
+    return false;
+  }
   unmaskHiddenPlayer(player, video, state, ctx);
-  const recovering = recoverUnplayableResponse(player, video, state, ctx);
+  const recovering = recoverUnplayableResponse(player, response, videoId, video, state, ctx);
 
   const adClass = hasAdClass(player);
   const ssapAd = !adClass && checkSsapAd(player, video, state);

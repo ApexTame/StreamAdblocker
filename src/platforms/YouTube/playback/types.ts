@@ -13,10 +13,14 @@ export type YouTubeRecoveryMode = 'noAds' | 'plain';
 
 export interface YouTubeHookContext {
   getConfig: () => YouTubeRuntimeConfig;
-  /** Videos last requested without ads. */
+  /** Records the creator of a player payload and tells whether the viewer allows its ads. */
+  allowsAds: (payload: unknown) => boolean;
+  hasAllowedCreators: () => boolean;
+  isVideoAllowed: (videoId: string | undefined) => boolean;
+  /** Videos last requested without ads, or stripped of them, instead of loaded normally. */
   adFreeVideos: Set<string>;
   onBlocked: (event: YouTubeBlockEvent) => void;
-  onProfile?: (profile: { id: string; displayName: string }) => void;
+  onProfile: (payload: unknown) => void;
   getRecoveryMode: () => YouTubeRecoveryMode | undefined;
   setRecoveryMode: (mode: YouTubeRecoveryMode | undefined) => void;
   /** Video whose ads were removed from the page's inline player response. */

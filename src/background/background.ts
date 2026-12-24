@@ -11,6 +11,7 @@ import {
   type Settings,
 } from '../shared/settings.ts';
 import type { ProtectionState, TabStatus } from '../shared/types.ts';
+import { isYouTubeCreatorId } from '../platforms/YouTube/channel.ts';
 import { clearTabBadge, updateTabBadge } from './badge.ts';
 import {
   PLATFORM_HANDLERS,
@@ -18,6 +19,7 @@ import {
   platformFromUrl,
   type PlatformHandler,
 } from './registry.ts';
+import { setTabRequestsAllowed } from './tabRules.ts';
 
 function resolveProtectionState(
   platform: PlatformId,
@@ -32,6 +34,16 @@ function resolveProtectionState(
   if (subscribed && platform === 'twitch') return 'subscribed';
   if (handler.isWhitelisted(settings, channel)) return 'whitelisted';
   return blocking ? 'blocking' : 'ready';
+}
+
+// YouTube allows creators, which its video URLs do not name, so the page reports them.
+function allowListKey(
+  platform: PlatformId,
+  channel: string | undefined,
+  creatorId: unknown,
+): string | undefined {
+  if (platform !== 'youtube') return channel;
+  return isYouTubeCreatorId(creatorId) ? creatorId : undefined;
 }
 
 function sanitizeCount(raw: unknown): number {
@@ -256,7 +268,7 @@ async function restoreTabBadge(
   const state = resolveProtectionState(
     handler.id,
     settings,
-    channel,
+    allowListKey(handler.id, channel, current.creatorId),
     current.state === 'blocking',
     false,
     current.subscribed === true,
@@ -280,7 +292,7 @@ async function tabStatus(tabId: number): Promise<TabStatus> {
   const state = resolveProtectionState(
     platform,
     settings,
-    channel,
+    allowListKey(platform, channel, current?.creatorId),
     current?.state === 'blocking',
     false,
     current?.subscribed === true,
@@ -331,6 +343,7 @@ async function tabStatus(tabId: number): Promise<TabStatus> {
     blocked,
     backups: typeof current?.backups === 'number' ? current.backups : 0,
     totalBlocked: totals[platform],
+    creatorId: isYouTubeCreatorId(current?.creatorId) ? current.creatorId : undefined,
     avatar,
     displayName,
   };
@@ -368,13 +381,14 @@ api.runtime.onMessage.addListener((message, sender, reply) => {
     const platform = platformFromUrl(url) ?? 'twitch';
     const channel = PLATFORM_REGISTRY[platform].channelFromUrl(url);
     const gen = bumpBadgeGen(tabId);
+    void setTabRequestsAllowed(tabId, message.allowRequests === true).catch(() => {});
     if (!subscribed) addTotalBlocked(platform, delta);
     void getSettingsCached().then((settings) => {
       if (tabBadgeGen.get(tabId) !== gen) return;
       const effectiveState = resolveProtectionState(
         platform,
         settings,
-        channel,
+        allowListKey(platform, channel, message.creatorId),
         blocking,
         true,
         subscribed,

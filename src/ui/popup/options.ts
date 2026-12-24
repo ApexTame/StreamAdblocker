@@ -147,25 +147,38 @@ export function isPlatformBlocking(settings: Settings, id: PlatformId): boolean 
   );
 }
 
-export function supportsAllowList(id: PlatformId): id is 'twitch' | 'kick' {
-  return id === 'twitch' || id === 'kick';
+function allowList(settings: Settings, id: PlatformId): string[] | undefined {
+  if (id === 'twitch') return settings.whitelist;
+  if (id === 'kick') return settings.kick.whitelist;
+  if (id === 'youtube') return settings.youtube.whitelist;
+  return undefined;
+}
+
+/** What the allow list stores for this tab, or undefined while it cannot be allowed. */
+export function allowListKey(
+  id: PlatformId,
+  channel: string | undefined,
+  creatorId: string | undefined,
+): string | undefined {
+  if (id === 'peacock') return undefined;
+  return id === 'youtube' ? creatorId : channel;
 }
 
 export function isChannelAllowed(settings: Settings, id: PlatformId, channel: string): boolean {
-  if (!supportsAllowList(id)) return false;
-  return (id === 'kick' ? settings.kick : settings).whitelist.includes(channel);
+  return allowList(settings, id)?.includes(channel) ?? false;
 }
 
 export function setChannelAllowed(
   settings: Settings,
-  id: 'twitch' | 'kick',
+  id: PlatformId,
   channel: string,
   allowed: boolean,
 ): Settings {
-  const current = (id === 'kick' ? settings.kick : settings).whitelist;
+  const current = allowList(settings, id);
+  if (!current) return settings;
   const rest = current.filter((name) => name !== channel);
   const whitelist = allowed ? [...rest, channel] : rest;
-  return id === 'kick'
-    ? { ...settings, kick: { ...settings.kick, whitelist } }
-    : { ...settings, whitelist };
+  if (id === 'kick') return { ...settings, kick: { ...settings.kick, whitelist } };
+  if (id === 'youtube') return { ...settings, youtube: { ...settings.youtube, whitelist } };
+  return { ...settings, whitelist };
 }

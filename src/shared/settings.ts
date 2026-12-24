@@ -1,3 +1,4 @@
+import { isYouTubeCreatorId } from '../platforms/YouTube/channel.ts';
 import { api } from './api.ts';
 import type { PlatformId } from './platforms.ts';
 
@@ -20,6 +21,8 @@ type PeacockSettings = {
 type YouTubeSettings = {
   video: boolean;
   banners: boolean;
+  /** Creator channel IDs, because video URLs do not name the channel. */
+  whitelist: string[];
 };
 
 export type Settings = {
@@ -57,6 +60,7 @@ const DEFAULT_PEACOCK: PeacockSettings = {
 const DEFAULT_YOUTUBE: YouTubeSettings = {
   video: true,
   banners: true,
+  whitelist: [],
 };
 
 const defaults: Settings = {
@@ -159,13 +163,21 @@ function parsePeacockSettings(value: unknown): PeacockSettings | undefined {
 }
 
 function parseYouTubeSettings(value: unknown): YouTubeSettings | undefined {
-  if (value === undefined) return { ...DEFAULT_YOUTUBE };
+  if (value === undefined) return { ...DEFAULT_YOUTUBE, whitelist: [] };
   if (typeof value !== 'object' || value === null) return;
   const candidate = value as Record<string, unknown>;
   const video = candidate.video ?? DEFAULT_YOUTUBE.video;
   const banners = candidate.banners ?? DEFAULT_YOUTUBE.banners;
-  if (typeof video !== 'boolean' || typeof banners !== 'boolean') return;
-  return { video, banners };
+  const whitelist = candidate.whitelist ?? [];
+  if (
+    typeof video !== 'boolean' ||
+    typeof banners !== 'boolean' ||
+    !Array.isArray(whitelist) ||
+    !whitelist.every(isYouTubeCreatorId)
+  ) {
+    return;
+  }
+  return { video, banners, whitelist: [...new Set(whitelist)] };
 }
 
 export function parseSettings(value: unknown): Settings | undefined {
@@ -209,7 +221,7 @@ export async function readSettings(): Promise<Settings> {
       platforms: { ...DEFAULT_PLATFORMS },
       kick: { ...DEFAULT_KICK, whitelist: [] },
       peacock: { ...DEFAULT_PEACOCK },
-      youtube: { ...DEFAULT_YOUTUBE },
+      youtube: { ...DEFAULT_YOUTUBE, whitelist: [] },
     }
   );
 }

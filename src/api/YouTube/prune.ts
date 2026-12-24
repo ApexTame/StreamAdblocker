@@ -99,6 +99,8 @@ export type PruneResult = ObjectPruneResult;
 export interface RewriteOptions {
   video: boolean;
   banners: boolean;
+  /** True for player payloads whose creator the viewer allows ads for. */
+  allowsAds?: (payload: unknown) => boolean;
   /** Videos whose player response was requested without ads. */
   adFreeVideos?: ReadonlySet<string>;
 }
@@ -232,7 +234,7 @@ export function pruneYouTubeDynamicObject(
   let shortsPruned = 0;
   let feedPruned = 0;
 
-  if (options.video) {
+  if (options.video && !options.allowsAds?.(payload)) {
     keepRefusedVideos(payload);
     removeForcedMute(payload, options.adFreeVideos);
     videoPruned = pruneYouTubePlayerPayload(payload).prunedCount;
@@ -285,9 +287,10 @@ export function rewriteYouTubeJsonText(
   let videoPruned = 0;
   let feedPruned = 0;
 
-  const keptRefused = wantPlayer && keepRefusedVideos(parsed);
+  const allowed = wantPlayer && Boolean(options.allowsAds?.(parsed));
+  const keptRefused = wantPlayer && !allowed && keepRefusedVideos(parsed);
   const unmuted = wantPlayer && removeForcedMute(parsed, options.adFreeVideos);
-  if (wantPlayer) videoPruned += pruneYouTubePlayerPayload(parsed).prunedCount;
+  if (wantPlayer && !allowed) videoPruned += pruneYouTubePlayerPayload(parsed).prunedCount;
   if (wantShorts) videoPruned += pruneYouTubeShortsPayload(parsed).prunedCount;
   if (wantFeed) feedPruned += pruneYouTubeFeedPayload(parsed).prunedCount;
 

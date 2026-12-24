@@ -1,7 +1,7 @@
 import { classifyYouTubeRequest, type YouTubeRequestKind } from '../../../api/YouTube/endpoints.ts';
-import { extractYouTubePlayerProfile } from '../../../api/YouTube/profile.ts';
 import { pruneYouTubeDynamicObject, rewriteYouTubeJsonText } from '../../../api/YouTube/prune.ts';
 import { createJsonObjectRewriter } from '../../../api/YouTube/watchStream.ts';
+import { youtubeIdFromUrl } from '../channel.ts';
 import {
   installYouTubeJsonParseHook,
   installYouTubePromiseGuard,
@@ -64,6 +64,13 @@ function shouldInspectKind(kind: YouTubeRequestKind, video: boolean, banners: bo
   return false;
 }
 
+function classifyRequest(rawUrl: string, ctx: YouTubeHookContext): YouTubeRequestKind {
+  const config = ctx.getConfig();
+  if (!config.video && !config.banners) return 'none';
+  const kind = classifyYouTubeRequest(rawUrl, location.href);
+  return kind === 'ad' && ctx.isVideoAllowed(youtubeIdFromUrl(location.href)) ? 'none' : kind;
+}
+
 function resolveBlockedXhr(
   xhr: XMLHttpRequest,
   realmGlobal: typeof globalThis,
@@ -98,7 +105,7 @@ function attachXhrRewrite(xhr: XMLHttpRequest, rawUrl: string, ctx: YouTubeHookC
       const rewritten = rewriteYouTubeJsonText(
         original,
         rawUrl,
-        { ...ctx.getConfig(), adFreeVideos: ctx.adFreeVideos },
+        { ...ctx.getConfig(), allowsAds: ctx.allowsAds, adFreeVideos: ctx.adFreeVideos },
         location.href,
       );
       if (!rewritten) return;
@@ -130,7 +137,7 @@ function installFetchHook(realm: Window, ctx: YouTubeHookContext): void {
       input instanceof realmGlobal.Request || input instanceof Request ? input.url : String(input);
     const config = ctx.getConfig();
     const base = location.href;
-    const kind = config.video || config.banners ? classifyYouTubeRequest(rawUrl, base) : 'none';
+    const kind = classifyRequest(rawUrl, ctx);
 
     if (kind === 'ad') {
       ctx.onBlocked({ source: config.video ? 'video' : 'banners' });
@@ -156,7 +163,7 @@ function installFetchHook(realm: Window, ctx: YouTubeHookContext): void {
       const rewritten = rewriteYouTubeJsonText(
         original,
         rawUrl,
-        { ...config, adFreeVideos: ctx.adFreeVideos },
+        { ...config, allowsAds: ctx.allowsAds, adFreeVideos: ctx.adFreeVideos },
         base,
       );
       if (rewritten && rewritten.prunedCount > 0 && !reported) {
@@ -204,16 +211,14 @@ function installResponseJsonHook(realm: Window, ctx: YouTubeHookContext): void {
     if (!isNetworkUrl(responseUrl)) return promise;
     const feedCleaned = feedCleanedResponses.has(thisArg as object);
     return promise.then((parsed: unknown) => {
-      const profile = extractYouTubePlayerProfile(parsed);
-      if (profile?.displayName) {
-        ctx.onProfile?.({ id: profile.id, displayName: profile.displayName });
-      }
+      ctx.onProfile(parsed);
       const config = ctx.getConfig();
       const outcome = pruneYouTubeDynamicObject(
         parsed,
         {
           video: config.video,
           banners: config.banners && !feedCleaned,
+          allowsAds: ctx.allowsAds,
           adFreeVideos: ctx.adFreeVideos,
         },
         responseUrl,
@@ -246,9 +251,7 @@ function installXhrHook(realm: Window, ctx: YouTubeHookContext): void {
       return;
     }
     const rawUrl = String(args[1]);
-    const config = ctx.getConfig();
-    const kind =
-      config.video || config.banners ? classifyYouTubeRequest(rawUrl, location.href) : 'none';
+    const kind = classifyRequest(rawUrl, ctx);
     xhrUrls.set(thisArg, { url: rawUrl, kind });
     if (kind === 'ad') {
       xhrBlocked.add(thisArg);

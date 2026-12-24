@@ -228,6 +228,15 @@ test('videos requested without ads start with sound, while hover previews stay m
   assert.equal(withNoAdsRequest(preview), preview);
 });
 
+test('allowed creators keep their player ads', () => {
+  const payload = { playerResponse: { adPlacements: [{ id: 1 }] } };
+  const url = 'https://www.youtube.com/youtubei/v1/get_watch';
+  const options = { video: true, banners: true, allowsAds: () => true };
+  assert.equal(rewriteYouTubeJsonText(JSON.stringify(payload), url, options), undefined);
+  assert.equal(pruneYouTubeDynamicObject(payload, options, url).prunedCount, 0);
+  assert.deepEqual(payload.playerResponse.adPlacements, [{ id: 1 }]);
+});
+
 test('isAntiAdblockPlayabilityError identifies answer/3037019 errors and ignores real captchas', () => {
   const antiAdblockError = {
     playabilityStatus: {

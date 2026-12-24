@@ -57,6 +57,7 @@ test('parseSettings preserves legacy storage and validates multi-platform flags'
       youtube: {
         video: true,
         banners: true,
+        whitelist: [],
       },
     },
   );
@@ -107,6 +108,7 @@ test('parseSettings preserves legacy storage and validates multi-platform flags'
       youtube: {
         video: true,
         banners: false,
+        whitelist: [],
       },
     },
   );

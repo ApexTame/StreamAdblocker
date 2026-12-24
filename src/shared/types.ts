@@ -32,6 +32,8 @@ export interface TabStatus {
   blocked: number;
   backups: number;
   totalBlocked: number;
+  /** YouTube creator behind the current video, used by the allow list. */
+  creatorId?: string | undefined;
   avatar?: string | undefined;
   displayName?: string | undefined;
 }

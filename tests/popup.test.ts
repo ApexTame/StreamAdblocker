@@ -4,6 +4,7 @@ import { PLATFORMS } from '../src/shared/platforms.ts';
 import { parseSettings } from '../src/shared/settings.ts';
 import type { TabStatus } from '../src/shared/types.ts';
 import {
+  allowListKey,
   isChannelAllowed,
   isPlatformBlocking,
   platformOptions,
@@ -43,6 +44,22 @@ test('allowing a channel stays on its own platform and can be undone', () => {
   assert.equal(isChannelAllowed(allowed, 'twitch', 'streamer'), false);
   assert.equal(isChannelAllowed(allowed, 'youtube', 'streamer'), false);
   assert.deepEqual(setChannelAllowed(allowed, 'kick', 'streamer', false), settings);
+});
+
+test('YouTube allows the creator instead of the video', () => {
+  const creator = 'UC' + 'b'.repeat(22);
+  assert.equal(allowListKey('youtube', 'dQw4w9WgXcQ', creator), creator);
+  assert.equal(allowListKey('youtube', 'dQw4w9WgXcQ', undefined), undefined);
+  assert.equal(allowListKey('twitch', 'demo', undefined), 'demo');
+  assert.equal(allowListKey('peacock', 'asset', undefined), undefined);
+
+  const allowed = setChannelAllowed(settings, 'youtube', creator, true);
+  assert.deepEqual(parseSettings(allowed), allowed);
+  assert.equal(isChannelAllowed(allowed, 'youtube', creator), true);
+  assert.equal(isChannelAllowed(allowed, 'twitch', creator), false);
+  assert.deepEqual(setChannelAllowed(allowed, 'youtube', creator, false), settings);
+  const invalid = { ...settings, youtube: { ...settings.youtube, whitelist: ['not a creator'] } };
+  assert.equal(parseSettings(invalid), undefined);
 });
 
 test('tab status reads as one plain sentence', () => {

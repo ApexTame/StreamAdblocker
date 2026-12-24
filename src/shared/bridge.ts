@@ -6,6 +6,9 @@ export interface BadgeReport {
   delta: number;
   state: 'ready' | 'blocking' | 'subscribed';
   subscribed?: boolean;
+  creatorId?: string | undefined;
+  /** Whether this tab may load ad requests, because its creator is allowed. */
+  allowRequests?: boolean;
 }
 
 export function reportTabBadge(report: BadgeReport): void {

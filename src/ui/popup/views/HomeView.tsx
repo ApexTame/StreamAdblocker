@@ -8,12 +8,12 @@ import { ReloadNotice } from '../../components/ReloadNotice.tsx';
 import { TabCard } from '../../components/TabCard.tsx';
 import { BrandMark } from '../../elements/BrandMark.tsx';
 import {
+  allowListKey,
   isChannelAllowed,
   isPlatformBlocking,
   platformOptions,
   setChannelAllowed,
   setPlatformEnabled,
-  supportsAllowList,
 } from '../options.ts';
 import { summarizeTab } from '../tabSummary.ts';
 import type { ActiveTab } from '../usePopupState.ts';
@@ -46,14 +46,14 @@ export function HomeView({
   const [openPlatform, setOpenPlatform] = useState<PlatformId>();
   const total = PLATFORMS.reduce((sum, platform) => sum + totals[platform.id], 0);
 
-  const allowed = Boolean(tab?.channel && isChannelAllowed(settings, tab.platform, tab.channel));
+  const allowKey = tab && allowListKey(tab.platform, tab.channel, tab.status?.creatorId);
+  const allowed = Boolean(tab && allowKey && isChannelAllowed(settings, tab.platform, allowKey));
 
   const blocking = Boolean(tab && isPlatformBlocking(settings, tab.platform));
 
-  function allowToggle({ platform, channel, status }: ActiveTab) {
-    if (!channel || !supportsAllowList(platform)) return;
-    if (!blocking || status?.state === 'subscribed') return;
-    return () => onSave(setChannelAllowed(settings, platform, channel, !allowed), platform);
+  function allowToggle({ platform, status }: ActiveTab) {
+    if (!allowKey || !blocking || status?.state === 'subscribed') return;
+    return () => onSave(setChannelAllowed(settings, platform, allowKey, !allowed), platform);
   }
 
   return (

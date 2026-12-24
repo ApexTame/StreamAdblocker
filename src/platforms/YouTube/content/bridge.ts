@@ -8,7 +8,7 @@ import {
   watchNavigation,
 } from '../../../shared/bridge.ts';
 import { isActivity, type BlockSource } from '../../../shared/types.ts';
-import { isTrustedYouTubeAvatarUrl, youtubeIdFromUrl } from '../channel.ts';
+import { isTrustedYouTubeAvatarUrl, isYouTubeCreatorId, youtubeIdFromUrl } from '../channel.ts';
 
 interface YouTubeTabStats {
   channel: string | undefined;
@@ -46,9 +46,21 @@ const fresh = (channel?: string): YouTubeTabStats => ({
 
 let stats: YouTubeTabStats = fresh(youtubeIdFromUrl(location.href));
 const knownAuthors = new Map<string, string>();
+const knownCreators = new Map<string, string>();
+let allowedCreators: readonly string[] = [];
 
-const reportBadge = (delta = 0) =>
-  reportTabBadge({ blocked: stats.blocked, delta, state: stats.state });
+const currentCreator = () => (stats.channel ? knownCreators.get(stats.channel) : undefined);
+
+const reportBadge = (delta = 0) => {
+  const creatorId = currentCreator();
+  reportTabBadge({
+    blocked: stats.blocked,
+    delta,
+    state: stats.state,
+    creatorId,
+    allowRequests: creatorId !== undefined && allowedCreators.includes(creatorId),
+  });
+};
 
 const idle = createIdleTimer(6_000, () => {
   if (stats.state !== 'ready') {
@@ -73,11 +85,16 @@ function syncVideo(): string | undefined {
 const settingsWatcher = createSettingsWatcher((settings) => {
   syncVideo();
   const active = settings.platforms.youtube;
+  const creatorId = currentCreator();
+  const wasAllowed = creatorId !== undefined && allowedCreators.includes(creatorId);
+  allowedCreators = settings.youtube.whitelist;
+  if (creatorId && allowedCreators.includes(creatorId) !== wasAllowed) reportBadge(0);
   window.postMessage(
     {
       youtubeAdblockerSettings: {
         video: active && settings.youtube.video,
         banners: active && settings.youtube.banners,
+        whitelist: settings.youtube.whitelist,
       },
     },
     location.origin,
@@ -100,12 +117,19 @@ window.addEventListener('message', (event) => {
     profile &&
     typeof profile === 'object' &&
     typeof profile.id === 'string' &&
-    /^[a-zA-Z0-9_-]{6,32}$/.test(profile.id) &&
-    typeof profile.displayName === 'string'
+    /^[a-zA-Z0-9_-]{6,32}$/.test(profile.id)
   ) {
-    const trimmed = profile.displayName.trim();
+    syncVideo();
+    const trimmed = typeof profile.displayName === 'string' ? profile.displayName.trim() : '';
     if (trimmed && trimmed.length <= 100) {
       setBounded(knownAuthors, profile.id, trimmed, 64, stats.channel);
+    }
+    if (isYouTubeCreatorId(profile.creatorId)) {
+      const isNew = knownCreators.get(profile.id) !== profile.creatorId;
+      setBounded(knownCreators, profile.id, profile.creatorId, 64, stats.channel);
+      if (isNew && profile.id === stats.channel && allowedCreators.includes(profile.creatorId)) {
+        reportBadge(0);
+      }
     }
     return;
   }
@@ -171,5 +195,11 @@ function readYouTubeChannelInfo(id?: string): { avatar?: string; displayName?: s
 api.runtime.onMessage.addListener((message, sender, reply) => {
   if (sender.id !== api.runtime.id || message?.type !== 'counters') return;
   const id = syncVideo();
-  reply({ ...stats, backups: 0, adPlaying: false, ...readYouTubeChannelInfo(id) });
+  reply({
+    ...stats,
+    creatorId: currentCreator(),
+    backups: 0,
+    adPlaying: false,
+    ...readYouTubeChannelInfo(id),
+  });
 });

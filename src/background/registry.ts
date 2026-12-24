@@ -153,7 +153,8 @@ export const PLATFORM_REGISTRY: Record<PlatformId, PlatformHandler> = {
     isTrustedAvatar: isTrustedYouTubeAvatarUrl,
     isActive: (settings) =>
       settings.platforms.youtube && (settings.youtube.video || settings.youtube.banners),
-    isWhitelisted: () => false,
+    isWhitelisted: (settings, creatorId) =>
+      Boolean(creatorId && settings.youtube.whitelist.includes(creatorId)),
     scripts(settings) {
       const enabled = this.isActive(settings);
       const banners = settings.platforms.youtube && settings.youtube.banners;

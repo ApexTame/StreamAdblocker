@@ -139,6 +139,20 @@ await context.route('https://**/*', async (route) => {
       'text/html',
     );
   }
+  if (url === 'https://www.youtube.com/watch?v=creatorVid1') {
+    return serve(
+      `<title>Creator Video - YouTube</title><script>
+        addEventListener('load', () => setTimeout(() => {
+          globalThis.ytInitialPlayerResponse = {
+            videoDetails: { videoId: 'creatorVid1', author: 'Demo', channelId: 'UC${'a'.repeat(22)}' },
+            adPlacements: [{ id: 1 }],
+          };
+          globalThis.inlineHasAds = 'adPlacements' in ytInitialPlayerResponse;
+        }, 300));
+      </script><div id="movie_player"><video></video></div>`,
+      'text/html',
+    );
+  }
   if (url === 'https://www.youtube.com/watch?v=heldVideo12') {
     return serve(
       `<title>Held Video - YouTube</title><script>
@@ -1506,6 +1520,80 @@ try {
   assert.equal(ytCounters.displayName, 'DemoCreator');
   assert.equal(ytCounters.avatar, 'https://yt3.ggpht.com/demo-avatar=s88');
   await youtubePage.close();
+
+  const tabState = async (tabId) =>
+    (await popup.evaluate((id) => chrome.runtime.sendMessage({ type: 'status', tabId: id }), tabId))
+      ?.state;
+  const waitForState = async (tabId, expected) => {
+    let state;
+    for (let i = 0; i < 30; i++) {
+      state = await tabState(tabId);
+      if (state === expected) break;
+      await delay(100);
+    }
+    assert.equal(state, expected);
+  };
+  const requestAllowedTabs = () =>
+    worker.evaluate(async () =>
+      (await chrome.declarativeNetRequest.getSessionRules()).flatMap((rule) => [
+        rule.action.type,
+        ...rule.condition.tabIds,
+      ]),
+    );
+  // An allowed YouTube creator keeps their ads, including videos first requested without them.
+  const creatorId = 'UC' + 'a'.repeat(22);
+  const saveYouTubeAllowList = (whitelist) =>
+    popup.evaluate(async (list) => {
+      const stored = await chrome.storage.local.get(null);
+      return chrome.runtime.sendMessage({
+        ...stored,
+        youtube: { ...stored.youtube, whitelist: list },
+      });
+    }, whitelist);
+  const creatorPage = await context.newPage();
+  const openCreatorVideo = async () => {
+    await creatorPage.goto('https://www.youtube.com/watch?v=creatorVid1');
+    await creatorPage.waitForFunction(() => globalThis.inlineHasAds !== undefined);
+    return creatorPage.evaluate(() => globalThis.inlineHasAds);
+  };
+  assert.equal(await openCreatorVideo(), false);
+  assert.equal(await saveYouTubeAllowList([creatorId]), true);
+  assert.equal(await openCreatorVideo(), true);
+  const creatorTabId = await worker.evaluate(
+    async () => (await chrome.tabs.query({ url: 'https://www.youtube.com/*' }))[0]?.id,
+  );
+  await waitForState(creatorTabId, 'whitelisted');
+  assert.deepEqual(await requestAllowedTabs(), ['allow', creatorTabId]);
+  const creatorChecks = await creatorPage.evaluate(async (channelId) => {
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const paramsFor = (videoId) =>
+      JSON.parse(JSON.stringify({ context: {}, playbackContext: {}, videoId })).params ?? 'plain';
+    const player = document.getElementById('movie_player');
+    const video = player.querySelector('video');
+    const loads = [];
+    const known = paramsFor('creatorVid1');
+    // The creator of a clicked video is unknown until its response arrives.
+    const firstRequest = paramsFor('creatorVid2');
+    const details = { videoId: 'creatorVid2', author: 'Demo', channelId };
+    JSON.parse(JSON.stringify({ videoDetails: details }));
+    player.getPlayerResponse = () => ({ videoDetails: details });
+    player.loadVideoById = (videoId) => loads.push([videoId, paramsFor(videoId)]);
+    player.classList.add('ad-showing');
+    for (let i = 0; i < 4; i++) {
+      video.dispatchEvent(new Event('timeupdate'));
+      await wait(150);
+    }
+    return { known, firstRequest, loads, muted: video.muted };
+  }, creatorId);
+  assert.deepEqual(creatorChecks, {
+    known: 'plain',
+    firstRequest: 'eAE',
+    loads: [['creatorVid2', 'plain']],
+    muted: false,
+  });
+  assert.equal(await saveYouTubeAllowList([]), true);
+  assert.equal(await openCreatorVideo(), false);
+  await creatorPage.close();
 
   await toggle('platform-youtube');
   assert.deepEqual(await registrations(), [
