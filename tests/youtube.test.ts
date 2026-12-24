@@ -167,6 +167,34 @@ test('pruneYouTubePlayerPayload strips ad keys while preserving heartbeat params
   );
 });
 
+test('refused videos stay on screen while other unplayable videos still skip', () => {
+  const refused = (url: string) => ({
+    videoDetails: { videoId: 'dQw4w9WgXcQ' },
+    playabilityStatus: {
+      status: 'UNPLAYABLE',
+      skip: { playabilityErrorSkipConfig: { skipOnPlayabilityError: true, delay: 5 } },
+      errorScreen: {
+        playerErrorMessageRenderer: {
+          subreason: { runs: [{ type: 'WEB_PAGE_TYPE_UNKNOWN', url }] },
+        },
+      },
+    },
+  });
+  const rewrite = (payload: unknown) =>
+    rewriteYouTubeJsonText(
+      JSON.stringify(payload),
+      'https://www.youtube.com/youtubei/v1/get_watch',
+      { video: true, banners: false },
+    );
+  const adblockHelp = 'https://support.google.com/youtube/answer/3037019';
+  const kept = rewrite({ playerResponse: refused(adblockHelp) });
+  assert.equal(kept?.source, 'video');
+  assert.deepEqual(JSON.parse(kept.text).playerResponse.playabilityStatus.skip, {
+    playabilityErrorSkipConfig: { skipOnPlayabilityError: false, delay: 5 },
+  });
+  assert.equal(rewrite({ playerResponse: refused('https://example.com/removed') }), undefined);
+});
+
 test('isAntiAdblockPlayabilityError identifies answer/3037019 errors and ignores real captchas', () => {
   const antiAdblockError = {
     playabilityStatus: {

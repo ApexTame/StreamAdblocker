@@ -100,10 +100,12 @@ function attachXhrRewrite(xhr: XMLHttpRequest, rawUrl: string, ctx: YouTubeHookC
       try {
         Object.defineProperty(xhr, 'responseText', { configurable: true, value: rewritten.text });
         Object.defineProperty(xhr, 'response', { configurable: true, value: rewritten.text });
-        ctx.onBlocked({
-          source: rewritten.source,
-          ...(rewritten.source === 'video' ? { quality: 'Video' } : {}),
-        });
+        if (rewritten.prunedCount > 0) {
+          ctx.onBlocked({
+            source: rewritten.source,
+            ...(rewritten.source === 'video' ? { quality: 'Video' } : {}),
+          });
+        }
       } catch {
         // Leave response untouched if XHR properties cannot be redefined.
       }
@@ -147,7 +149,7 @@ function installFetchHook(realm: Window, ctx: YouTubeHookContext): void {
     let reported = false;
     const rewrite = (original: string): string | undefined => {
       const rewritten = rewriteYouTubeJsonText(original, rawUrl, config, base);
-      if (rewritten && !reported) {
+      if (rewritten && rewritten.prunedCount > 0 && !reported) {
         reported = true;
         ctx.onBlocked({
           source: rewritten.source,

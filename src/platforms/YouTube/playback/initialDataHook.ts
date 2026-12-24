@@ -1,6 +1,7 @@
 import { withNoAdsRequest } from '../../../api/YouTube/playerRequest.ts';
 import { extractYouTubePlayerProfile } from '../../../api/YouTube/profile.ts';
 import {
+  keepRefusedVideos,
   pruneYouTubeFeedPayload,
   pruneYouTubeParsedText,
   pruneYouTubePlayerPayload,
@@ -117,6 +118,7 @@ export function installYouTubeInitialDataHook(
     }
     const config = ctx.getConfig();
     if (!config.video || !value || typeof value !== 'object') return value;
+    keepRefusedVideos(value);
     const { changed } = pruneYouTubePlayerPayload(value);
     if (changed) {
       if (profile) ctx.setInitialAdVideoId(profile.id);

@@ -87,7 +87,7 @@ const FEED_MARKER_KEYS = [
 
 // Fast string-level pre-check so non-ad JSON skips object walking and re-serialization entirely.
 const AD_MARKER_RE =
-  /adPlacements|playerAds|adSlots|adClientParams|adSlotRenderer|promotedSparkles|promotedVideo|compactPromotedVideo|displayAdRenderer|inFeedAdLayout|bannerPromo|primetimePromo|videoMastheadAd|statementBanner|brandVideoSingleton|CompanionAd|companionSlots|playerCompanionAds|engagement-panel-ads/;
+  /adPlacements|playerAds|adSlots|adClientParams|adSlotRenderer|promotedSparkles|promotedVideo|compactPromotedVideo|displayAdRenderer|inFeedAdLayout|bannerPromo|primetimePromo|videoMastheadAd|statementBanner|brandVideoSingleton|CompanionAd|companionSlots|playerCompanionAds|engagement-panel-ads|answer\/3037019/;
 
 const ANTI_ADBLOCK_HELP_URL = 'https://support.google.com/youtube/answer/3037019';
 const XSSI_PREFIX = /^\)\]\}'\r?\n/;
@@ -231,6 +231,7 @@ export function pruneYouTubeDynamicObject(
   let feedPruned = 0;
 
   if (options.video) {
+    keepRefusedVideos(payload);
     videoPruned = pruneYouTubePlayerPayload(payload).prunedCount;
     shortsPruned = pruneYouTubeShortsPayload(payload).prunedCount;
   }
@@ -281,17 +282,18 @@ export function rewriteYouTubeJsonText(
   let videoPruned = 0;
   let feedPruned = 0;
 
+  const keptRefused = wantPlayer && keepRefusedVideos(parsed);
   if (wantPlayer) videoPruned += pruneYouTubePlayerPayload(parsed).prunedCount;
   if (wantShorts) videoPruned += pruneYouTubeShortsPayload(parsed).prunedCount;
   if (wantFeed) feedPruned += pruneYouTubeFeedPayload(parsed).prunedCount;
 
   const total = videoPruned + feedPruned;
-  if (total === 0) return undefined;
+  if (total === 0 && !keptRefused) return undefined;
 
   return {
     text: prefix + JSON.stringify(parsed),
     prunedCount: total,
-    source: videoPruned > 0 ? 'video' : 'banners',
+    source: feedPruned > 0 && videoPruned === 0 ? 'banners' : 'video',
   };
 }
 
@@ -327,4 +329,32 @@ export function isAntiAdblockPlayabilityError(playerResponse: unknown): boolean 
   } catch {
     return false;
   }
+}
+
+function playerResponses(payload: unknown): Record<string, unknown>[] {
+  return (Array.isArray(payload) ? payload : [payload]).flatMap((entry) => {
+    const record = asRecord(entry);
+    const nested = asRecord(record?.playerResponse);
+    return [record, nested].filter((response) => response !== undefined);
+  });
+}
+
+// A playlist skips a video YouTube refused after 5 seconds, even when the player recovers it
+// first. This is YouTube's own switch for staying on the video.
+export function keepRefusedVideos(payload: unknown): boolean {
+  let changed = false;
+  for (const response of playerResponses(payload)) {
+    const status = asRecord(response.playabilityStatus);
+    if (!status || !isAntiAdblockPlayabilityError(response)) continue;
+    const skip = asRecord(status.skip);
+    status.skip = {
+      ...skip,
+      playabilityErrorSkipConfig: {
+        ...asRecord(skip?.playabilityErrorSkipConfig),
+        skipOnPlayabilityError: false,
+      },
+    };
+    changed = true;
+  }
+  return changed;
 }
