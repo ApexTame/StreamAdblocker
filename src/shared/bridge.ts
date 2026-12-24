@@ -1,5 +1,6 @@
 import { api } from './api.ts';
 import { readSettings, type Settings } from './settings.ts';
+import type { Activity, BlockSource } from './types.ts';
 
 export interface BadgeReport {
   blocked: number;
@@ -31,25 +32,71 @@ export function watchNavigation(onNavigate: () => void, onRestore: () => void): 
   window.navigation?.addEventListener('currententrychange', onNavigate);
 }
 
-export function createIdleTimer(
-  delayMs: number,
-  onIdle: () => void,
+export interface TabStats {
+  channel: string | undefined;
+  state: 'ready' | 'blocking';
+  source: BlockSource | undefined;
+  blocked: number;
+}
+
+const BLOCKING_IDLE_MS = 6_000;
+
+/** Counts blocked ads for the current channel or video and starts over when it changes. */
+export function createTabTracker(
+  readChannel: () => string | undefined,
+  report: (stats: TabStats, delta: number) => void,
 ): {
-  arm: () => void;
-  cancel: () => void;
+  current: () => TabStats;
+  sync: () => string | undefined;
+  report: () => void;
+  count: () => void;
+  record: (activity: Activity) => void;
 } {
-  let timer: number | undefined;
+  const fresh = (channel?: string): TabStats => ({
+    channel,
+    state: 'ready',
+    source: undefined,
+    blocked: 0,
+  });
+  let stats = fresh(readChannel());
+  let idleTimer: number | undefined;
+
+  function settle(): void {
+    window.clearTimeout(idleTimer);
+    if (stats.state === 'ready') return;
+    stats.state = 'ready';
+    stats.source = undefined;
+    report(stats, 0);
+  }
+
+  function count(): void {
+    stats.blocked += 1;
+    report(stats, 1);
+  }
+
   return {
-    arm() {
-      window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        timer = undefined;
-        onIdle();
-      }, delayMs);
+    current: () => stats,
+    sync() {
+      const channel = readChannel();
+      if (stats.channel !== channel) {
+        window.clearTimeout(idleTimer);
+        stats = fresh(channel);
+        report(stats, 0);
+      }
+      return channel;
     },
-    cancel() {
-      window.clearTimeout(timer);
-      timer = undefined;
+    report: () => report(stats, 0),
+    count,
+    record(activity) {
+      if (activity.state !== 'blocking') {
+        settle();
+        return;
+      }
+      stats.state = 'blocking';
+      stats.source = activity.source;
+      count();
+      window.clearTimeout(idleTimer);
+      idleTimer = window.setTimeout(settle, BLOCKING_IDLE_MS);
     },
   };
 }

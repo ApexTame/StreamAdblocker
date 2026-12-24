@@ -1,54 +1,21 @@
 import { api } from '../../../shared/api.ts';
 import {
-  createIdleTimer,
   createSettingsWatcher,
+  createTabTracker,
   reportTabBadge,
   watchNavigation,
 } from '../../../shared/bridge.ts';
-import { isActivity, type BlockSource } from '../../../shared/types.ts';
+import { isActivity } from '../../../shared/types.ts';
 import { isTrustedPeacockAvatarUrl, peacockAssetFromUrl } from '../channel.ts';
 
-interface PeacockTabStats {
-  channel: string | undefined;
-  state: 'ready' | 'blocking';
-  source: BlockSource | undefined;
-  blocked: number;
-}
-
-const fresh = (channel?: string): PeacockTabStats => ({
-  channel,
-  state: 'ready',
-  source: undefined,
-  blocked: 0,
-});
-
-let stats: PeacockTabStats = fresh(peacockAssetFromUrl(location.href));
-
-const reportBadge = (delta = 0) =>
-  reportTabBadge({ blocked: stats.blocked, delta, state: stats.state });
-
-const idle = createIdleTimer(6_000, () => {
-  if (stats.state !== 'ready') {
-    stats.state = 'ready';
-    stats.source = undefined;
-    reportBadge(0);
-  }
-});
-
-reportBadge(0);
-
-function syncAsset(): string | undefined {
-  const asset = peacockAssetFromUrl(location.href);
-  if (stats.channel !== asset) {
-    idle.cancel();
-    stats = fresh(asset);
-    reportBadge(0);
-  }
-  return asset;
-}
+const tracker = createTabTracker(
+  () => peacockAssetFromUrl(location.href),
+  ({ blocked, state }, delta) => reportTabBadge({ blocked, delta, state }),
+);
+tracker.report();
 
 const settingsWatcher = createSettingsWatcher((settings) => {
-  syncAsset();
+  tracker.sync();
   const active = settings.platforms.peacock;
   window.postMessage(
     {
@@ -61,7 +28,7 @@ const settingsWatcher = createSettingsWatcher((settings) => {
   );
 });
 
-watchNavigation(syncAsset, reportBadge);
+watchNavigation(tracker.sync, tracker.report);
 
 window.addEventListener('message', (event) => {
   if (event.source !== window || event.origin !== location.origin || !event.data) return;
@@ -73,21 +40,8 @@ window.addEventListener('message', (event) => {
 
   const activity = event.data.peacockAdblockerActivity;
   if (!isActivity(activity)) return;
-  syncAsset();
-
-  if (activity.state === 'blocking') {
-    stats.blocked += 1;
-    stats.state = 'blocking';
-    stats.source = activity.source;
-    reportBadge(1);
-    idle.arm();
-  } else {
-    idle.cancel();
-    const changed = stats.state !== 'ready';
-    stats.state = 'ready';
-    stats.source = undefined;
-    if (changed) reportBadge(0);
-  }
+  tracker.sync();
+  tracker.record(activity);
 });
 
 function readPeacockTitleInfo(asset?: string): { avatar?: string; displayName?: string } {
@@ -117,6 +71,6 @@ function readPeacockTitleInfo(asset?: string): { avatar?: string; displayName?: 
 
 api.runtime.onMessage.addListener((message, sender, reply) => {
   if (sender.id !== api.runtime.id || message?.type !== 'counters') return;
-  const asset = syncAsset();
-  reply({ ...stats, backups: 0, adPlaying: false, ...readPeacockTitleInfo(asset) });
+  const asset = tracker.sync();
+  reply({ ...tracker.current(), backups: 0, adPlaying: false, ...readPeacockTitleInfo(asset) });
 });

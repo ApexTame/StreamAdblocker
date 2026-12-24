@@ -2,12 +2,12 @@ import { extractKickChannelProfile, fetchKickChannel } from '../../../api/Kick/c
 import { api } from '../../../shared/api.ts';
 import { setBounded } from '../../../shared/bounded.ts';
 import {
-  createIdleTimer,
   createSettingsWatcher,
+  createTabTracker,
   reportTabBadge,
   watchNavigation,
 } from '../../../shared/bridge.ts';
-import { isActivity, type BlockSource } from '../../../shared/types.ts';
+import { isActivity } from '../../../shared/types.ts';
 import { kickChannelFromUrl, normalizeKickChannelSlug, resolveKickAvatarUrl } from '../channel.ts';
 
 interface KickCachedProfile {
@@ -15,34 +15,12 @@ interface KickCachedProfile {
   displayName?: string;
 }
 
-interface KickChannelStats {
-  channel: string | undefined;
-  state: 'ready' | 'blocking';
-  source: BlockSource | undefined;
-  blocked: number;
-}
-
-const fresh = (channel?: string): KickChannelStats => ({
-  channel,
-  state: 'ready',
-  source: undefined,
-  blocked: 0,
-});
-
-let stats: KickChannelStats = fresh(kickChannelFromUrl(location.href));
+const tracker = createTabTracker(
+  () => kickChannelFromUrl(location.href),
+  ({ blocked, state }, delta) => reportTabBadge({ blocked, delta, state }),
+);
 const channelProfiles = new Map<string, KickCachedProfile>();
 const profileRequests = new Map<string, Promise<KickCachedProfile | undefined>>();
-
-const reportBadge = (delta = 0) =>
-  reportTabBadge({ blocked: stats.blocked, delta, state: stats.state });
-
-const idle = createIdleTimer(6_000, () => {
-  if (stats.state !== 'ready') {
-    stats.state = 'ready';
-    stats.source = undefined;
-    reportBadge(0);
-  }
-});
 
 function cacheProfile(channel: string, profile: KickCachedProfile): KickCachedProfile {
   const prev = channelProfiles.get(channel);
@@ -53,7 +31,7 @@ function cacheProfile(channel: string, profile: KickCachedProfile): KickCachedPr
     ...(displayName ? { displayName } : {}),
   };
   if (merged.avatar || merged.displayName) {
-    setBounded(channelProfiles, channel, merged, 64, stats.channel);
+    setBounded(channelProfiles, channel, merged, 64, tracker.current().channel);
   }
   return merged;
 }
@@ -86,15 +64,10 @@ function fetchProfile(channel: string): Promise<KickCachedProfile | undefined> {
   return request;
 }
 
-reportBadge(0);
+tracker.report();
 
 function syncChannel(): string | undefined {
-  const channel = kickChannelFromUrl(location.href);
-  if (stats.channel !== channel) {
-    idle.cancel();
-    stats = fresh(channel);
-    reportBadge(0);
-  }
+  const channel = tracker.sync();
   if (channel && !channelProfiles.get(channel)?.avatar) {
     void fetchProfile(channel);
   }
@@ -119,7 +92,7 @@ const settingsWatcher = createSettingsWatcher((settings) => {
   );
 });
 
-watchNavigation(syncChannel, reportBadge);
+watchNavigation(syncChannel, tracker.report);
 
 window.addEventListener('message', (event) => {
   if (event.source !== window || event.origin !== location.origin || !event.data) return;
@@ -153,8 +126,7 @@ window.addEventListener('message', (event) => {
   const adEvent = event.data.kickAdblockerAdBlocked as { kind?: unknown } | undefined;
   if (adEvent && (adEvent.kind === 'endStream' || adEvent.kind === 'banners')) {
     syncChannel();
-    stats.blocked += 1;
-    reportBadge(1);
+    tracker.count();
     return;
   }
 
@@ -162,20 +134,7 @@ window.addEventListener('message', (event) => {
   if (!isActivity(activity)) return;
   const channel = syncChannel();
   if (channel && activity.id !== channel) return;
-
-  if (activity.state === 'blocking') {
-    stats.blocked += 1;
-    stats.state = 'blocking';
-    stats.source = activity.source;
-    reportBadge(1);
-    idle.arm();
-  } else {
-    idle.cancel();
-    const changed = stats.state !== 'ready';
-    stats.state = 'ready';
-    stats.source = undefined;
-    if (changed) reportBadge(0);
-  }
+  tracker.record(activity);
 });
 
 function readKickChannelProfile(channel?: string): KickCachedProfile {
@@ -267,9 +226,14 @@ api.runtime.onMessage.addListener((message, sender, reply) => {
   const profile = readKickChannelProfile(channel);
   if (channel && !profile.avatar) {
     void fetchProfile(channel).then(() => {
-      reply({ ...stats, backups: 0, adPlaying: false, ...readKickChannelProfile(channel) });
+      reply({
+        ...tracker.current(),
+        backups: 0,
+        adPlaying: false,
+        ...readKickChannelProfile(channel),
+      });
     });
     return true;
   }
-  reply({ ...stats, backups: 0, adPlaying: false, ...profile });
+  reply({ ...tracker.current(), backups: 0, adPlaying: false, ...profile });
 });
