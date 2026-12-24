@@ -1,9 +1,6 @@
 import { useEffect, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { isKickUrl, kickChannelFromUrl } from '../../platforms/Kick/channel.ts';
-import { isPeacockUrl, peacockAssetFromUrl } from '../../platforms/Peacock/channel.ts';
-import { channelFromUrl, isTwitchUrl } from '../../platforms/Twitch/channel.ts';
-import { isYouTubeUrl, youtubeIdFromUrl } from '../../platforms/YouTube/channel.ts';
+import { channelFromUrl, platformFromUrl } from '../../platforms/urls.ts';
 import { api } from '../../shared/api.ts';
 import type { PlatformId } from '../../shared/platforms.ts';
 import {
@@ -44,15 +41,7 @@ function useActiveTab(settings?: Settings) {
         if (closed) return;
         setTotals((previous) => previous ?? storedTotals);
         const url = active?.url ?? '';
-        const platform: PlatformId | undefined = isTwitchUrl(url)
-          ? 'twitch'
-          : isKickUrl(url)
-            ? 'kick'
-            : isPeacockUrl(url)
-              ? 'peacock'
-              : isYouTubeUrl(url)
-                ? 'youtube'
-                : undefined;
+        const platform = platformFromUrl(url);
         if (active?.id !== undefined && platform) {
           // Status can wait on a profile lookup, so reserve the tab's row before it resolves.
           const pending: ActiveTab = { id: active.id, platform, channel: undefined };
@@ -64,14 +53,7 @@ function useActiveTab(settings?: Settings) {
           current = {
             id: active.id,
             platform,
-            channel:
-              platform === 'twitch'
-                ? channelFromUrl(url)
-                : platform === 'kick'
-                  ? kickChannelFromUrl(url)
-                  : platform === 'peacock'
-                    ? peacockAssetFromUrl(url)
-                    : youtubeIdFromUrl(url),
+            channel: channelFromUrl(platform, url),
             status,
           };
           if (status?.totalBlocked !== undefined) {

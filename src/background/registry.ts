@@ -1,23 +1,7 @@
-import {
-  isKickUrl,
-  isTrustedKickAvatarUrl,
-  kickChannelFromUrl,
-} from '../platforms/Kick/channel.ts';
-import {
-  isPeacockUrl,
-  isTrustedPeacockAvatarUrl,
-  peacockAssetFromUrl,
-} from '../platforms/Peacock/channel.ts';
-import {
-  channelFromUrl as twitchChannelFromUrl,
-  isTrustedAvatarUrl as isTrustedTwitchAvatarUrl,
-  isTwitchUrl,
-} from '../platforms/Twitch/channel.ts';
-import {
-  isTrustedYouTubeAvatarUrl,
-  isYouTubeUrl,
-  youtubeIdFromUrl,
-} from '../platforms/YouTube/channel.ts';
+import { isTrustedKickAvatarUrl } from '../platforms/Kick/channel.ts';
+import { isTrustedPeacockAvatarUrl } from '../platforms/Peacock/channel.ts';
+import { isTrustedAvatarUrl as isTrustedTwitchAvatarUrl } from '../platforms/Twitch/channel.ts';
+import { isTrustedYouTubeAvatarUrl } from '../platforms/YouTube/channel.ts';
 import type { PlatformId } from '../shared/platforms.ts';
 import type { Settings } from '../shared/settings.ts';
 
@@ -30,8 +14,6 @@ export interface PlatformHandler {
   id: PlatformId;
   urlPattern: string;
   maxNameLength: number;
-  matchesUrl: (url: string) => boolean;
-  channelFromUrl: (url: string) => string | undefined;
   isTrustedAvatar: (url: string) => boolean;
   isActive: (settings: Settings, includeDisplay?: boolean) => boolean;
   isWhitelisted: (settings: Settings, channel?: string) => boolean;
@@ -43,8 +25,6 @@ export const PLATFORM_REGISTRY: Record<PlatformId, PlatformHandler> = {
     id: 'twitch',
     urlPattern: 'https://*.twitch.tv/*',
     maxNameLength: 50,
-    matchesUrl: isTwitchUrl,
-    channelFromUrl: twitchChannelFromUrl,
     isTrustedAvatar: isTrustedTwitchAvatarUrl,
     isActive: (settings, includeDisplay = true) =>
       settings.platforms.twitch &&
@@ -70,8 +50,6 @@ export const PLATFORM_REGISTRY: Record<PlatformId, PlatformHandler> = {
     id: 'kick',
     urlPattern: 'https://*.kick.com/*',
     maxNameLength: 100,
-    matchesUrl: isKickUrl,
-    channelFromUrl: kickChannelFromUrl,
     isTrustedAvatar: isTrustedKickAvatarUrl,
     isActive(settings) {
       if (!settings.platforms.kick) return false;
@@ -111,8 +89,6 @@ export const PLATFORM_REGISTRY: Record<PlatformId, PlatformHandler> = {
     id: 'peacock',
     urlPattern: 'https://*.peacocktv.com/*',
     maxNameLength: 100,
-    matchesUrl: isPeacockUrl,
-    channelFromUrl: peacockAssetFromUrl,
     isTrustedAvatar: isTrustedPeacockAvatarUrl,
     isActive: (settings) =>
       settings.platforms.peacock && (settings.peacock.vod || settings.peacock.live),
@@ -148,8 +124,6 @@ export const PLATFORM_REGISTRY: Record<PlatformId, PlatformHandler> = {
     id: 'youtube',
     urlPattern: 'https://*.youtube.com/*',
     maxNameLength: 100,
-    matchesUrl: isYouTubeUrl,
-    channelFromUrl: youtubeIdFromUrl,
     isTrustedAvatar: isTrustedYouTubeAvatarUrl,
     isActive: (settings) =>
       settings.platforms.youtube && (settings.youtube.video || settings.youtube.banners),
@@ -197,10 +171,3 @@ export const PLATFORM_REGISTRY: Record<PlatformId, PlatformHandler> = {
 };
 
 export const PLATFORM_HANDLERS: readonly PlatformHandler[] = Object.values(PLATFORM_REGISTRY);
-
-export function platformFromUrl(url: string): PlatformId | undefined {
-  for (const handler of PLATFORM_HANDLERS) {
-    if (handler.matchesUrl(url)) return handler.id;
-  }
-  return undefined;
-}

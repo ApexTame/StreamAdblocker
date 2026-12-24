@@ -11,14 +11,10 @@ import {
   type Settings,
 } from '../shared/settings.ts';
 import type { ProtectionState, TabStatus } from '../shared/types.ts';
+import { channelFromUrl, platformFromUrl } from '../platforms/urls.ts';
 import { isYouTubeCreatorId } from '../platforms/YouTube/channel.ts';
 import { clearTabBadge, updateTabBadge } from './badge.ts';
-import {
-  PLATFORM_HANDLERS,
-  PLATFORM_REGISTRY,
-  platformFromUrl,
-  type PlatformHandler,
-} from './registry.ts';
+import { PLATFORM_HANDLERS, PLATFORM_REGISTRY, type PlatformHandler } from './registry.ts';
 import { setTabRequestsAllowed } from './tabRules.ts';
 
 function resolveProtectionState(
@@ -158,7 +154,7 @@ async function syncBadgesForSettings(settings: Settings) {
       const active = handler.isActive(settings);
       for (const tab of tabs) {
         if (tab.id === undefined) continue;
-        const channel = handler.channelFromUrl(tab.url ?? '');
+        const channel = channelFromUrl(handler.id, tab.url ?? '');
         if (!active || handler.isWhitelisted(settings, channel)) {
           await clearTabBadge(tab.id);
         } else {
@@ -286,7 +282,7 @@ async function tabStatus(tabId: number): Promise<TabStatus> {
   const url = tab.url ?? '';
   const platform = platformFromUrl(url) ?? 'twitch';
   const handler = PLATFORM_REGISTRY[platform];
-  const channel = handler.channelFromUrl(url);
+  const channel = channelFromUrl(platform, url);
   const current = await readTabCounters(tabId, channel);
 
   const state = resolveProtectionState(
@@ -379,7 +375,7 @@ api.runtime.onMessage.addListener((message, sender, reply) => {
     const tabId = sender.tab.id;
     const url = sender.tab.url ?? sender.url ?? '';
     const platform = platformFromUrl(url) ?? 'twitch';
-    const channel = PLATFORM_REGISTRY[platform].channelFromUrl(url);
+    const channel = channelFromUrl(platform, url);
     const gen = bumpBadgeGen(tabId);
     void setTabRequestsAllowed(tabId, message.allowRequests === true).catch(() => {});
     if (!subscribed) addTotalBlocked(platform, delta);
