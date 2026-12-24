@@ -840,8 +840,12 @@ try {
   };
   const firstReading = await readSeconds();
   assert.ok(firstReading > 170 && firstReading <= 180, `unexpected countdown ${firstReading}`);
-  await delay(1500);
-  assert.ok((await readSeconds()) < firstReading);
+  let laterReading = firstReading;
+  for (let i = 0; i < 50 && laterReading >= firstReading; i++) {
+    await delay(100);
+    laterReading = await readSeconds();
+  }
+  assert.ok(laterReading < firstReading, `countdown stayed at ${laterReading}`);
   let hermesBadge = '';
   for (let i = 0; i < 20; i++) {
     hermesBadge = await worker.evaluate(
