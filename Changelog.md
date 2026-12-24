@@ -1,6 +1,7 @@
 # December 25, 2026
 
 - Improved: Less work on YouTube when searching, scrolling, and opening videos.
+- Fixed: The blocked count on the extension icon no longer goes blank or shows the wrong state after turning a platform off and on.
 
 # December 24, 2026
 

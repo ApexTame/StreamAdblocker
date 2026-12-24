@@ -156,6 +156,7 @@ async function syncBadgesForSettings(settings: Settings) {
         if (tab.id === undefined) continue;
         const channel = channelFromUrl(handler.id, tab.url ?? '');
         if (!active || handler.isWhitelisted(settings, channel)) {
+          bumpBadgeGen(tab.id);
           await clearTabBadge(tab.id);
         } else {
           // Frozen tabs may never answer, so saving settings must not wait for them.
@@ -170,6 +171,22 @@ async function syncBadgesForSettings(settings: Settings) {
 
 let lastBadgeGen = 0;
 const tabBadgeGen = new Map<number, number>();
+
+interface TabCount {
+  channel: string | undefined;
+  blocked: number;
+  creatorId: unknown;
+}
+
+const lastTabCounts = new Map<number, TabCount>();
+
+function rememberTabCount(
+  tabId: number,
+  channel: string | undefined,
+  { blocked, creatorId }: { blocked?: unknown; creatorId?: unknown },
+): void {
+  setBounded(lastTabCounts, tabId, { channel, blocked: sanitizeCount(blocked), creatorId }, 64);
+}
 
 interface Profile {
   avatar?: string;
@@ -223,7 +240,12 @@ async function readTabCounters(tabId: number, channel: string | undefined) {
   const info = await api.tabs
     .sendMessage(tabId, { type: 'counters' }, { frameId: 0 })
     .catch(() => undefined);
-  return info?.channel === channel ? info : undefined;
+  if (!info || info.channel !== channel) {
+    lastTabCounts.delete(tabId);
+    return undefined;
+  }
+  rememberTabCount(tabId, channel, info);
+  return info;
 }
 
 async function restoreTabBadge(
@@ -233,17 +255,18 @@ async function restoreTabBadge(
   channel: string | undefined,
 ): Promise<void> {
   const gen = bumpBadgeGen(tabId);
+  const showLastCount = async (subscribed: boolean) => {
+    const last = lastTabCounts.get(tabId);
+    if (!last || last.channel !== channel) return clearTabBadge(tabId);
+    const key = allowListKey(handler.id, channel, last.creatorId);
+    const state = resolveProtectionState(handler.id, settings, key, false, false, subscribed);
+    return updateTabBadge(tabId, last.blocked, state);
+  };
+
+  // A busy tab can take seconds to answer, so show its last known count until it does.
+  if (lastTabCounts.has(tabId)) await showLastCount(false);
   const current = await readTabCounters(tabId, channel);
-  if (!current || tabBadgeGen.get(tabId) !== gen) return;
-  const state = resolveProtectionState(
-    handler.id,
-    settings,
-    allowListKey(handler.id, channel, current.creatorId),
-    current.state === 'blocking',
-    false,
-    current.subscribed === true,
-  );
-  await updateTabBadge(tabId, sanitizeCount(current.blocked), state);
+  if (tabBadgeGen.get(tabId) === gen) await showLastCount(current?.subscribed === true);
 }
 
 async function tabStatus(tabId: number): Promise<TabStatus> {
@@ -267,7 +290,7 @@ async function tabStatus(tabId: number): Promise<TabStatus> {
     false,
     current?.subscribed === true,
   );
-  const blocked = typeof current?.blocked === 'number' ? current.blocked : 0;
+  const blocked = sanitizeCount(current?.blocked);
   let avatar =
     typeof current?.avatar === 'string' && handler.isTrustedAvatar(current.avatar)
       ? current.avatar
@@ -351,6 +374,7 @@ api.runtime.onMessage.addListener((message, sender, reply) => {
     const platform = platformFromUrl(url) ?? 'twitch';
     const channel = channelFromUrl(platform, url);
     const gen = bumpBadgeGen(tabId);
+    rememberTabCount(tabId, channel, message);
     void setTabRequestsAllowed(tabId, message.allowRequests === true).catch(() => {});
     if (!subscribed) addTotalBlocked(platform, delta);
     void getSettingsCached().then((settings) => {

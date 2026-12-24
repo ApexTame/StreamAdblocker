@@ -33,6 +33,7 @@ const media = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:44\n#EXTINF:2,';
 const clean = media + 'live\n' + cdn + 'stream.ts';
 const ad = media + 'Amazon|ad\n' + cdn + 'commercial.ts';
 let nativeMedia = ad;
+let holdPage = Promise.withResolvers();
 let capturedPageTokenReq = null;
 let capturedSubTokenPlayerType = null;
 
@@ -41,6 +42,10 @@ await context.route('https://**/*', async (route) => {
   const url = req.url();
   const headers = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' };
   const serve = (body, contentType = 'text/plain') => route.fulfill({ body, headers, contentType });
+  if (url === 'https://www.twitch.tv/hold') {
+    await holdPage.promise;
+    return serve('');
+  }
   if (url === 'https://www.twitch.tv/silent') {
     // No DOM avatar at all (simulates Theatre mode / collapsed channel bar).
     return serve('<div class="video-player"><video></video></div>', 'text/html');
@@ -608,6 +613,36 @@ try {
   };
   await waitForBadge(twitchTabId, '3');
   await toggle('platform-twitch');
+  await waitForBadge(twitchTabId, '');
+  await toggle('platform-twitch');
+  await waitForBadge(twitchTabId, '3');
+  // A synchronous request freezes the tab, so it cannot answer until the response is released.
+  const freezeTab = async () => {
+    holdPage = Promise.withResolvers();
+    const requested = page.waitForRequest('https://www.twitch.tv/hold');
+    const frozen = page.evaluate(() => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('GET', '/hold', false);
+      xhr.send();
+    });
+    // A failed check closes the page first, and that must not hide the real error.
+    frozen.catch(() => {});
+    await requested;
+    return async () => {
+      holdPage.resolve();
+      await frozen;
+    };
+  };
+  // The count returns without waiting for a busy tab, and its late answer cannot undo a switch-off.
+  const releaseTab = await freezeTab();
+  await toggle('platform-twitch');
+  await waitForBadge(twitchTabId, '');
+  await toggle('platform-twitch');
+  await waitForBadge(twitchTabId, '3');
+  await toggle('platform-twitch');
+  await waitForBadge(twitchTabId, '');
+  await releaseTab();
+  await delay(300);
   await waitForBadge(twitchTabId, '');
   await toggle('platform-twitch');
   await waitForBadge(twitchTabId, '3');
