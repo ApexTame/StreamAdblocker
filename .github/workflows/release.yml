@@ -1,0 +1,60 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - name: Match the tag to package.json
+        run: |
+          version="$(jq -r .version package.json)"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version"
+            exit 1
+          fi
+
+  check:
+    needs: version
+    uses: ./.github/workflows/check.yml
+
+  github:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages
+          path: release
+      # Changelog headings are dates, so the notes are the lines added since the last tag.
+      - name: Write the release notes
+        run: |
+          previous="$(git describe --tags --abbrev=0 --match 'v*' "$GITHUB_REF_NAME^" 2>/dev/null || true)"
+          if [ -n "$previous" ]; then
+            git diff "$previous" "$GITHUB_REF_NAME" -- Changelog.md | sed -n 's/^+\([^+]\)/\1/p' > notes.md
+          else
+            sed '2,${/^# /,$d}' Changelog.md > notes.md
+          fi
+      - name: Create the GitHub release
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag \
+            --title "Stream Adblocker $GITHUB_REF_NAME" --notes-file notes.md \
+            release/stream-adblocker-chrome-mv3.zip release/stream-adblocker-firefox-mv3.zip
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -40,6 +40,7 @@ Exercise the applicable cases and state clearly what was tested with controlled 
 | Chromium integration test  | `npm run test:extension` (Playwright against `dist/chromium`)                                            |
 | Firefox integration test   | `npm run test:firefox` (WebDriver BiDi against `dist/firefox`; set `FIREFOX_PATH` if it is not found)    |
 | Live site check            | `npm run test:live` (real YouTube, Twitch, and Kick in a desktop Chromium; run it before each release)   |
+| Release                    | Push a `v*` tag that matches the `package.json` version (`.github/workflows/release.yml`)                |
 | Format all files           | `npm run format`                                                                                         |
 
 - Fix lint, format, typecheck, knip, and test failures before handoff. Run `npm run check`, `npm run test:extension`, and `npm run test:firefox` after changes affecting playback, background, content scripts, or popup/overlay UI.

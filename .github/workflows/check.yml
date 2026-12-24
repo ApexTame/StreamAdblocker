@@ -2,7 +2,9 @@ name: Check
 
 on:
   push:
+    branches: ['**']
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -26,3 +28,9 @@ jobs:
       - run: npm run check
       - run: node tests/extension.mjs
       - run: node tests/firefox.mjs
+      - if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@v7
+        with:
+          name: packages
+          path: release/*.zip
+          if-no-files-found: error
