@@ -40,10 +40,11 @@ Exercise the applicable cases and state clearly what was tested with controlled 
 | Chromium integration test  | `npm run test:extension` (Playwright against `dist/chromium`)                                            |
 | Firefox integration test   | `npm run test:firefox` (WebDriver BiDi against `dist/firefox`; set `FIREFOX_PATH` if it is not found)    |
 | Live site check            | `npm run test:live` (real YouTube, Twitch, and Kick in a desktop Chromium; run it before each release)   |
-| Release                    | Push a `v*` tag that matches the `package.json` version (`.github/workflows/release.yml`)                |
+| Release                    | `npm version patch -m "chore(release): Bump version to %s"`, then `git push --follow-tags`               |
 | Format all files           | `npm run format`                                                                                         |
 
 - Fix lint, format, typecheck, knip, and test failures before handoff. Run `npm run check`, `npm run test:extension`, and `npm run test:firefox` after changes affecting playback, background, content scripts, or popup/overlay UI.
+- When preparing a release, run `npm run build` after the version bump and hand over the ZIPs in `release/` for the store uploads. Building locally is faster than downloading them from the GitHub release, which the pushed `v*` tag creates for everyone else (`.github/workflows/release.yml`).
 - Run `git diff --check` before committing or handing off. Distinguish controlled Playwright/unit checks from live Twitch observations and note any unverified browser or live ad-break paths.
 
 ## Runtime ownership
