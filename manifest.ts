@@ -1,13 +1,12 @@
 import packageJson from './package.json' with { type: 'json' };
-
-export type BrowserTarget = 'chromium' | 'firefox';
+import type { BrowserTarget } from './vite.utils.ts';
 
 const icons = {
-  16: 'icons/16.png',
-  24: 'icons/24.png',
-  32: 'icons/32.png',
-  48: 'icons/48.png',
-  128: 'icons/128.png',
+  16: 'icons/icon16.png',
+  24: 'icons/icon24.png',
+  32: 'icons/icon32.png',
+  48: 'icons/icon48.png',
+  128: 'icons/icon128.png',
 };
 
 export function createManifest(target: BrowserTarget) {
@@ -27,8 +26,8 @@ export function createManifest(target: BrowserTarget) {
     ],
     declarative_net_request: {
       rule_resources: [
-        { id: 'display', enabled: true, path: 'rules.json' },
-        { id: 'youtube_display', enabled: true, path: 'youtube-rules.json' },
+        { id: 'display', enabled: true, path: 'rules/twitch.json' },
+        { id: 'youtube_display', enabled: true, path: 'rules/youtube.json' },
       ],
     },
     icons,

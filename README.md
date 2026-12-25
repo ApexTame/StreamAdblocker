@@ -21,8 +21,8 @@ Block video, Shorts, banner, and overlay ads on **Twitch**, **Kick**, **Peacock*
 
 ## Install
 
-- **Chrome / Helium / Chromium (120+):** Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and choose `dist/chromium`.
-- **Firefox (142+):** Open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on**, and select `release/stream-adblocker-firefox-mv3.zip`.
+- **Chrome / Helium / Chromium (120+):** Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and choose `dist/chrome-mv3`.
+- **Firefox (142+):** Open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on**, and select `manifest.json` in `dist/firefox-mv3`.
 
 Refresh any open Twitch, Kick, Peacock, or YouTube tabs after installing.
 
@@ -35,10 +35,10 @@ npm ci
 npm run build
 ```
 
-`npm run build` (or `npm run package`) outputs unpacked builds to `dist/chromium` and `dist/firefox`, along with store packages in `release/`:
+`npm run build` builds both extensions in `dist/chrome-mv3` and `dist/firefox-mv3`. `npm run package` builds both and writes the store packages to `release/`:
 
 - `release/stream-adblocker-chrome-mv3.zip` (Chrome Web Store)
 - `release/stream-adblocker-firefox-mv3.zip` (Firefox Add-ons)
 - `release/stream-adblocker-source.zip` (Firefox AMO source review)
 
-Run `npm run test:live` to check playback on the real sites, and `npm run check` to lint, format-check, typecheck, run knip, run unit tests, and build all packages.
+Run `npm run test:live` to check playback on the real sites, and `npm run check` to lint, format-check, typecheck, run knip, run unit tests, and build both extensions.

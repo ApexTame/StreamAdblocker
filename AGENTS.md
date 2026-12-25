@@ -13,7 +13,7 @@ Find the root cause, make the smallest correct change, and remove complexity tha
 
 ## Common traps
 
-- **Wrong checkout or loaded build.** Before editing, confirm the checkout path, branch, and working changes. Before browser testing, rebuild and verify the loaded unpacked addon comes from `dist/chromium` or `dist/firefox` in this checkout.
+- **Wrong checkout or loaded build.** Before editing, confirm the checkout path, branch, and working changes. Before browser testing, rebuild and verify the loaded addon comes from `dist/chrome-mv3` or `dist/firefox-mv3` of this checkout.
 - **Session correlation and low-res lock-in.** Twitch ties ad state to `Authorization`, `X-Device-Id`, and `Client-Session-Id`, and reuses session IDs on cached masters. Anonymous backup requests must strip all three headers, and any temporary 480p fallback must periodically probe fresh HD sessions instead of staying locked on 480p for the full break.
 - **Stale playlists and worker races.** Twitch creates its player worker from a Blob URL and may revoke it immediately, and a switched backup stream can restart `EXT-X-MEDIA-SEQUENCE` at zero. Preserve bounded Blob capture, monotonic live sequence alignment, and generation checks so late responses never revive an ended break.
 - **One-way state doors and leaks.** Every state transition needs a clean way back and visible status (480p -> HD upgrade, whitelisted -> resume blocking, paused -> active, overlay mounted -> cleared). Release timers, listeners, Shadow DOM overlays, and worker references on navigation, channel switches, disable/re-enable, or `pagehide`.
@@ -30,21 +30,22 @@ Exercise the applicable cases and state clearly what was tested with controlled 
 
 ## Development and verification
 
-| Task                       | Command or location                                                                                      |
-| -------------------------- | -------------------------------------------------------------------------------------------------------- |
-| Install dependencies       | `npm ci`                                                                                                 |
-| Full source check + build  | `npm run check` (ESLint, Prettier, TypeScript, Knip, Node unit tests, Vite build for Chromium & Firefox) |
-| Dead-code & unused exports | `npm run knip`                                                                                           |
-| Build both browsers + ZIPs | `npm run build` (`vite build` -> `dist/chromium`, `dist/firefox`, and ZIP archives)                      |
-| Unit tests only            | `npm test` (`node --test tests/*.test.ts`)                                                               |
-| Chromium integration test  | `npm run test:extension` (Playwright against `dist/chromium`)                                            |
-| Firefox integration test   | `npm run test:firefox` (WebDriver BiDi against `dist/firefox`; set `FIREFOX_PATH` if it is not found)    |
-| Live site check            | `npm run test:live` (real YouTube, Twitch, and Kick in a desktop Chromium; run it before each release)   |
-| Release                    | `npm version patch -m "chore(release): Bump version to %s"`, then `git push --follow-tags`               |
-| Format all files           | `npm run format`                                                                                         |
+| Task                       | Command or location                                                                                       |
+| -------------------------- | --------------------------------------------------------------------------------------------------------- |
+| Install dependencies       | `npm ci`                                                                                                  |
+| Full source check + build  | `npm run check` (ESLint, Prettier, TypeScript, Knip, Node unit tests, Vite build for Chromium & Firefox)  |
+| Dead-code & unused exports | `npm run knip`                                                                                            |
+| Build both browsers        | `npm run build` (`dist/chrome-mv3` and `dist/firefox-mv3`)                                                |
+| Package for the stores     | `npm run package` (builds both, then writes the Chromium, Firefox, and source ZIPs to `release/`)         |
+| Unit tests only            | `npm test` (`node --test tests/*.test.ts`)                                                                |
+| Chromium integration test  | `npm run test:extension` (Playwright against `dist/chrome-mv3`)                                           |
+| Firefox integration test   | `npm run test:firefox` (WebDriver BiDi against `dist/firefox-mv3`; set `FIREFOX_PATH` if it is not found) |
+| Live site check            | `npm run test:live` (real YouTube, Twitch, and Kick in a desktop Chromium; run it before each release)    |
+| Release                    | `npm version patch -m "chore(release): Bump version to %s"`, then `git push --follow-tags`                |
+| Format all files           | `npm run format`                                                                                          |
 
 - Fix lint, format, typecheck, knip, and test failures before handoff. Run `npm run check`, `npm run test:extension`, and `npm run test:firefox` after changes affecting playback, background, content scripts, or popup/overlay UI.
-- When preparing a release, run `npm run build` after the version bump and hand over the ZIPs in `release/` for the store uploads. Building locally is faster than downloading them from the GitHub release, which the pushed `v*` tag creates for everyone else (`.github/workflows/release.yml`).
+- When preparing a release, run `npm run package` after the version bump and hand over the ZIPs in `release/` for the store uploads. Building locally is faster than downloading them from the GitHub release, which the pushed `v*` tag creates for everyone else (`.github/workflows/release.yml`).
 - Run `git diff --check` before committing or handing off. Distinguish controlled Playwright/unit checks from live Twitch observations and note any unverified browser or live ad-break paths.
 
 ## Runtime ownership
@@ -69,7 +70,7 @@ Validate all cross-world `postMessage` and `runtime.onMessage` payloads at runti
 - **Comments.** Default to no comment. Write a short 1–4 line comment only for an external Twitch/browser quirk, constraint, or invariant the code itself cannot show. Never leave silent lint suppressions without a reason.
 - **React & styling.** Use `useEffect` only to synchronize with external systems (storage, tabs, timers); derive everything else in render and act in handlers. Keep all styles in SCSS under `src/assets/style/` with the shared light and dark colors in `src/assets/style/_theme.scss`. UI primitives own their styling via props/variants, and avoid continuously repainting idle CSS animations.
 - **Docs & dead code.** Do not maintain file catalogs or repeat code constants in prose — anything that can drift will drift. Remove unused exports, dead styles, and obsolete code (`npm run knip`).
-- **Build pipeline.** `manifest.ts` defines both browser manifests; `vite.config.ts` compiles SCSS, builds the popup, bundles standalone IIFE scripts (`background.js`, `bridge.js`, `page.js`, `worker.js`), rasterizes `src/assets/icons/mark.svg`, and packages both ZIPs.
+- **Build pipeline.** `manifest.ts` defines both browser manifests; `vite.config.ts` builds the popup, bundles the background and content scripts as standalone IIFE files, compiles SCSS, and rasterizes `src/assets/icons/mark.svg`. `scripts/build.ts` runs it once per browser and `scripts/package.ts` zips the results. In a build, content scripts go in `content/`, styles and the font in `assets/`, network rules in `rules/`, and icons in `icons/`.
 - If a guideline here fights the task in front of you, say so loudly and get maintainer sign-off before breaking it.
 
 ## Delivery

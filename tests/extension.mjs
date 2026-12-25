@@ -6,7 +6,7 @@ import { chromium } from 'playwright-core';
 
 const { version } = JSON.parse(readFileSync(resolve('package.json'), 'utf8'));
 
-const directory = resolve('dist/chromium');
+const directory = resolve('dist/chrome-mv3');
 const context = await chromium.launchPersistentContext('', {
   headless: true,
   executablePath: process.env.CHROMIUM_PATH || chromium.executablePath(),

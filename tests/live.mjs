@@ -5,7 +5,7 @@ import { chromium } from 'playwright-core';
 // Opens the real sites to catch changes on their side that recorded fixtures cannot. Sites treat
 // headless browsers as bots, so this needs a desktop and does not run in CI. Peacock needs an
 // account and is not covered. Channel names stay out of the output.
-const directory = resolve(process.env.EXTENSION_DIR || 'dist/chromium');
+const directory = resolve(process.env.EXTENSION_DIR || 'dist/chrome-mv3');
 const YOUTUBE_MIX = 'https://www.youtube.com/watch?v=kXYiU_JCYtU&list=RDkXYiU_JCYtU&start_radio=1';
 const MIN_HD_HEIGHT = 720;
 const ATTEMPTS = 2;

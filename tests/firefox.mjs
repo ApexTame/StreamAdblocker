@@ -17,7 +17,7 @@ const FIREFOX_PATHS = [
 const EXTENSION_UUID = '5d8f0c1e-6f0b-4b8e-9a51-2f1c7a3e4b60';
 const CREATOR_ID = 'UC' + 'a'.repeat(22);
 
-const directory = resolve('dist/firefox');
+const directory = resolve('dist/firefox-mv3');
 const manifest = JSON.parse(readFileSync(join(directory, 'manifest.json'), 'utf8'));
 const extensionId = manifest.browser_specific_settings.gecko.id;
 const executable = FIREFOX_PATHS.find((path) => path && existsSync(path));

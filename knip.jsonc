@@ -16,5 +16,5 @@
     "src/ui/popup/main.tsx",
     "tests/*.test.ts",
   ],
-  "project": ["src/**/*.{ts,tsx}", "tests/**/*.{ts,mjs}"],
+  "project": ["*.ts", "scripts/**/*.ts", "src/**/*.{ts,tsx}", "tests/**/*.{ts,mjs}"],
 }
