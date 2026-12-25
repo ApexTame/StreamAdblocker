@@ -502,6 +502,10 @@ try {
     await delay(100);
   }
   assert.equal(toolbarBadge, '3');
+  assert.deepEqual(
+    await worker.evaluate((tabId) => chrome.action.getBadgeBackgroundColor({ tabId }), twitchTabId),
+    [16, 28, 63, 255],
+  );
 
   // Bridge reads the channel's jtvnw.net profile picture and display name from the page.
   const counters = await worker.evaluate(

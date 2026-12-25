@@ -1,22 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="3.5 4 121 121" width="128" height="128" fill="none">
-  <!-- The viewBox hugs the shield so it fills the full toolbar height. -->
-  <mask id="shield" maskUnits="userSpaceOnUse" x="0" y="0" width="128" height="128">
-    <path
-      d="M64 11L109 25V62C109 90 91 108 64 118C37 108 19 90 19 62V25Z"
-      fill="#ffffff"
-      stroke="#ffffff"
-      stroke-width="14"
-      stroke-linejoin="round"
-    />
-  </mask>
-
-  <g mask="url(#shield)" stroke-linejoin="round">
-    <rect width="128" height="128" fill="#f0353f" />
-    <!-- Folded shadow: the skip symbol swept down and to the right. -->
-    <path d="M38 41L68 61L178 171L148 191L38 81Z" fill="#b91f2f" stroke="#b91f2f" stroke-width="12" />
-    <path d="M88 42L198 152V190L88 80Z" fill="#b91f2f" stroke="#b91f2f" stroke-width="14" />
-  </g>
-
-  <path d="M38 41L68 61L38 81Z" fill="#ffffff" stroke="#ffffff" stroke-width="12" stroke-linejoin="round" />
-  <path d="M88 42V80" stroke="#ffffff" stroke-width="14" stroke-linecap="round" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <!-- The bar starts and ends on whole pixels in every size of the toolbar icon. -->
+  <path d="M64 0c17 12 37 16 54 16v45c0 34-22 55-54 67-32-12-54-33-54-67V16c17 0 37-4 54-16z" fill="#1f5eff" />
+  <path d="M64 0c17 12 37 16 54 16v45c0 34-22 55-54 67z" fill="#1346cc" />
+  <path d="M38 48h52a6 6 0 0 1 6 6v12a6 6 0 0 1-6 6H38a6 6 0 0 1-6-6V54a6 6 0 0 1 6-6z" fill="#fff" />
 </svg>

@@ -2,8 +2,8 @@ import { api } from '../shared/api.ts';
 import { formatBadgeCount } from '../shared/format.ts';
 import type { ProtectionState } from '../shared/types.ts';
 
-const BADGE_COLOR = '#d42433';
-const BADGE_TEXT_COLOR = '#f5f5f7';
+const BADGE_COLOR = '#101c3f';
+const BADGE_TEXT_COLOR = '#ffffff';
 
 export async function updateTabBadge(
   tabId: number,
