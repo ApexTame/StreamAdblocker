@@ -1,0 +1,33 @@
+@use './theme';
+
+// Follows the browser, unless the user picked a theme in the popup.
+.ta-ui {
+  @include theme.light;
+
+  font: 14px/1.4 #{theme.$font-sans};
+  color: var(--ta-text);
+  -webkit-font-smoothing: antialiased;
+
+  @media (prefers-color-scheme: dark) {
+    @include theme.dark;
+  }
+
+  &[data-theme='light'] {
+    @include theme.light;
+  }
+
+  &[data-theme='dark'] {
+    @include theme.dark;
+  }
+
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+
+  svg {
+    display: block;
+    flex: none;
+  }
+}

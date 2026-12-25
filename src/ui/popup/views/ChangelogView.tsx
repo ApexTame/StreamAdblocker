@@ -9,14 +9,13 @@ const ISSUES_URL = 'https://github.com/ApexTame/StreamAdblocker/issues';
 const manifest = api.runtime.getManifest();
 const blocks = parseChangelog(changelogMarkdown);
 
-function renderInline(value: string, keyPrefix: string): ReactNode[] {
+function renderInline(value: string): ReactNode[] {
   return value.split(/(`[^`]+`|\*\*[^*]+\*\*)/g).map((part, index) => {
-    const key = `${keyPrefix}-${index}`;
     if (part.startsWith('`') && part.endsWith('`')) {
-      return <code key={key}>{part.slice(1, -1)}</code>;
+      return <code key={index}>{part.slice(1, -1)}</code>;
     }
     if (part.startsWith('**') && part.endsWith('**')) {
-      return <strong key={key}>{part.slice(2, -2)}</strong>;
+      return <strong key={index}>{part.slice(2, -2)}</strong>;
     }
     return part;
   });
@@ -33,33 +32,23 @@ export function ChangelogView({ onBack }: { onBack: () => void }) {
       </header>
 
       <div className="ta-changelog-body" tabIndex={0} role="region" aria-label="Release notes">
-        {blocks.length === 0 ? (
-          <p>No changelog entries yet.</p>
-        ) : (
-          blocks.map((block, index) => {
-            if (block.kind === 'heading') {
-              return block.level === 1 ? (
-                <h2 key={index}>{renderInline(block.text, `h1-${index}`)}</h2>
-              ) : (
-                <h3 key={index}>{renderInline(block.text, `h2-${index}`)}</h3>
-              );
-            }
-            if (block.kind === 'paragraph') {
-              return <p key={index}>{renderInline(block.text, `p-${index}`)}</p>;
-            }
-            return (
-              <ul key={index}>
-                {block.items.map((item, itemIndex) => (
-                  <li key={itemIndex}>{renderInline(item, `li-${index}-${itemIndex}`)}</li>
-                ))}
-              </ul>
-            );
-          })
-        )}
+        {blocks.map((block, index) => {
+          if (block.kind === 'heading') {
+            const Heading = block.level === 1 ? 'h2' : 'h3';
+            return <Heading key={index}>{renderInline(block.text)}</Heading>;
+          }
+          if (block.kind === 'paragraph') return <p key={index}>{renderInline(block.text)}</p>;
+          return (
+            <ul key={index}>
+              {block.items.map((item, itemIndex) => (
+                <li key={itemIndex}>{renderInline(item)}</li>
+              ))}
+            </ul>
+          );
+        })}
       </div>
 
       <footer className="ta-changelog-footer">
-        <span>Stream Adblocker · v{manifest.version}</span>
         <a
           className="ta-btn"
           data-variant="text"
@@ -69,6 +58,7 @@ export function ChangelogView({ onBack }: { onBack: () => void }) {
         >
           Have Feedback? Report it.
         </a>
+        <span className="ta-version">v{manifest.version}</span>
       </footer>
     </main>
   );

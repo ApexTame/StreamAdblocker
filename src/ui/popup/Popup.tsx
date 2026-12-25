@@ -4,7 +4,7 @@ import { ChangelogView } from './views/ChangelogView.tsx';
 import { HomeView } from './views/HomeView.tsx';
 
 export function Popup() {
-  const { settings, tab, totals, busy, error, changedPlatform, save, reload } = usePopupState();
+  const { settings, tab, totals, busy, error, changed, save, reload } = usePopupState();
   const [view, setView] = useState<'home' | 'changelog' | 'returned'>('home');
 
   if (!settings || !totals) {
@@ -22,7 +22,7 @@ export function Popup() {
       settings={settings}
       totals={totals}
       tab={tab}
-      changedPlatform={changedPlatform}
+      changed={changed}
       busy={busy}
       error={error}
       returning={view === 'returned'}

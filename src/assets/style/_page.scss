@@ -1,0 +1,28 @@
+@use './theme';
+@use './ui';
+
+// Only for pages of the extension, because websites can stop a font from loading in a notice.
+@font-face {
+  font-family: Onest;
+  font-weight: 100 900;
+  src: url('../fonts/onest.woff2') format('woff2');
+}
+
+body {
+  margin: 0;
+  background: var(--ta-bg);
+
+  &.ta-ui {
+    font-family:
+      Onest,
+      #{theme.$font-sans};
+  }
+}
+
+h1,
+h2,
+p,
+dl,
+dd {
+  margin: 0;
+}

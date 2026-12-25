@@ -164,8 +164,12 @@ export function allowListKey(
   return id === 'youtube' ? creatorId : channel;
 }
 
-export function isChannelAllowed(settings: Settings, id: PlatformId, channel: string): boolean {
-  return allowList(settings, id)?.includes(channel) ?? false;
+export function isChannelAllowed(
+  settings: Settings,
+  id: PlatformId,
+  channel: string | undefined,
+): boolean {
+  return channel !== undefined && (allowList(settings, id)?.includes(channel) ?? false);
 }
 
 export function setChannelAllowed(

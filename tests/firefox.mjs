@@ -189,7 +189,7 @@ try {
   const inPopup = (fn, ...args) => evaluate(popup, fn, ...args);
 
   // The popup renders, and every content script is registered for its site.
-  await waitFor(() => inPopup(async () => document.querySelectorAll('.ta-platform').length), 4);
+  await waitFor(() => inPopup(async () => document.querySelectorAll('.ta-tabs button').length), 4);
   await waitFor(
     () =>
       inPopup(async () =>

@@ -11,6 +11,7 @@ import {
   setChannelAllowed,
   setPlatformEnabled,
 } from '../src/ui/popup/options.ts';
+import { isBlockingHere, setBlockingHere } from '../src/ui/popup/power.ts';
 import { summarizeTab } from '../src/ui/popup/tabSummary.ts';
 
 const settings = parseSettings({ stream: true, display: true, indicator: false, whitelist: [] })!;
@@ -62,25 +63,80 @@ test('YouTube allows the creator instead of the video', () => {
   assert.equal(parseSettings(invalid), undefined);
 });
 
-test('tab status reads as one plain sentence', () => {
-  const status = (patch: Partial<TabStatus> = {}): TabStatus => ({
+test('the big button turns blocking off and on for what the tab shows', () => {
+  const status = (creatorId?: string): TabStatus => ({
     state: 'ready',
     adPlaying: false,
     blocked: 0,
     backups: 0,
     totalBlocked: 0,
-    ...patch,
+    creatorId,
   });
-  const on = { blocking: true, allowed: false };
-  assert.equal(summarizeTab(status(), on).text, 'No ads so far');
-  assert.equal(summarizeTab(status({ blocked: 1 }), on).text, '1 ad blocked');
-  assert.equal(summarizeTab(status({ blocked: 14 }), on).text, '14 ads blocked');
-  assert.equal(summarizeTab(status({ state: 'blocking' }), on).text, 'Blocking an ad now');
-  assert.equal(summarizeTab(status({ adPlaying: true }), on).tone, 'alert');
-  assert.equal(summarizeTab(status(), { ...on, allowed: true }).tone, 'warn');
-  assert.equal(summarizeTab(status(), { ...on, blocking: false }).text, 'Blocking is off');
-  assert.equal(
-    summarizeTab(status({ state: 'subscribed' }), { ...on, allowed: true }).text,
-    'Subscribed, nothing to block',
-  );
+  const creator = 'UC' + 'c'.repeat(22);
+  for (const [tab, off] of [
+    [
+      { platform: 'kick', channel: 'streamer', status: status() },
+      setChannelAllowed(settings, 'kick', 'streamer', true),
+    ],
+    [
+      { platform: 'youtube', channel: 'dQw4w9WgXcQ', status: status(creator) },
+      setChannelAllowed(settings, 'youtube', creator, true),
+    ],
+    [
+      { platform: 'twitch', channel: undefined, status: status() },
+      setPlatformEnabled(settings, 'twitch', false),
+    ],
+    [
+      { platform: 'peacock', channel: 'asset', status: status() },
+      setPlatformEnabled(settings, 'peacock', false),
+    ],
+  ] as const) {
+    assert.equal(isBlockingHere(settings, tab), true);
+    assert.deepEqual(setBlockingHere(settings, false, tab), off);
+    assert.equal(isBlockingHere(off, tab), false);
+    assert.deepEqual(setBlockingHere(off, true, tab), settings);
+  }
+
+  // One press is enough, whatever keeps the tab from being protected.
+  const tab = { platform: 'twitch', channel: 'demo', status: status() } as const;
+  const noFilters = { ...settings, stream: false, display: false, whitelist: ['demo'] };
+  const nothing = setPlatformEnabled(noFilters, 'twitch', false);
+  assert.deepEqual(setBlockingHere(nothing, true, tab), settings);
+
+  const allOff = setBlockingHere(settings, false);
+  assert.equal(isBlockingHere(allOff), false);
+  assert.ok(PLATFORMS.every(({ id }) => !allOff.platforms[id]));
+  assert.deepEqual(setBlockingHere(allOff, true), settings);
+});
+
+test('tab status reads as one plain sentence', () => {
+  const read = (patch: Partial<TabStatus> = {}, on = true) =>
+    summarizeTab(
+      {
+        platform: 'twitch',
+        channel: 'demo',
+        status: {
+          state: 'ready',
+          adPlaying: false,
+          blocked: 0,
+          backups: 0,
+          totalBlocked: 0,
+          ...patch,
+        },
+      },
+      on,
+    );
+  assert.equal(read().text, 'No ads so far on Demo');
+  assert.equal(read({ blocked: 1 }).text, '1 ad blocked on Demo');
+  assert.equal(read({ blocked: 14 }).text, '14 ads blocked on Demo');
+  assert.equal(read({ state: 'blocking' }).text, 'Blocking an ad now');
+  assert.equal(read({ adPlaying: true }).tone, 'alert');
+  assert.equal(read({ displayName: 'dEmo' }, false).text, 'Ads can show on DEmo');
+  assert.equal(read({ state: 'subscribed' }, false).text, 'Subscribed, nothing to block');
+
+  assert.equal(summarizeTab(undefined, true).text, 'Works on the sites below');
+  assert.equal(summarizeTab(undefined, false).text, 'Ads can show on the sites below');
+  const home = { platform: 'peacock', channel: undefined } as const;
+  assert.equal(summarizeTab(home, true).text, 'Checking this tab…');
+  assert.equal(summarizeTab(home, false).text, 'Ads can show on Peacock');
 });

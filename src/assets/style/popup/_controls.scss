@@ -1,3 +1,8 @@
+:focus-visible {
+  outline: 2px solid var(--ta-link);
+  outline-offset: 2px;
+}
+
 button {
   font: inherit;
   color: inherit;
@@ -26,35 +31,23 @@ button {
     background 120ms ease,
     color 120ms ease;
 
-  &[data-variant='primary'],
-  &[data-variant='secondary'] {
-    height: 30px;
-    padding: 0 12px;
-    font-size: 12.5px;
-    font-weight: 600;
-  }
-
   &[data-variant='primary'] {
-    background: var(--ta-text);
-    color: var(--ta-bg);
+    height: 30px;
+    padding: 0 13px;
+    font-size: 13px;
+    font-weight: 600;
+    background: var(--ta-accent);
+    color: #fff;
 
     &:not(:disabled):hover {
-      background: #ffffff;
-    }
-  }
-
-  &[data-variant='secondary'] {
-    background: rgba(255, 255, 255, 0.05);
-
-    &:not(:disabled):hover {
-      background: rgba(255, 255, 255, 0.09);
+      background: var(--ta-accent-hover);
     }
   }
 
   &[data-variant='text'] {
     min-height: 24px;
     border-radius: 4px;
-    font-size: 12px;
+    font-size: 12.5px;
     color: var(--ta-muted);
 
     &:hover {
@@ -68,7 +61,7 @@ button {
     color: var(--ta-muted);
 
     &:hover {
-      background: var(--ta-hover);
+      background: var(--ta-surface);
       color: var(--ta-text);
     }
   }
@@ -78,36 +71,36 @@ button {
   flex: none;
   margin: 0;
   appearance: none;
-  width: 34px;
+  width: 36px;
   height: 20px;
-  padding: 3px;
-  border-radius: 999px;
-  background: #3a3a40;
+  padding: 2px;
+  border-radius: 10px;
+  background: var(--ta-control);
   cursor: inherit;
-  transition: background 140ms ease;
+  transition: background 160ms ease;
 
   &::before {
     content: '';
     display: block;
-    width: 14px;
-    height: 14px;
+    width: 16px;
+    height: 16px;
     border-radius: 50%;
-    background: #a9a9b2;
+    background: #fff;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
   }
 
   &:checked {
-    background: var(--ta-text);
+    background: var(--ta-accent);
 
     &::before {
-      background: var(--ta-bg);
-      transform: translateX(14px);
+      transform: translateX(16px);
     }
   }
 }
 
 @media (prefers-reduced-motion: no-preference) {
   .ta-switch::before {
-    transition: transform 140ms ease;
+    transition: transform 160ms ease;
   }
 }
 

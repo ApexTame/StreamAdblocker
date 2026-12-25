@@ -3,39 +3,39 @@ import { formatStatCount } from '../../../shared/format.ts';
 import { getPlatformInfo, PLATFORMS, type PlatformId } from '../../../shared/platforms.ts';
 import type { PlatformTotals, Settings } from '../../../shared/settings.ts';
 import { FooterBar } from '../../components/FooterBar.tsx';
-import { PlatformRow } from '../../components/PlatformRow.tsx';
+import { PlatformOptions } from '../../components/PlatformOptions.tsx';
+import { PlatformTabs } from '../../components/PlatformTabs.tsx';
+import { PowerPanel } from '../../components/PowerPanel.tsx';
 import { ReloadNotice } from '../../components/ReloadNotice.tsx';
-import { TabCard } from '../../components/TabCard.tsx';
+import { ThemeButton } from '../../components/ThemeButton.tsx';
 import { BrandMark } from '../../elements/BrandMark.tsx';
-import {
-  allowListKey,
-  isChannelAllowed,
-  isPlatformBlocking,
-  platformOptions,
-  setChannelAllowed,
-  setPlatformEnabled,
-} from '../options.ts';
+import { platformOptions, setPlatformEnabled } from '../options.ts';
+import { isBlockingHere, setBlockingHere } from '../power.ts';
 import { summarizeTab } from '../tabSummary.ts';
-import type { ActiveTab } from '../usePopupState.ts';
+import type { ActiveTab, ReloadTarget } from '../usePopupState.ts';
 
 interface HomeViewProps {
   settings: Settings;
   totals: PlatformTotals;
   tab?: ActiveTab | undefined;
-  changedPlatform?: PlatformId | undefined;
+  changed?: ReloadTarget | undefined;
   busy: boolean;
   error: string;
   returning: boolean;
-  onSave: (next: Settings, reloadTarget?: PlatformId) => void;
+  onSave: (next: Settings, reloadTarget?: ReloadTarget) => void;
   onOpenChangelog: () => void;
   onReload: () => void;
+}
+
+function describeTarget(target: ReloadTarget): string {
+  return target === 'all' ? 'open pages' : getPlatformInfo(target).name;
 }
 
 export function HomeView({
   settings,
   totals,
   tab,
-  changedPlatform,
+  changed,
   busy,
   error,
   returning,
@@ -43,77 +43,61 @@ export function HomeView({
   onOpenChangelog,
   onReload,
 }: HomeViewProps) {
-  const [openPlatform, setOpenPlatform] = useState<PlatformId>();
-  const total = PLATFORMS.reduce((sum, platform) => sum + totals[platform.id], 0);
+  const [picked, setPicked] = useState<PlatformId>();
+  const selected = picked ?? tab?.platform ?? 'twitch';
+  const total = PLATFORMS.reduce((sum, { id }) => sum + totals[id], 0);
 
-  const allowKey = tab && allowListKey(tab.platform, tab.channel, tab.status?.creatorId);
-  const allowed = Boolean(tab && allowKey && isChannelAllowed(settings, tab.platform, allowKey));
-
-  const blocking = Boolean(tab && isPlatformBlocking(settings, tab.platform));
-
-  function allowToggle({ platform, status }: ActiveTab) {
-    if (!allowKey || !blocking || status?.state === 'subscribed') return;
-    return () => onSave(setChannelAllowed(settings, platform, allowKey, !allowed), platform);
-  }
+  const on = isBlockingHere(settings, tab);
+  // Until the tab answers, the button could not tell a channel from its platform.
+  const canToggle = !tab || (tab.status !== undefined && tab.status.state !== 'subscribed');
 
   return (
     <main className="ta-popup">
       <header className="ta-header">
         <BrandMark />
         <h1>Stream Adblocker</h1>
+        <span className="ta-total">{total > 0 && `${formatStatCount(total)} blocked`}</span>
+        <ThemeButton />
       </header>
 
-      {tab ? (
-        <TabCard
-          tab={tab}
-          summary={summarizeTab(tab.status, {
-            blocking,
-            allowed,
-          })}
-          allowed={allowed}
-          busy={busy}
-          onToggleAllowed={allowToggle(tab)}
-        />
-      ) : (
-        <section className="ta-hero" aria-label="Total blocked">
-          <p className="ta-hero-total">
-            <strong>{formatStatCount(total)}</strong> {total === 1 ? 'ad blocked' : 'ads blocked'}
-          </p>
-        </section>
-      )}
-
-      <section className="ta-platforms" aria-label="Platforms">
-        {PLATFORMS.map((platform) => {
-          const enabled = settings.platforms[platform.id];
-          const open = enabled && openPlatform === platform.id;
-          return (
-            <PlatformRow
-              key={platform.id}
-              platform={platform}
-              enabled={enabled}
-              open={open}
-              blocked={totals[platform.id]}
-              options={platformOptions(settings, platform.id)}
-              busy={busy}
-              onToggle={(on) => onSave(setPlatformEnabled(settings, platform.id, on), platform.id)}
-              onToggleOpen={() => setOpenPlatform(open ? undefined : platform.id)}
-              onToggleOption={(option, on) =>
-                onSave(option.set(on), option.notice ? undefined : platform.id)
-              }
-            />
-          );
-        })}
-      </section>
-
-      <ReloadNotice
-        platformName={changedPlatform && getPlatformInfo(changedPlatform).name}
-        error={error}
-        canReload={Boolean(changedPlatform && tab?.platform === changedPlatform)}
+      <PowerPanel
+        tab={tab}
+        on={on}
+        summary={summarizeTab(tab, on)}
         busy={busy}
-        onReload={onReload}
+        onToggle={
+          canToggle
+            ? () => onSave(setBlockingHere(settings, !on, tab), tab?.platform ?? 'all')
+            : undefined
+        }
       />
 
-      <FooterBar returning={returning} onOpenChangelog={onOpenChangelog} />
+      <PlatformTabs enabled={settings.platforms} selected={selected} onSelect={setPicked} />
+
+      <PlatformOptions
+        platform={getPlatformInfo(selected)}
+        enabled={settings.platforms[selected]}
+        blocked={totals[selected]}
+        options={platformOptions(settings, selected)}
+        busy={busy}
+        onToggle={(enabled) => onSave(setPlatformEnabled(settings, selected, enabled), selected)}
+        onToggleOption={(option, checked) =>
+          onSave(option.set(checked), option.notice ? undefined : selected)
+        }
+      />
+
+      {/* One takes the place of the other, because both do not fit into the browser's 600px. */}
+      {changed || error ? (
+        <ReloadNotice
+          target={changed && describeTarget(changed)}
+          error={error}
+          canReload={Boolean(tab && tab.platform === changed)}
+          busy={busy}
+          onReload={onReload}
+        />
+      ) : (
+        <FooterBar returning={returning} onOpenChangelog={onOpenChangelog} />
+      )}
     </main>
   );
 }

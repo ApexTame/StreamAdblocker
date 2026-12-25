@@ -1,23 +1,9 @@
 import type { ButtonHTMLAttributes } from 'react';
 
-type ButtonVariant = 'primary' | 'secondary' | 'text' | 'icon';
-
-interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
-  variant?: ButtonVariant;
+interface ButtonProps extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'className' | 'type'> {
+  variant: 'primary' | 'text' | 'icon';
 }
 
-export function Button({
-  variant = 'secondary',
-  className,
-  type = 'button',
-  ...props
-}: ButtonProps) {
-  return (
-    <button
-      type={type}
-      className={className ? `ta-btn ${className}` : 'ta-btn'}
-      data-variant={variant}
-      {...props}
-    />
-  );
+export function Button({ variant, ...props }: ButtonProps) {
+  return <button type="button" className="ta-btn" data-variant={variant} {...props} />;
 }

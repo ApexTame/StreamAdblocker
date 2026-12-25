@@ -1,20 +1,7 @@
 body {
-  margin: 0;
   width: 340px;
-  background: var(--ta-bg);
   scrollbar-width: thin;
-  scrollbar-color: var(--ta-hover) transparent;
-}
-
-h1,
-h2,
-p {
-  margin: 0;
-}
-
-:focus-visible {
-  outline: 2px solid var(--ta-text);
-  outline-offset: 2px;
+  scrollbar-color: var(--ta-control) transparent;
 }
 
 .ta-truncate {
@@ -27,25 +14,20 @@ p {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 12px;
-  height: 44px;
-  padding: 0 24px;
-  border-bottom: 1px solid var(--ta-line);
+  gap: 9px;
+  height: 46px;
+  padding: 0 16px;
 
   h1 {
-    font-size: 16px;
-    font-weight: 600;
+    font-size: 15px;
+    font-weight: 650;
     letter-spacing: -0.01em;
     color: var(--ta-text);
   }
 
-  // Center the mark and back button on the 20px logo column below.
-  > .ta-brand-mark {
-    margin: 0 -2px;
-  }
-
+  // The space around the icon in a button reaches into the edge of the popup.
   > .ta-btn {
-    margin: 0 -5px;
+    margin: 0 -7px;
   }
 }
 
@@ -55,11 +37,11 @@ p {
   }
 }
 
-// Matches the home screen height so the browser does not resize the popup after loading.
+// About as high as the home screen, so the browser does not resize the popup after loading.
 .ta-loading {
   display: grid;
   place-items: center;
-  min-height: 366px;
+  min-height: 490px;
   padding: 16px;
   color: var(--ta-muted);
 

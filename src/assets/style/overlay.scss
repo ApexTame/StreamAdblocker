@@ -19,8 +19,38 @@
   }
 }
 
-@media (prefers-reduced-motion: no-preference) {
-  .ta-badge {
+// Sits on top of a video, so it is dark in every theme.
+.ta-badge {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: max-content;
+  padding: 4px 8px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  border-radius: 6px;
+  background: rgba(8, 8, 10, 0.84);
+  backdrop-filter: blur(8px);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+  font: 600 11px/1.2 #{theme.$font-sans};
+  letter-spacing: -0.01em;
+  color: #f4f4f5;
+  white-space: nowrap;
+  -webkit-font-smoothing: antialiased;
+
+  time {
+    font-family: theme.$font-mono;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    color: #9a9aa3;
+  }
+
+  @media (prefers-reduced-transparency: reduce) {
+    background: #050506;
+    backdrop-filter: none;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
     animation: ta-arrive 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
   }
 }

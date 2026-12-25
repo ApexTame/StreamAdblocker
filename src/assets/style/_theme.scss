@@ -1,71 +1,47 @@
+// Colors and fonts without any rules, so every style can use them.
 $font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, system-ui, sans-serif;
 $font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-.ta-ui {
-  --ta-bg: #0b0b0c;
-  --ta-surface: #101012;
-  --ta-hover: #18181b;
-  --ta-line: rgba(255, 255, 255, 0.09);
+@mixin light {
+  color-scheme: light;
+  --ta-bg: #fff;
+  --ta-surface: #eef2fa;
+  --ta-raised: #fff;
+  --ta-hover: #f3f6fc;
+  --ta-line: #dfe5f1;
+  --ta-text: #131c33;
+  --ta-muted: #58637e;
+  --ta-link: #1f5eff;
+  --ta-accent: #1f5eff;
+  --ta-accent-hover: #1450e0;
+  --ta-halo: #d6e2ff;
+  --ta-halo-soft: #ecf2ff;
+  --ta-idle: #8b96ad;
+  --ta-idle-halo: #e3e7ef;
+  --ta-idle-halo-soft: #f2f4f8;
+  --ta-control: #b7c0d3;
+  --ta-alert: #cc1f3a;
+  --ta-kick: #2fae0b;
+}
 
-  --ta-text: #f4f4f5;
-  --ta-muted: #9a9aa3;
-
-  --ta-on: #4ade80;
-  --ta-warn: #facc15;
-  --ta-alert: #f87171;
-
+@mixin dark {
   color-scheme: dark;
-  font: 13px/1.4 #{$font-sans};
-  color: var(--ta-text);
-  -webkit-font-smoothing: antialiased;
-
-  *,
-  *::before,
-  *::after {
-    box-sizing: border-box;
-  }
-
-  svg {
-    display: block;
-    flex: none;
-  }
-}
-
-// Shared "Blocking ads" tooltip (used inside Twitch/Kick player & popup preview)
-.ta-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  width: max-content;
-  padding: 4px 8px;
-  border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.11);
-  background: rgba(8, 8, 10, 0.84);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
-  font: 600 11px/1.2 #{$font-sans};
-  letter-spacing: -0.01em;
-  color: var(--ta-text);
-  white-space: nowrap;
-
-  &-label {
-    color: var(--ta-text);
-  }
-
-  time {
-    font-family: $font-mono;
-    font-size: 11px;
-    font-weight: 500;
-    font-variant-numeric: tabular-nums;
-    color: var(--ta-muted);
-  }
-}
-
-@media (prefers-reduced-transparency: reduce) {
-  .ta-badge {
-    background: #050506;
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-  }
+  --ta-bg: #12161f;
+  --ta-surface: #1c2230;
+  --ta-raised: #313b52;
+  --ta-hover: #1a202c;
+  --ta-line: #2a3244;
+  --ta-text: #eef2fb;
+  --ta-muted: #9aa5be;
+  --ta-link: #8aafff;
+  --ta-accent: #2a66ff;
+  --ta-accent-hover: #4379ff;
+  --ta-halo: #1c2f66;
+  --ta-halo-soft: #171f38;
+  --ta-idle: #5a657e;
+  --ta-idle-halo: #262d3c;
+  --ta-idle-halo-soft: #1a1f2a;
+  --ta-control: #465069;
+  --ta-alert: #ff8490;
+  --ta-kick: #53fc18;
 }

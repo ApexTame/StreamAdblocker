@@ -33,6 +33,7 @@ const media = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:44\n#EXTINF:2,';
 const clean = media + 'live\n' + cdn + 'stream.ts';
 const ad = media + 'Amazon|ad\n' + cdn + 'commercial.ts';
 let nativeMedia = ad;
+const ANY_COUNT = /^[1-9]\d*$/;
 let holdPage = Promise.withResolvers();
 let capturedPageTokenReq = null;
 let capturedSubTokenPlayerType = null;
@@ -486,22 +487,25 @@ try {
     );
   assert.equal(await fromPage(), clean);
 
+  const readBadge = (tabId) =>
+    worker.evaluate((id) => chrome.action.getBadgeText({ tabId: id }), tabId);
+  const waitForBadge = async (tabId, expected) => {
+    let text;
+    for (let i = 0; i < 30; i++) {
+      text = await readBadge(tabId);
+      if (expected instanceof RegExp ? expected.test(text) : text === expected) return;
+      await delay(100);
+    }
+    assert.fail(`The badge shows "${text}" instead of ${expected}`);
+  };
+
   // Toolbar badge reflects the blocked ads count on this Twitch tab (2 CSAI + 1 video break = 3).
   const twitchTabId = await worker.evaluate(async () => {
     const tabs = await chrome.tabs.query({ url: 'https://www.twitch.tv/*' });
     return tabs[0]?.id;
   });
   assert.ok(typeof twitchTabId === 'number');
-  let toolbarBadge = '';
-  for (let i = 0; i < 30; i++) {
-    toolbarBadge = await worker.evaluate(
-      (tabId) => chrome.action.getBadgeText({ tabId }),
-      twitchTabId,
-    );
-    if (toolbarBadge === '3') break;
-    await delay(100);
-  }
-  assert.equal(toolbarBadge, '3');
+  await waitForBadge(twitchTabId, '3');
   assert.deepEqual(
     await worker.evaluate((tabId) => chrome.action.getBadgeBackgroundColor({ tabId }), twitchTabId),
     [16, 28, 63, 255],
@@ -524,29 +528,59 @@ try {
   popup.setDefaultTimeout(5000);
   await popup.goto(worker.url().replace('background.js', 'index.html'));
   await popup.getByRole('heading', { name: 'Stream Adblocker', level: 1 }).waitFor();
-  assert.equal(
-    await popup.evaluate(() => getComputedStyle(document.body).backgroundColor),
-    'rgb(11, 11, 12)',
-  );
 
-  // Home shows Twitch, Kick, Peacock, and YouTube enabled by default with separate local counts.
+  // The popup follows the browser until the user picks the other theme, also after opening it again.
+  const LIGHT = 'rgb(255, 255, 255)';
+  const DARK = 'rgb(18, 22, 31)';
+  const background = () => popup.evaluate(() => getComputedStyle(document.body).backgroundColor);
+  const savedTheme = () =>
+    worker.evaluate(async () => (await chrome.storage.local.get('theme')).theme);
+  for (const [colorScheme, own, picked, theme] of [
+    ['light', LIGHT, DARK, 'dark'],
+    ['dark', DARK, LIGHT, 'light'],
+  ]) {
+    await popup.emulateMedia({ colorScheme });
+    await popup.reload();
+    assert.equal(await background(), own);
+    await popup.getByRole('button', { name: `Use ${theme} theme` }).click();
+    assert.equal(await background(), picked);
+    await popup.waitForFunction(
+      async (value) => (await chrome.storage.local.get('theme')).theme === value,
+      theme,
+    );
+    await popup.reload();
+    await popup.getByRole('button', { name: `Use ${colorScheme} theme` }).click();
+    assert.equal(await background(), own);
+    await popup.waitForFunction(async () => !(await chrome.storage.local.get('theme')).theme);
+    assert.equal(await savedTheme(), undefined);
+  }
+
+  // Home shows every platform enabled by default with separate local counts.
   const { blockedByPlatform } = await worker.evaluate(() =>
     chrome.storage.local.get('blockedByPlatform'),
   );
   assert.ok(blockedByPlatform.twitch > 0);
-  assert.equal(
-    await popup.locator('.ta-hero-total strong').textContent(),
-    String(blockedByPlatform.twitch),
-  );
-  for (const [id, count] of [
-    ['twitch', `${blockedByPlatform.twitch} blocked`],
-    ['kick', ''],
-    ['peacock', ''],
-    ['youtube', ''],
+  const twitchTotal = `${blockedByPlatform.twitch} blocked`;
+  assert.equal(await popup.locator('.ta-total').textContent(), twitchTotal);
+
+  // Shows the options of one platform at a time.
+  const openOptions = async (name) => {
+    await popup.getByRole('button', { name, exact: true }).click();
+    await popup.getByRole('group', { name: name + ' options' }).waitFor();
+    assert.equal(await popup.locator('.ta-tabs [aria-pressed="true"]').count(), 1);
+  };
+  await popup.getByRole('group', { name: 'Twitch options' }).waitFor();
+  for (const [name, id, count, options] of [
+    ['Twitch', 'twitch', twitchTotal, ['stream', 'display']],
+    ['Kick', 'kick', '', ['kick-live', 'kick-vod', 'kick-end-stream', 'kick-banners']],
+    ['Peacock', 'peacock', '', ['peacock-vod', 'peacock-live']],
+    ['YouTube', 'youtube', '', ['youtube-video', 'youtube-banners']],
   ]) {
-    assert.equal(await popup.locator('#platform-' + id).isChecked(), true);
-    const row = popup.locator(`.ta-platform:has(#platform-${id})`);
-    assert.equal(await row.locator('.ta-platform-count').textContent(), count);
+    await openOptions(name);
+    assert.equal(await popup.locator('.ta-option-count').textContent(), count);
+    for (const option of [`platform-${id}`, ...options]) {
+      assert.equal(await popup.locator('#' + option).isChecked(), true);
+    }
   }
 
   const focused = (selector) =>
@@ -556,28 +590,23 @@ try {
   await popup.getByRole('button', { name: 'What’s new' }).click();
   await popup.getByRole('heading', { name: 'What’s new', level: 1 }).waitFor();
   await popup.getByText('December 19, 2026').waitFor();
-  await popup.getByText(`Stream Adblocker · v${version}`).waitFor();
+  await popup.getByText(`v${version}`).waitFor();
   await popup.getByRole('link', { name: 'Have Feedback? Report it.' }).waitFor();
   await focused('[aria-label="Back"]');
   await popup.getByRole('button', { name: 'Back' }).click();
   await focused('.ta-footer button:first-child');
 
-  // Platforms expand in place, one at a time.
-  const openOptions = async (name) => {
-    await popup.getByRole('button', { name, expanded: false }).click();
-    await popup.getByRole('group', { name: name + ' options' }).waitFor();
-    assert.equal(await popup.getByRole('group').count(), 1);
+  const checkNoticeLook = async (notice) => {
+    const card = notice.locator('[role="status"]');
+    assert.equal(await card.locator('svg, img').count(), 0);
+    assert.equal(
+      await card.evaluate((node) => getComputedStyle(node).backgroundColor),
+      'rgba(8, 8, 10, 0.84)',
+    );
   };
-  for (const [name, ids] of [
-    ['YouTube', ['youtube-video', 'youtube-banners']],
-    ['Peacock', ['peacock-vod', 'peacock-live']],
-    ['Kick', ['kick-live', 'kick-vod', 'kick-end-stream', 'kick-banners']],
-  ]) {
-    await openOptions(name);
-    for (const id of ids) assert.equal(await popup.locator('#' + id).isChecked(), true);
-  }
 
   // Focus survives the disabled state while saving.
+  await openOptions('Kick');
   for (let press = 0; press < 2; press += 1) {
     await popup.locator('#kick-vod').press('Space');
     await popup.waitForSelector('#kick-vod:enabled');
@@ -585,36 +614,23 @@ try {
   }
   assert.equal(await popup.locator('#kick-vod').isChecked(), true);
 
-  // The padding around a platform switch belongs to the switch, and switching off closes options.
+  // The whole row belongs to the switch, and options of a platform that is off keep their state.
   for (const expected of [false, true]) {
-    await popup.locator('.ta-platform-control:has(#platform-kick)').click({
-      position: { x: 2, y: 4 },
-    });
+    await popup.locator('.ta-option:has(#platform-kick)').click({ position: { x: 2, y: 4 } });
     await popup.waitForSelector('#platform-kick:enabled');
     assert.equal(await popup.locator('#platform-kick').isChecked(), expected);
-    if (!expected) assert.equal(await popup.locator('#kick-vod').count(), 0);
+    assert.equal(await popup.locator('#kick-vod').isEnabled(), expected);
+    assert.equal(await popup.locator('#kick-vod').isChecked(), true);
   }
 
   await openOptions('Twitch');
   assert.equal(await popup.getByText('Proxy settings').count(), 0);
-  await popup.locator('.ta-badge time').waitFor();
-  assert.equal(await popup.locator('.ta-badge').getByText('HD').count(), 0);
-  assert.equal(await popup.locator('.ta-badge svg').count(), 0);
 
   const toggle = async (id) => {
     await popup.locator('#' + id).click();
     await popup.waitForSelector('#' + id + ':enabled');
   };
   // Turning a platform off hides its badge, and turning it back on restores the count.
-  const waitForBadge = async (tabId, expected) => {
-    let text;
-    for (let i = 0; i < 30; i++) {
-      text = await worker.evaluate((id) => chrome.action.getBadgeText({ tabId: id }), tabId);
-      if (text === expected) break;
-      await delay(100);
-    }
-    assert.equal(text, expected);
-  };
   await waitForBadge(twitchTabId, '3');
   await toggle('platform-twitch');
   await waitForBadge(twitchTabId, '');
@@ -673,28 +689,11 @@ try {
     'youtube-page',
   ]);
   await badge.getByText('Blocking ads').waitFor();
+  await checkNoticeLook(badge);
   await page.reload();
-  let resetBadge = 'pending';
-  for (let i = 0; i < 20; i++) {
-    resetBadge = await worker.evaluate(
-      (tabId) => chrome.action.getBadgeText({ tabId }),
-      twitchTabId,
-    );
-    if (resetBadge === '') break;
-    await delay(100);
-  }
-  assert.equal(resetBadge, '');
+  await waitForBadge(twitchTabId, '');
   assert.equal(await fromPage(), clean);
-  let postReloadBadge = '';
-  for (let i = 0; i < 20; i++) {
-    postReloadBadge = await worker.evaluate(
-      (tabId) => chrome.action.getBadgeText({ tabId }),
-      twitchTabId,
-    );
-    if (postReloadBadge === '1') break;
-    await delay(100);
-  }
-  assert.equal(postReloadBadge, '1');
+  await waitForBadge(twitchTabId, '1');
   await badge.getByText('Blocking ads').waitFor();
   assert.equal(await badge.evaluate((node) => getComputedStyle(node).pointerEvents), 'none');
   const muted = () =>
@@ -885,16 +884,7 @@ try {
     laterReading = await readSeconds();
   }
   assert.ok(laterReading < firstReading, `countdown stayed at ${laterReading}`);
-  let hermesBadge = '';
-  for (let i = 0; i < 20; i++) {
-    hermesBadge = await worker.evaluate(
-      (tabId) => chrome.action.getBadgeText({ tabId }),
-      twitchTabId,
-    );
-    if (hermesBadge === '1') break;
-    await delay(100);
-  }
-  assert.equal(hermesBadge, '1');
+  await waitForBadge(twitchTabId, '1');
 
   // Disabling Twitch Video + Display removes Twitch scripts & DNR rules cleanly while keeping Kick and Peacock active.
   await toggle('indicator');
@@ -1031,11 +1021,10 @@ try {
     'https://files.kick.com/images/user/20/profile_image/streamer.webp',
   );
   assert.equal(kickIdleStatus.displayName, 'Streamer');
-  assert.equal(
-    await worker.evaluate((tabId) => chrome.action.getBadgeText({ tabId }), kickTabId),
-    '',
-  );
+  assert.equal(await readBadge(kickTabId), '');
 
+  await openOptions('Kick');
+  await toggle('kick-indicator');
   const kickVodFiltered = await kickPage.evaluate(async () => {
     const player = new Worker('https://player.live-video.net/amazon-ivs-worker.js');
     try {
@@ -1054,14 +1043,12 @@ try {
   });
   assert.equal(kickVodFiltered.includes('doubleclick.net'), false);
   assert.equal(kickVodFiltered.includes('clean0.ts'), true);
+  const kickNotice = kickPage.locator('[data-ta-ad-overlay="blocking"]');
+  await kickNotice.getByText('Blocking ads').waitFor();
+  await checkNoticeLook(kickNotice);
+  await toggle('kick-indicator');
 
-  let kickBadge = '';
-  for (let i = 0; i < 20; i++) {
-    kickBadge = await worker.evaluate((tabId) => chrome.action.getBadgeText({ tabId }), kickTabId);
-    if (kickBadge !== '') break;
-    await delay(100);
-  }
-  assert.ok(Number(kickBadge) >= 1);
+  await waitForBadge(kickTabId, ANY_COUNT);
   await kickPage.close();
 
   await toggle('platform-kick');
@@ -1172,18 +1159,10 @@ try {
     return tabs[0]?.id;
   });
   assert.ok(typeof peacockTabId === 'number');
-  let peacockBadge = '';
-  for (let i = 0; i < 20; i++) {
-    peacockBadge = await worker.evaluate(
-      (tabId) => chrome.action.getBadgeText({ tabId }),
-      peacockTabId,
-    );
-    if (peacockBadge !== '') break;
-    await delay(100);
-  }
-  assert.ok(Number(peacockBadge) >= 1);
+  await waitForBadge(peacockTabId, ANY_COUNT);
   await peacockPage.close();
 
+  await openOptions('Peacock');
   await toggle('platform-peacock');
   assert.deepEqual(await registrations(), [
     'bridge',
@@ -1549,13 +1528,7 @@ try {
     return tabs[0]?.id;
   });
   assert.ok(typeof ytTabId === 'number');
-  let ytBadge = '';
-  for (let i = 0; i < 20; i++) {
-    ytBadge = await worker.evaluate((tabId) => chrome.action.getBadgeText({ tabId }), ytTabId);
-    if (ytBadge !== '') break;
-    await delay(100);
-  }
-  assert.ok(Number(ytBadge) >= 1);
+  await waitForBadge(ytTabId, ANY_COUNT);
   const ytCounters = await worker.evaluate(
     (tabId) => chrome.tabs.sendMessage(tabId, { type: 'counters' }, { frameId: 0 }),
     ytTabId,
@@ -1638,6 +1611,7 @@ try {
   assert.equal(await openCreatorVideo(), false);
   await creatorPage.close();
 
+  await openOptions('YouTube');
   await toggle('platform-youtube');
   assert.deepEqual(await registrations(), [
     'bridge',
@@ -1724,25 +1698,13 @@ try {
   assert.equal(subCounters.subscribed, true);
   assert.equal(subCounters.avatar, silentAvatarUrl);
   assert.equal(subCounters.displayName, 'Silent');
-  assert.equal(
-    await worker.evaluate((tabId) => chrome.action.getBadgeText({ tabId }), subTabId),
-    '',
-  );
+  assert.equal(await readBadge(subTabId), '');
 
   // Blocking ads on another Twitch tab and switching back to the subscribed tab must NOT show a badge on the subscribed tab.
   await page.bringToFront();
   await page.reload();
   assert.equal(await fromPage(), clean);
-  let otherTabBadge = '';
-  for (let i = 0; i < 20; i++) {
-    otherTabBadge = await worker.evaluate(
-      (tabId) => chrome.action.getBadgeText({ tabId }),
-      twitchTabId,
-    );
-    if (otherTabBadge !== '') break;
-    await delay(100);
-  }
-  assert.ok(Number(otherTabBadge) >= 1);
+  await waitForBadge(twitchTabId, ANY_COUNT);
 
   await subPage.bringToFront();
   await delay(150);
@@ -1752,10 +1714,7 @@ try {
   );
   assert.equal(subStatusAfterSwitch.state, 'subscribed');
   assert.equal(subStatusAfterSwitch.blocked, 0);
-  assert.equal(
-    await worker.evaluate((tabId) => chrome.action.getBadgeText({ tabId }), subTabId),
-    '',
-  );
+  assert.equal(await readBadge(subTabId), '');
 
   // SPA navigation from an ad-blocking Twitch channel back to a subscribed channel must clear the badge
   // and drop late CSAI events from the previous channel.
@@ -1767,33 +1726,16 @@ try {
       globalThis.location.origin,
     );
   });
-  let spaClearedBadge = 'pending';
-  for (let i = 0; i < 20; i++) {
-    spaClearedBadge = await worker.evaluate(
-      (tabId) => chrome.action.getBadgeText({ tabId }),
-      twitchTabId,
-    );
-    if (spaClearedBadge === '') break;
-    await delay(100);
-  }
-  assert.equal(spaClearedBadge, '');
+  await waitForBadge(twitchTabId, '');
   await subPage.close();
 
   await page.goto('https://example.org/');
   assert.equal(await banner.isVisible(), true);
-  let clearedBadge = 'pending';
-  for (let i = 0; i < 20; i++) {
-    clearedBadge = await worker.evaluate(
-      (tabId) => chrome.action.getBadgeText({ tabId }),
-      twitchTabId,
-    );
-    if (clearedBadge === '') break;
-    await delay(100);
-  }
-  assert.equal(clearedBadge, '');
+  await waitForBadge(twitchTabId, '');
+
   assert.deepEqual(errors, []);
   console.log(
-    'Chromium passed. Zero-proxy GQL pre-roll rewrite, CSAI fetch+XHR block, toolbar badge counter, dark-black popup/overlay UI, page/worker HD backup recovery, settings and origin scope checked.',
+    'Chromium passed. Zero-proxy GQL pre-roll rewrite, CSAI fetch+XHR block, toolbar badge counter, popup/overlay UI, page/worker HD backup recovery, settings and origin scope checked.',
   );
 } finally {
   await context.close();

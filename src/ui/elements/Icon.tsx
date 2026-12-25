@@ -1,25 +1,29 @@
 import {
   Bell,
-  ChevronDown,
   ChevronLeft,
   CirclePlay,
   CircleStop,
   Clapperboard,
   Film,
   LayoutGrid,
+  Moon,
   PanelTop,
+  Power,
   Radio,
+  Sun,
 } from 'lucide-react';
 
 const icons = {
   back: ChevronLeft,
   banner: PanelTop,
-  chevron: ChevronDown,
+  dark: Moon,
   endStream: CircleStop,
   feed: LayoutGrid,
+  light: Sun,
   live: Radio,
   movies: Clapperboard,
   notice: Bell,
+  power: Power,
   video: CirclePlay,
   vod: Film,
 } as const;

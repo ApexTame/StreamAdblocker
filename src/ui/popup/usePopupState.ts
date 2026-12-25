@@ -18,6 +18,9 @@ export interface ActiveTab {
   status?: TabStatus | undefined;
 }
 
+/** Whose pages have to be loaded again before a change applies to them. */
+export type ReloadTarget = PlatformId | 'all';
+
 const EMPTY_TOTALS: PlatformTotals = { twitch: 0, kick: 0, peacock: 0, youtube: 0 };
 
 function useActiveTab(settings?: Settings) {
@@ -85,14 +88,14 @@ export function usePopupState() {
   const [settings, setSettings] = useState<Settings>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [changedPlatform, setChangedPlatform] = useState<PlatformId>();
+  const [changed, setChanged] = useState<ReloadTarget>();
   const { tab, totals } = useActiveTab(settings);
 
   useEffect(() => {
     readSettings().then(setSettings, () => setError('Could not load settings.'));
   }, []);
 
-  async function save(next: Settings, reloadTarget?: PlatformId) {
+  async function save(next: Settings, reloadTarget?: ReloadTarget) {
     if (busy) return;
     const focused = document.activeElement;
     setBusy(true);
@@ -100,7 +103,7 @@ export function usePopupState() {
     try {
       if ((await api.runtime.sendMessage(next)) !== true) throw new Error('Save failed');
       setSettings(next);
-      if (reloadTarget) setChangedPlatform(reloadTarget);
+      if (reloadTarget) setChanged(reloadTarget);
     } catch {
       setError('Could not save settings. Try again.');
     } finally {
@@ -128,7 +131,7 @@ export function usePopupState() {
     totals,
     busy,
     error,
-    changedPlatform,
+    changed,
     save,
     reload,
   };

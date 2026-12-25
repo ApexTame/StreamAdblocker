@@ -118,10 +118,7 @@ function extensionBuildPlugin(): Plugin {
   return {
     name: 'stream-adblocker-extension',
     async closeBundle() {
-      const overlayHtml = renderToStaticMarkup(
-        createElement('div', { className: 'ta-ui' }, createElement(BlockingBadge)),
-      );
-
+      const overlayHtml = renderToStaticMarkup(createElement(BlockingBadge));
       const overlayCss = compileScss('overlay.scss');
       const [workerSource, kickWorkerSource] = await Promise.all([
         bundleIife('src/platforms/Twitch/content/worker.ts', 'worker.js'),
@@ -139,6 +136,8 @@ function extensionBuildPlugin(): Plugin {
         peacockBridgeJs,
         youtubeBridgeJs,
         iconSvg,
+        font,
+        fontLicense,
         rulesJson,
         youtubeRulesJson,
         indexHtml,
@@ -163,6 +162,8 @@ function extensionBuildPlugin(): Plugin {
         bundleIife('src/platforms/Peacock/content/bridge.ts', 'peacock-bridge.js'),
         bundleIife('src/platforms/YouTube/content/bridge.ts', 'youtube-bridge.js'),
         readFile(resolve(rootDir, 'src/assets/icons/mark.svg')),
+        readFile(resolve(rootDir, 'src/assets/fonts/onest.woff2')),
+        readFile(resolve(rootDir, 'src/assets/fonts/OFL.txt')),
         readFile(resolve(rootDir, 'src/platforms/Twitch/rules.json')),
         readFile(resolve(rootDir, 'src/platforms/YouTube/rules.json')),
         readFile(resolve(distDir, 'chromium/index.html')),
@@ -183,6 +184,8 @@ function extensionBuildPlugin(): Plugin {
         'index.html': indexHtml,
         'popup.js': popupJs,
         'popup.css': popupCss,
+        'assets/onest.woff2': font,
+        'assets/OFL.txt': fontLicense,
         'stream.css': Buffer.from(compileScss('Twitch/stream.scss')),
         'display.css': Buffer.from(compileScss('Twitch/display.scss')),
         'indicator.css': Buffer.from(compileScss('Twitch/indicator.scss')),
