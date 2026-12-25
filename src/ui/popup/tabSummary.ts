@@ -19,7 +19,7 @@ export function summarizeTab(tab: SummarizedTab | undefined, on: boolean): TabSu
   if (!tab) return { text: on ? 'Works on the sites below' : 'Ads can show on the sites below' };
   const { status } = tab;
   const name = nameOf(tab);
-  if (status?.state === 'subscribed') return { text: 'Subscribed, nothing to block' };
+  if (status?.state === 'subscribed') return { text: `No ads to block on ${name}` };
   if (!on) return { text: `Ads can show on ${name}` };
   if (!status) return { text: 'Checking this tab…' };
   if (status.adPlaying) return { tone: 'alert', text: 'Ad playing' };

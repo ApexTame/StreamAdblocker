@@ -1,9 +1,14 @@
+# December 26, 2026
+
+- Fixed: The popup now clearly shows when you're subscribed to a Twitch channel.
+
 # December 25, 2026
 
 - Added: Light and dark mode that follow your browser, with a button to switch.
 - Added: Blocked ad counts next to the options for the current tab.
 - Improved: New popup with one big button to turn blocking on or off for the current channel.
 - Improved: New blue extension icon.
+- Improved: The popup shows when you’re subscribed to a Twitch channel.
 - Improved: Less work on YouTube when searching, scrolling, and opening videos.
 - Fixed: The blocked count on the extension icon no longer goes blank or shows the wrong state after turning a platform off and on.
 

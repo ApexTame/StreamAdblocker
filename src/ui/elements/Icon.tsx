@@ -10,6 +10,7 @@ import {
   PanelTop,
   Power,
   Radio,
+  Star,
   Sun,
 } from 'lucide-react';
 
@@ -24,6 +25,7 @@ const icons = {
   movies: Clapperboard,
   notice: Bell,
   power: Power,
+  subscribed: Star,
   video: CirclePlay,
   vod: Film,
 } as const;

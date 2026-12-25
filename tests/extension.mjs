@@ -1721,6 +1721,17 @@ try {
   assert.equal(subStatusAfterSwitch.blocked, 0);
   assert.equal(await readBadge(subTabId), '');
 
+  // The popup says so, and has no power button because there is nothing to turn off.
+  const subPopup = await context.newPage();
+  await subPopup.addInitScript((tabId) => {
+    chrome.tabs.query = async () => [{ id: tabId, url: 'https://www.twitch.tv/silent' }];
+  }, subTabId);
+  await subPopup.goto(popup.url());
+  await subPopup.getByRole('heading', { name: 'You’re subscribed' }).waitFor({ timeout: 5000 });
+  assert.equal(await subPopup.getByRole('status').textContent(), 'No ads to block on Silent');
+  assert.equal(await subPopup.getByRole('button', { name: 'Block ads here' }).count(), 0);
+  await subPopup.close();
+
   // The manage button counts for a channel shown by a name unlike its login, but not while the
   // page still shows the previous channel.
   const subscribedByButton = async (heading) => {

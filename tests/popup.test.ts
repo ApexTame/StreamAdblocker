@@ -134,7 +134,7 @@ test('tab status reads as one plain sentence', () => {
   assert.equal(read({ state: 'blocking' }).text, 'Blocking an ad now');
   assert.equal(read({ adPlaying: true }).tone, 'alert');
   assert.equal(read({ displayName: 'dEmo' }, false).text, 'Ads can show on DEmo');
-  assert.equal(read({ state: 'subscribed' }, false).text, 'Subscribed, nothing to block');
+  assert.equal(read({ state: 'subscribed' }, false).text, 'No ads to block on Demo');
 
   assert.equal(summarizeTab(undefined, true).text, 'Works on the sites below');
   assert.equal(summarizeTab(undefined, false).text, 'Ads can show on the sites below');

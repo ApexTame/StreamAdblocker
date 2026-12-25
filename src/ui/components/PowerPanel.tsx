@@ -14,20 +14,27 @@ interface PowerPanelProps {
 }
 
 export function PowerPanel({ tab, on, summary, busy, onToggle }: PowerPanelProps) {
+  const subscribed = tab?.status?.state === 'subscribed';
   return (
     <section className="ta-power" aria-label="Current tab">
-      <button
-        type="button"
-        className="ta-power-button"
-        aria-pressed={on}
-        aria-label={tab ? 'Block ads here' : 'Block ads on all platforms'}
-        title={on ? 'Stop blocking' : 'Start blocking'}
-        disabled={busy || !onToggle}
-        onClick={onToggle}
-      >
-        <Icon name="power" size={50} />
-      </button>
-      <h2>{on ? 'Blocking is on' : 'Blocking is off'}</h2>
+      {subscribed ? (
+        <span className="ta-power-button" data-subscribed>
+          <Icon name="subscribed" size={50} />
+        </span>
+      ) : (
+        <button
+          type="button"
+          className="ta-power-button"
+          aria-pressed={on}
+          aria-label={tab ? 'Block ads here' : 'Block ads on all platforms'}
+          title={on ? 'Stop blocking' : 'Start blocking'}
+          disabled={busy || !onToggle}
+          onClick={onToggle}
+        >
+          <Icon name="power" size={50} />
+        </button>
+      )}
+      <h2>{subscribed ? 'You’re subscribed' : on ? 'Blocking is on' : 'Blocking is off'}</h2>
       <p className="ta-power-line" data-tone={summary.tone} role="status">
         {tab && <TabPicture tab={tab} />}
         <span className="ta-truncate" title={summary.text}>

@@ -49,7 +49,7 @@ export function HomeView({
 
   const on = isBlockingHere(settings, tab);
   // Until the tab answers, the button could not tell a channel from its platform.
-  const canToggle = !tab || (tab.status !== undefined && tab.status.state !== 'subscribed');
+  const canToggle = !tab || tab.status !== undefined;
 
   return (
     <main className="ta-popup">
