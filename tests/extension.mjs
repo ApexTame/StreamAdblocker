@@ -1721,6 +1721,30 @@ try {
   assert.equal(subStatusAfterSwitch.blocked, 0);
   assert.equal(await readBadge(subTabId), '');
 
+  // The manage button counts for a channel shown by a name unlike its login, but not while the
+  // page still shows the previous channel.
+  const subscribedByButton = async (heading) => {
+    await subPage.evaluate((name) => {
+      history.pushState({}, '', '/nihongo');
+      document.body.innerHTML =
+        '<div data-a-target="channel-info-content"><h1></h1>' +
+        '<button data-a-target="manage-sub-button"></button></div>';
+      document.querySelector('h1').textContent = name;
+      globalThis.postMessage(
+        { twitchAdblockerProfile: { channel: 'nihongo', displayName: '日本語' } },
+        globalThis.location.origin,
+      );
+    }, heading);
+    await delay(100);
+    const counters = await worker.evaluate(
+      (tabId) => chrome.tabs.sendMessage(tabId, { type: 'counters' }, { frameId: 0 }),
+      subTabId,
+    );
+    return counters.subscribed;
+  };
+  assert.equal(await subscribedByButton('Silent'), false);
+  assert.equal(await subscribedByButton('日本語'), true);
+
   // SPA navigation from an ad-blocking Twitch channel back to a subscribed channel must clear the badge
   // and drop late CSAI events from the previous channel.
   await page.evaluate(() => {

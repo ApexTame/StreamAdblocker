@@ -106,7 +106,8 @@ function detectDomSubscribed(channel?: string): boolean {
       .querySelector('[data-a-target="channel-info-content"] h1, .channel-info-content h1')
       ?.textContent?.trim()
       .toLowerCase();
-    if (!heading || heading === channel) {
+    const displayName = gqlProfiles.get(channel)?.displayName?.toLowerCase();
+    if (!heading || heading === channel || heading === displayName) {
       addBounded(subscribedChannels, channel, 128, stats.channel);
       stats.state = 'ready';
       stats.source = undefined;
