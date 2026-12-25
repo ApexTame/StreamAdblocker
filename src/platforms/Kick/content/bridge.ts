@@ -126,7 +126,7 @@ window.addEventListener('message', (event) => {
   const adEvent = event.data.kickAdblockerAdBlocked as { kind?: unknown } | undefined;
   if (adEvent && (adEvent.kind === 'endStream' || adEvent.kind === 'banners')) {
     syncChannel();
-    tracker.count();
+    tracker.count(adEvent.kind);
     return;
   }
 

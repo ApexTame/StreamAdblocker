@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { PLATFORMS } from '../src/shared/platforms.ts';
 import { parseSettings } from '../src/shared/settings.ts';
-import type { TabStatus } from '../src/shared/types.ts';
+import { readAdCounts, type TabStatus } from '../src/shared/types.ts';
 import {
   allowListKey,
   isChannelAllowed,
@@ -68,6 +68,7 @@ test('the big button turns blocking off and on for what the tab shows', () => {
     state: 'ready',
     adPlaying: false,
     blocked: 0,
+    kinds: {},
     backups: 0,
     totalBlocked: 0,
     creatorId,
@@ -119,6 +120,7 @@ test('tab status reads as one plain sentence', () => {
           state: 'ready',
           adPlaying: false,
           blocked: 0,
+          kinds: {},
           backups: 0,
           totalBlocked: 0,
           ...patch,
@@ -139,4 +141,10 @@ test('tab status reads as one plain sentence', () => {
   const home = { platform: 'peacock', channel: undefined } as const;
   assert.equal(summarizeTab(home, true).text, 'Checking this tab…');
   assert.equal(summarizeTab(home, false).text, 'Ads can show on Peacock');
+});
+
+test('counts from a page only keep known kinds and whole numbers', () => {
+  const counts = { video: 3, live: 0, vod: -1, endStream: 1.5, banners: '2', other: 4 };
+  assert.deepEqual(readAdCounts(counts), { video: 3 });
+  for (const value of [undefined, null, 'video', 7]) assert.deepEqual(readAdCounts(value), {});
 });

@@ -1,6 +1,6 @@
 import { api } from './api.ts';
 import { readSettings, type Settings } from './settings.ts';
-import type { Activity, BlockSource } from './types.ts';
+import { isAdKind, type Activity, type AdCounts, type AdKind, type BlockSource } from './types.ts';
 
 export interface BadgeReport {
   blocked: number;
@@ -37,6 +37,7 @@ export interface TabStats {
   state: 'ready' | 'blocking';
   source: BlockSource | undefined;
   blocked: number;
+  kinds: AdCounts;
 }
 
 const BLOCKING_IDLE_MS = 6_000;
@@ -49,7 +50,7 @@ export function createTabTracker(
   current: () => TabStats;
   sync: () => string | undefined;
   report: () => void;
-  count: () => void;
+  count: (kind?: AdKind) => void;
   record: (activity: Activity) => void;
 } {
   const fresh = (channel?: string): TabStats => ({
@@ -57,6 +58,7 @@ export function createTabTracker(
     state: 'ready',
     source: undefined,
     blocked: 0,
+    kinds: {},
   });
   let stats = fresh(readChannel());
   let idleTimer: number | undefined;
@@ -69,8 +71,9 @@ export function createTabTracker(
     report(stats, 0);
   }
 
-  function count(): void {
+  function count(kind?: AdKind): void {
     stats.blocked += 1;
+    if (kind) stats.kinds[kind] = (stats.kinds[kind] ?? 0) + 1;
     report(stats, 1);
   }
 
@@ -94,7 +97,7 @@ export function createTabTracker(
       }
       stats.state = 'blocking';
       stats.source = activity.source;
-      count();
+      count(isAdKind(activity.source) ? activity.source : undefined);
       window.clearTimeout(idleTimer);
       idleTimer = window.setTimeout(settle, BLOCKING_IDLE_MS);
     },

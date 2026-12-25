@@ -1,5 +1,6 @@
 import type { PlatformId } from '../../shared/platforms.ts';
 import type { Settings } from '../../shared/settings.ts';
+import type { AdKind } from '../../shared/types.ts';
 import type { IconName } from '../elements/Icon.tsx';
 
 export interface PlatformOption {
@@ -7,6 +8,8 @@ export interface PlatformOption {
   icon: IconName;
   label: string;
   checked: boolean;
+  /** What the switch blocks, as far as the page counts it. */
+  kind?: AdKind;
   disabled?: boolean;
   /** The in-player notice applies to open tabs without a reload. */
   notice?: boolean;
@@ -19,6 +22,7 @@ function twitchOptions(settings: Settings): PlatformOption[] {
       id: 'stream',
       icon: 'video',
       label: 'Video ads',
+      kind: 'video',
       checked: settings.stream,
       set: (stream) => ({ ...settings, stream }),
     },
@@ -48,6 +52,7 @@ function kickOptions(settings: Settings): PlatformOption[] {
       id: 'kick-live',
       icon: 'live',
       label: 'Live ads',
+      kind: 'live',
       checked: kick.live,
       set: (live) => ({ ...settings, kick: { ...kick, live } }),
     },
@@ -55,6 +60,7 @@ function kickOptions(settings: Settings): PlatformOption[] {
       id: 'kick-vod',
       icon: 'vod',
       label: 'VOD ads',
+      kind: 'vod',
       checked: kick.vod,
       set: (vod) => ({ ...settings, kick: { ...kick, vod } }),
     },
@@ -62,6 +68,7 @@ function kickOptions(settings: Settings): PlatformOption[] {
       id: 'kick-end-stream',
       icon: 'endStream',
       label: 'End-of-stream ads',
+      kind: 'endStream',
       checked: kick.endStream,
       set: (endStream) => ({ ...settings, kick: { ...kick, endStream } }),
     },
@@ -69,6 +76,7 @@ function kickOptions(settings: Settings): PlatformOption[] {
       id: 'kick-banners',
       icon: 'banner',
       label: 'Banners',
+      kind: 'banners',
       checked: kick.banners,
       set: (banners) => ({ ...settings, kick: { ...kick, banners } }),
     },
@@ -91,6 +99,7 @@ function peacockOptions(settings: Settings): PlatformOption[] {
       id: 'peacock-vod',
       icon: 'movies',
       label: 'Shows & movies',
+      kind: 'vod',
       checked: peacock.vod,
       set: (vod) => ({ ...settings, peacock: { ...peacock, vod } }),
     },
@@ -98,6 +107,7 @@ function peacockOptions(settings: Settings): PlatformOption[] {
       id: 'peacock-live',
       icon: 'live',
       label: 'Live & sports',
+      kind: 'live',
       checked: peacock.live,
       set: (live) => ({ ...settings, peacock: { ...peacock, live } }),
     },
@@ -111,6 +121,7 @@ function youtubeOptions(settings: Settings): PlatformOption[] {
       id: 'youtube-video',
       icon: 'video',
       label: 'Videos & Shorts',
+      kind: 'video',
       checked: youtube.video,
       set: (video) => ({ ...settings, youtube: { ...youtube, video } }),
     },
@@ -118,6 +129,7 @@ function youtubeOptions(settings: Settings): PlatformOption[] {
       id: 'youtube-banners',
       icon: 'feed',
       label: 'Feed & page ads',
+      kind: 'banners',
       checked: youtube.banners,
       set: (banners) => ({ ...settings, youtube: { ...youtube, banners } }),
     },

@@ -10,6 +10,13 @@ export type BlockSource =
   | 'banners'
   | 'video';
 
+const AD_KINDS = ['video', 'live', 'vod', 'endStream', 'banners'] as const;
+
+/** What a switch in the popup blocks. */
+export type AdKind = (typeof AD_KINDS)[number];
+
+export type AdCounts = Partial<Record<AdKind, number>>;
+
 export type ProtectionState = 'off' | 'ready' | 'blocking' | 'whitelisted' | 'subscribed';
 
 export interface Activity {
@@ -30,6 +37,8 @@ export interface TabStatus {
   source?: BlockSource | undefined;
   adPlaying: boolean;
   blocked: number;
+  /** How much of it each switch blocked. */
+  kinds: AdCounts;
   backups: number;
   totalBlocked: number;
   /** YouTube creator behind the current video, used by the allow list. */
@@ -50,6 +59,19 @@ const sources = new Set<string>([
   'banners',
   'video',
 ]);
+
+export function isAdKind(value: unknown): value is AdKind {
+  return AD_KINDS.some((kind) => kind === value);
+}
+
+export function readAdCounts(value: unknown): AdCounts {
+  if (typeof value !== 'object' || value === null) return {};
+  return Object.fromEntries(
+    Object.entries(value).filter(
+      ([kind, count]) => isAdKind(kind) && Number.isSafeInteger(count) && count > 0,
+    ),
+  );
+}
 
 export function isActivity(value: unknown): value is Activity {
   if (typeof value !== 'object' || value === null) return false;

@@ -518,6 +518,7 @@ try {
   );
   assert.equal(counters.avatar, avatarUrl);
   assert.equal(counters.displayName, 'demo');
+  assert.deepEqual(counters.kinds, { video: 3 });
 
   // Badge stays hidden by default so viewing is completely unobstructed.
   const badge = page.locator('[data-ta-ad-overlay="blocking"]');
@@ -1049,6 +1050,11 @@ try {
   await toggle('kick-indicator');
 
   await waitForBadge(kickTabId, ANY_COUNT);
+  const kickStatus = await popup.evaluate(
+    (tabId) => chrome.runtime.sendMessage({ type: 'status', tabId }),
+    kickTabId,
+  );
+  assert.ok(kickStatus.kinds.vod >= 1);
   await kickPage.close();
 
   await toggle('platform-kick');

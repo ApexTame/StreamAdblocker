@@ -1,5 +1,6 @@
 import { formatStatCount } from '../../shared/format.ts';
 import type { PlatformInfo } from '../../shared/platforms.ts';
+import type { AdCounts } from '../../shared/types.ts';
 import { Icon } from '../elements/Icon.tsx';
 import { Switch } from '../elements/Switch.tsx';
 import type { PlatformOption } from '../popup/options.ts';
@@ -8,6 +9,8 @@ interface PlatformOptionsProps {
   platform: PlatformInfo;
   enabled: boolean;
   blocked: number;
+  /** What each switch blocked on the current tab. */
+  counts?: AdCounts | undefined;
   options: PlatformOption[];
   busy: boolean;
   onToggle: (enabled: boolean) => void;
@@ -18,6 +21,7 @@ export function PlatformOptions({
   platform,
   enabled,
   blocked,
+  counts = {},
   options,
   busy,
   onToggle,
@@ -41,10 +45,16 @@ export function PlatformOptions({
 
       {options.map((option) => {
         const disabled = !enabled || option.disabled === true;
+        const count = (option.checked && option.kind && counts[option.kind]) || 0;
         return (
           <label key={option.id} className="ta-option" data-disabled={disabled}>
             <Icon name={option.icon} size={18} />
             <span>{option.label}</span>
+            {count > 0 && (
+              <span className="ta-option-count" title="Blocked on this tab">
+                {formatStatCount(count)}
+              </span>
+            )}
             <Switch
               id={option.id}
               checked={option.checked}

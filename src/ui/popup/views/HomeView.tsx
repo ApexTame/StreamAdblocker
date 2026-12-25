@@ -78,6 +78,7 @@ export function HomeView({
         platform={getPlatformInfo(selected)}
         enabled={settings.platforms[selected]}
         blocked={totals[selected]}
+        counts={on && tab?.platform === selected ? tab.status?.kinds : undefined}
         options={platformOptions(settings, selected)}
         busy={busy}
         onToggle={(enabled) => onSave(setPlatformEnabled(settings, selected, enabled), selected)}

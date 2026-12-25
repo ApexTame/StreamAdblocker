@@ -318,12 +318,13 @@ api.runtime.onMessage.addListener((message, sender, reply) => {
   const adPlaying = Boolean(
     !subscribed && countdown?.textContent?.trim() && countdown.getClientRects().length,
   );
+  const counters = { ...stats, kinds: { video: stats.blocked }, adPlaying, subscribed };
   const profile = readChannelProfile(channel);
   if (channel && !profile.avatar) {
     void fetchProfile(channel).then(() => {
-      reply({ ...stats, adPlaying, subscribed, ...readChannelProfile(channel) });
+      reply({ ...counters, ...readChannelProfile(channel) });
     });
     return true;
   }
-  reply({ ...stats, adPlaying, subscribed, ...profile });
+  reply({ ...counters, ...profile });
 });
