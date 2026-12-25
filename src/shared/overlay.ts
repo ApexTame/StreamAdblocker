@@ -32,10 +32,7 @@ function mountOverlay(player: HTMLElement) {
   const time = shadow.querySelector('time');
   const repositioned = getComputedStyle(player).position === 'static';
   const previousPosition = player.style.position;
-  if (repositioned) {
-    player.dataset.twitchAdPosition = '';
-    player.style.position = 'relative';
-  }
+  if (repositioned) player.style.position = 'relative';
   player.append(host);
 
   return {
@@ -49,10 +46,7 @@ function mountOverlay(player: HTMLElement) {
     },
     remove() {
       host.remove();
-      if (repositioned) {
-        delete player.dataset.twitchAdPosition;
-        player.style.position = previousPosition;
-      }
+      if (repositioned) player.style.position = previousPosition;
     },
   };
 }
@@ -88,7 +82,6 @@ interface AdShieldOptions {
   currentId?: () => string | undefined;
   fallbackId?: string;
   ttlMs?: number;
-  readCssEnabled?: boolean;
 }
 
 const OVERLAY_TICK_MS = 1_000;
@@ -100,20 +93,11 @@ export function createAdShield({
   currentId,
   fallbackId,
   ttlMs = 6_000,
-  readCssEnabled = false,
 }: AdShieldOptions = {}): AdShield {
-  let enabled: boolean | undefined = readCssEnabled ? undefined : false;
+  let enabled = false;
   let activity: { id: string; start: number; end: number | undefined; expires: number } | undefined;
   let overlay: ReturnType<typeof mountOverlay> | undefined;
   let timer: number | undefined;
-
-  function isEnabled(): boolean {
-    if (enabled !== undefined) return enabled;
-    if (!readCssEnabled || !document.documentElement) return false;
-    return (
-      getComputedStyle(document.documentElement).getPropertyValue('--ta-show-badge').trim() === '1'
-    );
-  }
 
   function hideOverlay() {
     window.clearInterval(timer);
@@ -139,7 +123,7 @@ export function createAdShield({
       clear();
       return;
     }
-    if (!isEnabled()) {
+    if (!enabled) {
       hideOverlay();
       return;
     }
@@ -201,7 +185,7 @@ export function createAdShield({
         end,
         expires: now + ttlMs,
       };
-      if (isEnabled()) {
+      if (enabled) {
         if (timer === undefined) timer = window.setInterval(tick, OVERLAY_TICK_MS);
         sync(false);
       }

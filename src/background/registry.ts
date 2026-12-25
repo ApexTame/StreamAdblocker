@@ -31,19 +31,40 @@ export const PLATFORM_REGISTRY: Record<PlatformId, PlatformHandler> = {
       (includeDisplay ? settings.stream || settings.display : settings.stream),
     isWhitelisted: (settings, channel) => Boolean(channel && settings.whitelist.includes(channel)),
     scripts(settings) {
-      const stream = settings.platforms.twitch && settings.stream;
-      const display = settings.platforms.twitch && settings.display;
-      return (['bridge', 'stream', 'display', 'indicator'] as const).map((id) => ({
-        enabled: id === 'display' ? display : stream && (id !== 'indicator' || settings.indicator),
-        definition: {
-          id,
-          matches: ['https://*.twitch.tv/*'],
-          allFrames: true,
-          runAt: 'document_start',
-          ...(id === 'bridge' ? { js: ['bridge.js'] } : { css: [`${id}.css`] }),
-          ...(id === 'stream' ? { js: ['page.js'], world: 'MAIN' as const } : {}),
+      const enabled = settings.platforms.twitch && settings.stream;
+      return [
+        {
+          enabled,
+          definition: {
+            id: 'bridge',
+            matches: ['https://*.twitch.tv/*'],
+            allFrames: true,
+            runAt: 'document_start',
+            js: ['bridge.js'],
+          },
         },
-      }));
+        {
+          enabled,
+          definition: {
+            id: 'stream',
+            matches: ['https://*.twitch.tv/*'],
+            allFrames: true,
+            runAt: 'document_start',
+            js: ['page.js'],
+            world: 'MAIN',
+          },
+        },
+        {
+          enabled: settings.platforms.twitch && settings.display,
+          definition: {
+            id: 'display',
+            matches: ['https://*.twitch.tv/*'],
+            allFrames: true,
+            runAt: 'document_start',
+            css: ['display.css'],
+          },
+        },
+      ];
     },
   },
   kick: {

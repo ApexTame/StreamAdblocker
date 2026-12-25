@@ -7,8 +7,6 @@ const icons = {
   24: 'icons/24.png',
   32: 'icons/32.png',
   48: 'icons/48.png',
-  64: 'icons/64.png',
-  96: 'icons/96.png',
   128: 'icons/128.png',
 };
 

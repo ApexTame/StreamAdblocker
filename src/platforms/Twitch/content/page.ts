@@ -45,7 +45,6 @@ function installTwitchPage(): void {
   const shield = createAdShield({
     currentId: () => channelFromUrl(location.href),
     ttlMs: 12_000,
-    readCssEnabled: true,
   });
 
   let whitelist = new Set<string>();

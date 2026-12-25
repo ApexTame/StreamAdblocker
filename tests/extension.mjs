@@ -679,7 +679,6 @@ try {
   assert.deepEqual(await registrations(), [
     'bridge',
     'display',
-    'indicator',
     'kick-bridge',
     'kick-page',
     'peacock-bridge',
