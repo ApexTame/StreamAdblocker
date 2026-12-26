@@ -1837,7 +1837,17 @@ try {
     );
     video.srcObject = canvas.captureStream();
     void video.play();
-    globalThis.drawFrame = draw;
+    // videoHeight changes before its resize event, so drawing again too soon would skip a height.
+    globalThis.playHeight = (height) =>
+      new Promise((resolve) => {
+        const listener = () => {
+          if (video.videoHeight !== height) return;
+          video.removeEventListener('resize', listener);
+          resolve();
+        };
+        video.addEventListener('resize', listener);
+        draw(height);
+      });
     globalThis.activity = (state, quality) => {
       globalThis.dispatchEvent(
         new MessageEvent('message', {
@@ -1848,19 +1858,13 @@ try {
       );
     };
   });
-  const waitForHeight = (height) =>
-    page.waitForFunction(
-      (expected) => document.querySelector('video[muted]').videoHeight === expected,
-      height,
-    );
-  await waitForHeight(1080);
+  await page.waitForFunction(() => document.querySelector('video[muted]').videoHeight === 1080);
   await evaluate(page, () => {
     globalThis.activity('blocking', '480p');
     document.querySelector('video[muted]').dispatchEvent(new Event('waiting'));
   });
   for (const height of [720, 480, 1080]) {
-    await evaluate(page, (next) => globalThis.drawFrame(next), height);
-    await waitForHeight(height);
+    await evaluate(page, (next) => globalThis.playHeight(next), height);
     await evaluate(page, () => globalThis.activity('blocking', 'HD'));
   }
   const phases = await evaluate(page, () => {
