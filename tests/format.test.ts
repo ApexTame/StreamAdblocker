@@ -59,6 +59,7 @@ test('parseSettings preserves legacy storage and validates multi-platform flags'
         banners: true,
         whitelist: [],
       },
+      pausedUntil: { twitch: 0, kick: 0, peacock: 0, youtube: 0 },
     },
   );
   assert.deepEqual(
@@ -110,6 +111,7 @@ test('parseSettings preserves legacy storage and validates multi-platform flags'
         banners: false,
         whitelist: [],
       },
+      pausedUntil: { twitch: 0, kick: 0, peacock: 0, youtube: 0 },
     },
   );
   assert.equal(

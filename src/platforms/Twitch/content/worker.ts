@@ -28,6 +28,7 @@ if (!workerScope[workerGuard]) {
     });
 
   let whitelist = new Set<string>();
+  let paused = false;
   let gqlHeaders: GqlHeaders = {};
 
   globalThis.addEventListener(
@@ -36,6 +37,7 @@ if (!workerScope[workerGuard]) {
       const state = (event as MessageEvent).data?.twitchAdblockerState;
       if (!state || typeof state !== 'object') return;
       event.stopImmediatePropagation();
+      if (typeof state.paused === 'boolean') paused = state.paused;
       if (Array.isArray(state.whitelist)) {
         whitelist = new Set(
           state.whitelist.filter((item: unknown): item is string => typeof item === 'string'),
@@ -51,7 +53,8 @@ if (!workerScope[workerGuard]) {
   const nativeFetch = globalThis.fetch.bind(globalThis);
 
   globalThis.fetch = filterPlaylists(nativeFetch, {
-    isWhitelisted: (channel) => whitelist.has(channel),
+    isWhitelisted: (channel) => paused || whitelist.has(channel),
+    isPaused: () => paused,
     getGqlHeaders: () => gqlHeaders,
     gqlTransport: async (body, headers, signal) => {
       if (signal?.aborted) return undefined;

@@ -2,6 +2,7 @@ import { extractKickChannelProfile, fetchKickChannel } from '../api/Kick/channel
 import { cleanYouTubeTabTitle, fetchYouTubeOembedProfile } from '../api/YouTube/profile.ts';
 import { api } from '../shared/api.ts';
 import { setBounded } from '../shared/bounded.ts';
+import { parsePausedUntil } from '../shared/pause.ts';
 import type { PlatformId } from '../shared/platforms.ts';
 import {
   parseSettings,
@@ -17,6 +18,10 @@ import { clearTabBadge, updateTabBadge } from './badge.ts';
 import { PLATFORM_HANDLERS, PLATFORM_REGISTRY, type PlatformHandler } from './registry.ts';
 import { setTabRequestsAllowed } from './tabRules.ts';
 
+function isSitePaused(settings: Settings, platform: PlatformId): boolean {
+  return parsePausedUntil(settings.pausedUntil[platform]) > 0;
+}
+
 function resolveProtectionState(
   platform: PlatformId,
   settings: Settings,
@@ -29,6 +34,7 @@ function resolveProtectionState(
   if (!handler.isActive(settings, includeDisplay)) return 'off';
   if (subscribed && platform === 'twitch') return 'subscribed';
   if (handler.isWhitelisted(settings, channel)) return 'whitelisted';
+  if (isSitePaused(settings, platform)) return 'paused';
   return blocking ? 'blocking' : 'ready';
 }
 
@@ -376,9 +382,10 @@ api.runtime.onMessage.addListener((message, sender, reply) => {
     const channel = channelFromUrl(platform, url);
     const gen = bumpBadgeGen(tabId);
     rememberTabCount(tabId, channel, message);
-    void setTabRequestsAllowed(tabId, message.allowRequests === true).catch(() => {});
     if (!subscribed) addTotalBlocked(platform, delta);
     void getSettingsCached().then((settings) => {
+      const allowed = isSitePaused(settings, platform) || message.allowRequests === true;
+      void setTabRequestsAllowed(tabId, allowed).catch(() => {});
       if (tabBadgeGen.get(tabId) !== gen) return;
       const effectiveState = resolveProtectionState(
         platform,

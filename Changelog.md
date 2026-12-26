@@ -1,5 +1,6 @@
 # December 26, 2026
 
+- Added: Pause blocking on any site for 5 to 30 minutes, or until you turn it back on.
 - Fixed: YouTube videos no longer stay muted when blocking is turned off during an ad.
 - Fixed: The popup now clearly shows when you're subscribed to a Twitch channel.
 

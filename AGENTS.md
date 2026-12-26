@@ -24,7 +24,7 @@ Find the root cause, make the smallest correct change, and remove complexity tha
 - **Browsers:** Chromium/Helium 120+ and Firefox 142+.
 - **Surfaces:** Live channels, VODs, embedded players (`player.twitch.tv`), popout/moderator views, and non-Twitch pages (must remain untouched).
 - **Lifecycle:** Initial channel load (pre-roll rewrite), consecutive mid-rolls with short clean gaps, SPA channel navigation, reload, disable/re-enable, and whitelisting.
-- **State:** Default and saved settings, per-tab toolbar badge counts, persistent `totalBlocked`, and optional in-player notice (`Adblocker notification` off by default).
+- **State:** Default and saved settings, per-tab toolbar badge counts, site pauses that end by themselves or stay until resumed, persistent `totalBlocked`, and optional in-player notice (`Adblocker notification` off by default).
 
 Exercise the applicable cases and state clearly what was tested with controlled fixtures vs. live streams.
 

@@ -54,24 +54,29 @@ function currentCreator(): string | undefined {
   return channel ? knownCreators.get(channel) : undefined;
 }
 
-const settingsWatcher = createSettingsWatcher((settings) => {
-  tracker.sync();
-  const active = settings.platforms.youtube;
-  const creatorId = currentCreator();
-  const wasAllowed = creatorId !== undefined && allowedCreators.includes(creatorId);
-  allowedCreators = settings.youtube.whitelist;
-  if (creatorId && allowedCreators.includes(creatorId) !== wasAllowed) tracker.report();
-  window.postMessage(
-    {
-      youtubeAdblockerSettings: {
-        video: active && settings.youtube.video,
-        banners: active && settings.youtube.banners,
-        whitelist: settings.youtube.whitelist,
+const settingsWatcher = createSettingsWatcher(
+  'youtube',
+  (settings, paused) => {
+    tracker.sync();
+    const active = settings.platforms.youtube;
+    const creatorId = currentCreator();
+    const wasAllowed = creatorId !== undefined && allowedCreators.includes(creatorId);
+    allowedCreators = settings.youtube.whitelist;
+    if (creatorId && allowedCreators.includes(creatorId) !== wasAllowed) tracker.report();
+    window.postMessage(
+      {
+        youtubeAdblockerSettings: {
+          paused,
+          video: active && settings.youtube.video,
+          banners: active && settings.youtube.banners,
+          whitelist: settings.youtube.whitelist,
+        },
       },
-    },
-    location.origin,
-  );
-});
+      location.origin,
+    );
+  },
+  tracker.report,
+);
 
 watchNavigation(tracker.sync, tracker.report);
 document.addEventListener('yt-navigate-finish', tracker.sync);

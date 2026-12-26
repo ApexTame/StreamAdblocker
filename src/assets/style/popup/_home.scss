@@ -23,8 +23,8 @@
   &-button {
     display: grid;
     place-items: center;
-    width: 116px;
-    height: 116px;
+    width: 104px;
+    height: 104px;
     border-radius: 50%;
     background: var(--ta-idle);
     color: #fff;
@@ -170,6 +170,18 @@
     + .ta-switch {
       margin-left: 0;
     }
+  }
+}
+
+.ta-pause {
+  cursor: default;
+
+  &:not([data-disabled='true']):hover {
+    background: none;
+  }
+
+  > .ta-select {
+    margin-left: auto;
   }
 }
 

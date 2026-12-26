@@ -74,23 +74,28 @@ function syncChannel(): string | undefined {
   return channel;
 }
 
-const settingsWatcher = createSettingsWatcher((settings) => {
-  syncChannel();
-  const active = settings.platforms.kick;
-  window.postMessage(
-    {
-      kickAdblockerSettings: {
-        live: active && settings.kick.live,
-        vod: active && settings.kick.vod,
-        endStream: active && settings.kick.endStream,
-        banners: active && settings.kick.banners,
-        indicator: active && settings.kick.indicator,
-        whitelist: settings.kick.whitelist,
+const settingsWatcher = createSettingsWatcher(
+  'kick',
+  (settings, paused) => {
+    syncChannel();
+    const active = settings.platforms.kick;
+    window.postMessage(
+      {
+        kickAdblockerSettings: {
+          paused,
+          live: active && settings.kick.live,
+          vod: active && settings.kick.vod,
+          endStream: active && settings.kick.endStream,
+          banners: active && settings.kick.banners,
+          indicator: active && settings.kick.indicator,
+          whitelist: settings.kick.whitelist,
+        },
       },
-    },
-    location.origin,
-  );
-});
+      location.origin,
+    );
+  },
+  tracker.report,
+);
 
 watchNavigation(syncChannel, tracker.report);
 

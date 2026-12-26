@@ -1,5 +1,6 @@
 import { extractYouTubePlayerProfile } from '../../../api/YouTube/profile.ts';
 import { setBounded } from '../../../shared/bounded.ts';
+import { readPauseHint } from '../../../shared/pause.ts';
 import type { Activity } from '../../../shared/types.ts';
 import { isYouTubeCreatorId, youtubeIdFromUrl } from '../channel.ts';
 import { installYouTubeInitialDataHook } from '../playback/initialDataHook.ts';
@@ -18,6 +19,11 @@ const CONFIG_CACHE_KEY = 'ta_youtube_settings_cache';
 const DEFAULT_CONFIG: YouTubeRuntimeConfig = {
   video: true,
   banners: true,
+};
+
+const PAUSED_CONFIG: YouTubeRuntimeConfig = {
+  video: false,
+  banners: false,
 };
 
 function readCachedConfig(): YouTubeRuntimeConfig {
@@ -45,6 +51,7 @@ function writeCachedConfig(config: YouTubeRuntimeConfig): void {
 function installYouTubePage(): void {
   const state = {
     config: readCachedConfig(),
+    paused: readPauseHint() > 0,
     recoveryMode: undefined as YouTubeRecoveryMode | undefined,
     initialAdVideoId: undefined as string | undefined,
     allowedCreators: new Set<string>(),
@@ -81,7 +88,7 @@ function installYouTubePage(): void {
   }
 
   const hookContext: YouTubeHookContext = {
-    getConfig: () => state.config,
+    getConfig: () => (state.paused ? PAUSED_CONFIG : state.config),
     allowsAds: (payload) => {
       if (state.allowedCreators.size === 0) return false;
       const profile = extractYouTubePlayerProfile(payload);
@@ -116,7 +123,11 @@ function installYouTubePage(): void {
 
   function applyIncomingSettings(raw: unknown): void {
     if (typeof raw !== 'object' || raw === null) return;
-    const next = raw as Partial<YouTubeRuntimeConfig> & { whitelist?: unknown };
+    const next = raw as Partial<YouTubeRuntimeConfig> & {
+      whitelist?: unknown;
+      paused?: unknown;
+    };
+    state.paused = next.paused === true;
     if (Array.isArray(next.whitelist)) {
       const allowed = new Set(next.whitelist.filter(isYouTubeCreatorId));
       // Allowing a creator mid-video applies from the next load instead of restarting it.
@@ -130,7 +141,7 @@ function installYouTubePage(): void {
       video: typeof next.video === 'boolean' ? next.video : state.config.video,
       banners: typeof next.banners === 'boolean' ? next.banners : state.config.banners,
     };
-    if (!state.config.video) state.recoveryMode = undefined;
+    if (state.paused || !state.config.video) state.recoveryMode = undefined;
     writeCachedConfig(state.config);
   }
 

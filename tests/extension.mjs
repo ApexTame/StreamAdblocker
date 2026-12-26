@@ -1617,6 +1617,185 @@ try {
   assert.equal(await openCreatorVideo(), false);
   await creatorPage.close();
 
+  // A pause lets ads through in every tab of one site, and every way out of it blocks them again.
+  const openPopupFor = async (tabId, url) => {
+    const opened = await context.newPage();
+    opened.on('pageerror', (error) => errors.push(error.message));
+    opened.setDefaultTimeout(5000);
+    await opened.setViewportSize({ width: 340, height: 600 });
+    await opened.addInitScript((tab) => (chrome.tabs.query = async () => [tab]), {
+      id: tabId,
+      url,
+    });
+    await opened.goto(popup.url());
+    return opened;
+  };
+  const pauseSite = (site, until) =>
+    popup.evaluate(
+      async (pausedUntil) => {
+        const stored = await chrome.storage.local.get(null);
+        return chrome.runtime.sendMessage({ ...stored, pausedUntil });
+      },
+      { [site]: until },
+    );
+  const csaiAnswered = () =>
+    page.evaluate(() =>
+      fetch('https://edge.ads.twitch.tv/v1/ad').then(
+        () => true,
+        () => false,
+      ),
+    );
+  await page.reload();
+  assert.equal(await fromPage(), clean);
+  await waitForBadge(twitchTabId, ANY_COUNT);
+  const otherPage = await context.newPage();
+  await otherPage.goto('https://www.twitch.tv/demo');
+
+  const pausePopup = await openPopupFor(twitchTabId, 'https://www.twitch.tv/demo');
+  const pauseBox = pausePopup.getByRole('combobox', { name: 'Pause Twitch' });
+  const choosePause = async (name) => {
+    await pauseBox.click();
+    await pausePopup.getByRole('option', { name }).click();
+    assert.equal(await pausePopup.getByRole('listbox').count(), 0);
+  };
+  // Escape and clicks elsewhere only close the list.
+  await pausePopup.waitForSelector('.ta-select button:enabled');
+  await pauseBox.press('ArrowDown');
+  await pausePopup.getByRole('option', { name: 'Off', selected: true }).waitFor();
+  await pauseBox.press('Escape');
+  assert.equal(await pauseBox.getAttribute('aria-expanded'), 'false');
+  await pauseBox.click();
+  await pausePopup.getByRole('heading', { name: 'Blocking is on' }).click();
+  assert.equal(await pauseBox.getAttribute('aria-expanded'), 'false');
+  assert.equal(await pauseBox.textContent(), 'Off');
+  // The keyboard alone is enough, and focus stays on the box.
+  await pauseBox.press('Enter');
+  for (let press = 0; press < 4; press += 1) await pauseBox.press('ArrowDown');
+  await pauseBox.press('Enter');
+  await pausePopup.getByRole('heading', { name: 'Blocking is paused' }).waitFor();
+  await pausePopup.getByText('Resumes in 30 min').waitFor();
+  await pausePopup.waitForFunction(() => document.activeElement?.role === 'combobox');
+  assert.equal(await pauseBox.textContent(), '30 min left');
+  await pausePopup.getByText('Reload Twitch to apply').waitFor();
+  assert.ok(await pausePopup.evaluate(() => document.documentElement.scrollHeight <= 600));
+
+  await banner.waitFor();
+  await waitForBadge(twitchTabId, '');
+  assert.equal(await tabState(twitchTabId), 'paused');
+  assert.ok((await requestAllowedTabs()).includes(twitchTabId));
+  assert.equal(await fromPage(), nativeMedia);
+  assert.equal(await fromWorker(true), nativeMedia);
+  assert.equal(await csaiAnswered(), false);
+  const otherBanner = otherPage.getByText('Banner');
+  await otherBanner.waitFor();
+
+  await page.reload();
+  assert.equal(await banner.isVisible(), true);
+  assert.equal(await fromPage(), nativeMedia);
+
+  await pausePopup.getByRole('button', { name: 'Block ads here' }).click();
+  await pausePopup.getByRole('heading', { name: 'Blocking is on' }).waitFor();
+  await banner.waitFor({ state: 'hidden' });
+  await otherBanner.waitFor({ state: 'hidden' });
+  assert.equal(await fromPage(), clean);
+  assert.equal(await fromWorker(true), clean);
+  assert.equal(await csaiAnswered(), true);
+  await waitForBadge(twitchTabId, ANY_COUNT);
+  assert.deepEqual(await requestAllowedTabs(), []);
+
+  await choosePause('20 minutes');
+  await pausePopup.getByText('Resumes in 20 min').waitFor();
+  await choosePause('Off');
+  await pausePopup.getByRole('heading', { name: 'Blocking is on' }).waitFor();
+  await choosePause('Until I turn it back on');
+  await pausePopup.getByText('Until you turn it back on').waitFor();
+  await banner.waitFor();
+  await otherBanner.waitFor();
+  await page.reload();
+  await banner.waitFor();
+  await pausePopup.reload();
+  await pausePopup.getByRole('heading', { name: 'Blocking is paused' }).waitFor();
+  await otherPage.close();
+  await choosePause('Off');
+  await banner.waitFor({ state: 'hidden' });
+
+  // Any other site can be paused from here too.
+  await pausePopup.getByRole('button', { name: 'Kick', exact: true }).click();
+  const kickPauseBox = pausePopup.getByRole('combobox', { name: 'Pause Kick' });
+  await kickPauseBox.click();
+  await pausePopup.getByRole('option', { name: '10 minutes' }).click();
+  await pausePopup.waitForFunction(
+    () => document.querySelector('.ta-select button').textContent === '10 min left',
+  );
+  assert.equal(await pausePopup.getByRole('heading', { name: 'Blocking is on' }).count(), 1);
+  assert.equal(await banner.isVisible(), false);
+  const pausedKick = await context.newPage();
+  await pausedKick.goto('https://kick.com/streamer');
+  await pausedKick.waitForFunction(() => 'taPaused' in document.documentElement.dataset);
+  const readKickSource = () =>
+    pausedKick.evaluate(async () => {
+      const response = await fetch('https://web.kick.com/api/v1/stream/10/playback');
+      return (await response.json()).playback_url.live;
+    });
+  assert.equal(await readKickSource(), 'https://web.kick.com/api/v1/stream/manifest.m3u8?ads=1');
+  await kickPauseBox.click();
+  await pausePopup.getByRole('option', { name: 'Off' }).click();
+  await pausedKick.waitForFunction(() => !('taPaused' in document.documentElement.dataset));
+  assert.equal(
+    await readKickSource(),
+    'https://test.us-west-2.playback.live-video.net/api/video/v1/streamer.m3u8',
+  );
+  await pausedKick.close();
+  await pausePopup.close();
+
+  // Blocking resumes by itself, without a reload and without the popup.
+  assert.equal(await pauseSite('twitch', Date.now() + 1_500), true);
+  await banner.waitFor();
+  await banner.waitFor({ state: 'hidden' });
+  await waitForState(twitchTabId, 'ready');
+  assert.equal(await fromPage(), clean);
+  assert.deepEqual(await requestAllowedTabs(), []);
+
+  // Banners pause too when they are all that is blocked.
+  await openOptions('Twitch');
+  await toggle('stream');
+  await page.reload();
+  assert.equal(await banner.isVisible(), false);
+  assert.equal(await pauseSite('twitch', Date.now() + 60_000), true);
+  await banner.waitFor();
+  assert.equal(await pauseSite('twitch', 0), true);
+  await banner.waitFor({ state: 'hidden' });
+  await toggle('stream');
+  await page.reload();
+
+  // YouTube puts the first video's ads into the page, before the background can answer.
+  const pausedVideo = await context.newPage();
+  const openVideoWithAds = async () => {
+    await pausedVideo.goto('https://www.youtube.com/watch?v=heldVideo12');
+    return pausedVideo.evaluate(() => 'adPlacements' in globalThis.ytInitialPlayerResponse);
+  };
+  assert.equal(await openVideoWithAds(), false);
+  const pausedVideoTabId = await worker.evaluate(
+    async () => (await chrome.tabs.query({ url: 'https://www.youtube.com/*' }))[0]?.id,
+  );
+  assert.equal(await pauseSite('youtube', Date.now() + 60_000), true);
+  await waitForState(pausedVideoTabId, 'paused');
+  await pausedVideo.waitForFunction(() => 'taPaused' in document.documentElement.dataset);
+  assert.equal(await openVideoWithAds(), true);
+  // Pausing in the middle of an ad must not leave the video muted.
+  assert.equal(await pauseSite('youtube', 0), true);
+  await pausedVideo.waitForFunction(() => !('taPaused' in document.documentElement.dataset));
+  await pausedVideo.evaluate(() => {
+    document.getElementById('movie_player').classList.add('ad-showing');
+  });
+  await pausedVideo.waitForFunction(() => document.querySelector('video').muted);
+  assert.equal(await pauseSite('youtube', Date.now() + 60_000), true);
+  await pausedVideo.waitForFunction(() => {
+    document.querySelector('video').dispatchEvent(new Event('timeupdate'));
+    return !document.querySelector('video').muted;
+  });
+  await pausedVideo.close();
+
   await openOptions('YouTube');
   await toggle('platform-youtube');
   assert.deepEqual(await registrations(), [

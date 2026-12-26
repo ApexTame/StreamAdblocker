@@ -34,7 +34,8 @@ export const PLATFORM_REGISTRY: Record<PlatformId, PlatformHandler> = {
       const enabled = settings.platforms.twitch && settings.stream;
       return [
         {
-          enabled,
+          // Also pauses the display styles, which stay in open pages until they reload.
+          enabled: this.isActive(settings),
           definition: {
             id: 'bridge',
             matches: ['https://*.twitch.tv/*'],

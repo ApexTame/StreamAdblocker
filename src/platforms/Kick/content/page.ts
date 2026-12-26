@@ -1,4 +1,5 @@
 import { createAdShield } from '../../../shared/overlay.ts';
+import { readPauseHint } from '../../../shared/pause.ts';
 import type { Activity } from '../../../shared/types.ts';
 import { getKickRoute, kickChannelFromUrl } from '../channel.ts';
 import { installKickPlaybackInterceptor } from '../playback/playbackInterceptor.ts';
@@ -96,7 +97,7 @@ function isValidWorkerReport(value: unknown): value is KickWorkerReport {
   );
 }
 
-let preferences = readCachedPreferences();
+let preferences = readPauseHint() > 0 ? DISABLED_KICK_PREFERENCES : readCachedPreferences();
 let cancellation = new AbortController();
 let nativeBlocker: ReturnType<typeof startKickNativeBlocker> | undefined;
 const shield = createAdShield({ currentId: () => kickChannelFromUrl(location.href) });
@@ -277,10 +278,11 @@ window.addEventListener('pagehide', () => {
 
 window.addEventListener('message', (event) => {
   if (event.source !== window || event.origin !== location.origin || !event.data) return;
-  const incoming = event.data.kickAdblockerSettings as Partial<KickPreferences> | undefined;
+  const incoming = event.data.kickAdblockerSettings as
+    (Partial<KickPreferences> & { paused?: unknown }) | undefined;
   if (!incoming || typeof incoming !== 'object') return;
 
-  const next: KickPreferences = {
+  const saved: KickPreferences = {
     live: incoming.live === true,
     vod: incoming.vod === true,
     endStream: incoming.endStream === true,
@@ -291,9 +293,11 @@ window.addEventListener('message', (event) => {
       : [],
   };
 
+  // Other tabs read the same cache, so it never holds a pause.
+  writeCachedPreferences(saved);
+  const next = incoming.paused === true ? DISABLED_KICK_PREFERENCES : saved;
   const changed = !preferencesEqual(next, preferences);
   preferences = next;
-  writeCachedPreferences(next);
   shield.setEnabled(next.indicator && (next.live || next.vod));
 
   if (changed) {

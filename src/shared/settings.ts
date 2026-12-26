@@ -1,5 +1,6 @@
 import { isYouTubeCreatorId } from '../platforms/YouTube/channel.ts';
 import { api } from './api.ts';
+import { parsePausedUntil } from './pause.ts';
 import type { PlatformId } from './platforms.ts';
 
 type PlatformFlags = Record<PlatformId, boolean>;
@@ -34,6 +35,8 @@ export type Settings = {
   kick: KickSettings;
   peacock: PeacockSettings;
   youtube: YouTubeSettings;
+  /** When blocking resumes on each site, or 0 while it is not paused. */
+  pausedUntil: Record<PlatformId, number>;
 };
 
 const DEFAULT_PLATFORMS: PlatformFlags = {
@@ -72,6 +75,7 @@ const defaults: Settings = {
   kick: DEFAULT_KICK,
   peacock: DEFAULT_PEACOCK,
   youtube: DEFAULT_YOUTUBE,
+  pausedUntil: parsePausedSites(undefined),
 };
 
 export type PlatformTotals = Record<PlatformId, number>;
@@ -180,6 +184,19 @@ function parseYouTubeSettings(value: unknown): YouTubeSettings | undefined {
   return { video, banners, whitelist: [...new Set(whitelist)] };
 }
 
+function parsePausedSites(value: unknown): Settings['pausedUntil'] {
+  const candidate = (typeof value === 'object' && value !== null ? value : {}) as Record<
+    string,
+    unknown
+  >;
+  return {
+    twitch: parsePausedUntil(candidate.twitch),
+    kick: parsePausedUntil(candidate.kick),
+    peacock: parsePausedUntil(candidate.peacock),
+    youtube: parsePausedUntil(candidate.youtube),
+  };
+}
+
 export function parseSettings(value: unknown): Settings | undefined {
   if (typeof value !== 'object' || value === null) return;
   const candidate = value as Record<string, unknown>;
@@ -210,6 +227,7 @@ export function parseSettings(value: unknown): Settings | undefined {
     kick,
     peacock,
     youtube,
+    pausedUntil: parsePausedSites(candidate.pausedUntil),
   };
 }
 

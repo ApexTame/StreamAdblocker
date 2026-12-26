@@ -1,4 +1,6 @@
 import { api } from './api.ts';
+import { markPagePaused, parsePausedUntil, readPauseHint, UNTIL_RESUMED } from './pause.ts';
+import type { PlatformId } from './platforms.ts';
 import { readSettings, type Settings } from './settings.ts';
 import { isAdKind, type Activity, type AdCounts, type AdKind, type BlockSource } from './types.ts';
 
@@ -106,16 +108,46 @@ export function createTabTracker(
 
 const COUNTER_ONLY_KEYS = new Set(['blockedByPlatform', 'totalBlocked']);
 
-export function createSettingsWatcher(onSettings: (settings: Settings) => void): {
+/** Hands the page its settings, and tells it while blocking is paused. */
+export function createSettingsWatcher(
+  platform: PlatformId,
+  onSettings: (settings: Settings, paused: boolean) => void,
+  onPauseChange: () => void,
+): {
   refresh: () => Promise<void>;
   pushCached: () => void;
 } {
   let latest: Settings | undefined;
+  let pausedUntil = readPauseHint();
+  let paused = false;
+  let resumeTimer: number | undefined;
+
+  function applyPause(pushSettings = false): void {
+    const until = parsePausedUntil(pausedUntil);
+    window.clearTimeout(resumeTimer);
+    // Timers cannot wait that long, and only the viewer ends such a pause.
+    if (until > 0 && until !== UNTIL_RESUMED) {
+      resumeTimer = window.setTimeout(applyPause, until - Date.now());
+    }
+    markPagePaused(until);
+    const next = until > 0;
+    const changed = paused !== next;
+    paused = next;
+    if (latest && (changed || pushSettings)) onSettings(latest, paused);
+    if (changed) onPauseChange();
+  }
 
   async function refresh(): Promise<void> {
     latest = await readSettings();
-    onSettings(latest);
+    pausedUntil = latest.pausedUntil[platform];
+    applyPause(true);
   }
+
+  applyPause();
+  window.addEventListener('pageshow', (event) => {
+    // A page kept in memory misses every change made while another page was open.
+    if (event.persisted) void refresh();
+  });
 
   void refresh();
   api.storage.onChanged.addListener((changes, area) => {
@@ -129,7 +161,7 @@ export function createSettingsWatcher(onSettings: (settings: Settings) => void):
   return {
     refresh,
     pushCached() {
-      if (latest) onSettings(latest);
+      if (latest) onSettings(latest, paused);
       else void refresh();
     },
   };

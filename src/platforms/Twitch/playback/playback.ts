@@ -38,6 +38,7 @@ export interface TrackMeta {
 export interface PlaybackOptions {
   catalog?: Catalog;
   isWhitelisted?: (channel: string) => boolean;
+  isPaused?: () => boolean;
   getGqlHeaders?: () => GqlHeaders;
   gqlTransport?: GqlTransport;
   lookup?: (key: string) => Promise<TrackMeta | undefined>;
@@ -52,6 +53,7 @@ export function filterPlaylists(
   {
     catalog: tracks = new Map(),
     isWhitelisted = () => false,
+    isPaused = () => false,
     getGqlHeaders = () => ({}),
     gqlTransport,
     lookup,
@@ -185,7 +187,7 @@ export function filterPlaylists(
       return Promise.resolve(blankSegmentResponse(raw, blankFormat));
     }
 
-    if (isCsaiOrVodAdUrl(raw, getPathname())) {
+    if (!isPaused() && isCsaiOrVodAdUrl(raw, getPathname())) {
       onAdBlocked?.('csai');
       return Promise.resolve(new Response('', { status: 200 }));
     }

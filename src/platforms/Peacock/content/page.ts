@@ -1,3 +1,4 @@
+import { readPauseHint } from '../../../shared/pause.ts';
 import type { Activity } from '../../../shared/types.ts';
 import { peacockAssetFromUrl } from '../channel.ts';
 import { installPeacockCvsdkHook } from '../playback/cvsdkHook.ts';
@@ -10,6 +11,11 @@ const CONFIG_CACHE_KEY = 'ta_peacock_settings_cache';
 const DEFAULT_CONFIG: PeacockRuntimeConfig = {
   vod: true,
   live: true,
+};
+
+const PAUSED_CONFIG: PeacockRuntimeConfig = {
+  vod: false,
+  live: false,
 };
 
 function readCachedConfig(): PeacockRuntimeConfig {
@@ -37,6 +43,7 @@ function writeCachedConfig(config: PeacockRuntimeConfig): void {
 function installPeacockPage(): void {
   const state = {
     config: readCachedConfig(),
+    paused: readPauseHint() > 0,
     lastReportedKey: '',
     lastReportedAt: 0,
   };
@@ -60,7 +67,7 @@ function installPeacockPage(): void {
   }
 
   const hookContext = {
-    getConfig: () => state.config,
+    getConfig: () => (state.paused ? PAUSED_CONFIG : state.config),
     onBlocked: reportBlocked,
   };
 
@@ -69,7 +76,8 @@ function installPeacockPage(): void {
 
   function applyIncomingSettings(raw: unknown): void {
     if (typeof raw !== 'object' || raw === null) return;
-    const next = raw as Partial<PeacockRuntimeConfig>;
+    const next = raw as Partial<PeacockRuntimeConfig> & { paused?: unknown };
+    state.paused = next.paused === true;
     state.config = {
       vod: typeof next.vod === 'boolean' ? next.vod : state.config.vod,
       live: typeof next.live === 'boolean' ? next.live : state.config.live,

@@ -13,6 +13,7 @@ Block video, Shorts, banner, and overlay ads on **Twitch**, **Kick**, **Peacock*
 
 - **Zero-proxy & lightweight** — Every request stays directly between your browser and the streaming platform; no remote servers, external filter fetches, or background polling loops.
 - Toggle each platform and individual filter options on or off from the popup.
+- Pause blocking on any site for 5 to 30 minutes, or until you turn it back on.
 - Light and dark popup that follows your browser, or the one you pick.
 - Whitelist favorite Twitch, Kick, or YouTube channels anytime (with automatic Twitch subscriber bypass).
 - Per-tab blocked ad counter on the toolbar icon and separate totals per platform.

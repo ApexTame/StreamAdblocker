@@ -67,6 +67,71 @@ button {
   }
 }
 
+.ta-select {
+  position: relative;
+  flex: none;
+
+  > button {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    padding: 0 7px 0 10px;
+    border-radius: 8px;
+    background: var(--ta-surface);
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
+    transition: background 120ms ease;
+
+    &:enabled:hover,
+    &[aria-expanded='true'] {
+      background: var(--ta-line);
+    }
+
+    // The row around it already shows that it is off.
+    &:disabled {
+      opacity: 1;
+    }
+  }
+
+  ul {
+    position: absolute;
+    // Opens upwards, because it sits near the end of the popup.
+    bottom: calc(100% + 4px);
+    right: 0;
+    z-index: 2;
+    min-width: 158px;
+    margin: 0;
+    padding: 4px;
+    border: 1px solid var(--ta-line);
+    border-radius: 11px;
+    background: var(--ta-bg);
+    box-shadow: 0 8px 24px rgba(15, 25, 55, 0.22);
+    list-style: none;
+  }
+
+  li {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    height: 30px;
+    padding: 0 9px;
+    border-radius: 7px;
+    font-size: 13px;
+    white-space: nowrap;
+    cursor: pointer;
+
+    &[data-active='true'] {
+      background: var(--ta-surface);
+    }
+
+    svg {
+      color: var(--ta-link);
+    }
+  }
+}
+
 .ta-switch {
   flex: none;
   margin: 0;
@@ -105,6 +170,16 @@ button {
 }
 
 @media (forced-colors: active) {
+  .ta-select {
+    > button {
+      border: 1px solid;
+    }
+
+    [data-active='true'] {
+      outline: 2px solid;
+    }
+  }
+
   .ta-switch {
     appearance: auto;
 

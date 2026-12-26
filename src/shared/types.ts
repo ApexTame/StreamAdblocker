@@ -17,7 +17,8 @@ export type AdKind = (typeof AD_KINDS)[number];
 
 export type AdCounts = Partial<Record<AdKind, number>>;
 
-export type ProtectionState = 'off' | 'ready' | 'blocking' | 'whitelisted' | 'subscribed';
+export type ProtectionState =
+  'off' | 'ready' | 'blocking' | 'whitelisted' | 'subscribed' | 'paused';
 
 export interface Activity {
   id: string;

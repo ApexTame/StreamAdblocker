@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { UNTIL_RESUMED } from '../src/shared/pause.ts';
 import { PLATFORMS } from '../src/shared/platforms.ts';
 import { parseSettings } from '../src/shared/settings.ts';
 import { readAdCounts, type TabStatus } from '../src/shared/types.ts';
@@ -11,6 +12,7 @@ import {
   setChannelAllowed,
   setPlatformEnabled,
 } from '../src/ui/popup/options.ts';
+import { readPause, setPause } from '../src/ui/popup/pause.ts';
 import { isBlockingHere, setBlockingHere } from '../src/ui/popup/power.ts';
 import { summarizeTab } from '../src/ui/popup/tabSummary.ts';
 
@@ -110,6 +112,18 @@ test('the big button turns blocking off and on for what the tab shows', () => {
   assert.deepEqual(setBlockingHere(allOff, true), settings);
 });
 
+test('a pause covers one platform and ends by itself or by hand', () => {
+  const until = Date.now() + 5 * 60_000;
+  const paused = setPause(settings, 'kick', until);
+  assert.deepEqual(parseSettings(paused), paused);
+  assert.equal(readPause(paused, 'kick'), until);
+  assert.equal(readPause(paused, 'twitch'), 0);
+  assert.deepEqual(setPause(paused, 'kick', 0), settings);
+  assert.deepEqual(parseSettings(setPause(settings, 'kick', Date.now() - 1)), settings);
+  const kept = setPause(settings, 'kick', UNTIL_RESUMED);
+  assert.deepEqual(parseSettings(kept), kept);
+});
+
 test('tab status reads as one plain sentence', () => {
   const read = (patch: Partial<TabStatus> = {}, on = true) =>
     summarizeTab(
@@ -133,6 +147,13 @@ test('tab status reads as one plain sentence', () => {
   assert.equal(read({ blocked: 14 }).text, '14 ads blocked on Demo');
   assert.equal(read({ state: 'blocking' }).text, 'Blocking an ad now');
   assert.equal(read({ adPlaying: true }).tone, 'alert');
+  const inMinutes = (minutes: number) => Date.now() + minutes * 60_000;
+  const readPaused = (pause: number, on = true) =>
+    summarizeTab({ platform: 'twitch', channel: 'demo' }, on, pause).text;
+  assert.equal(readPaused(inMinutes(30)), 'Resumes in 30 min');
+  assert.equal(readPaused(inMinutes(0.1)), 'Resumes in 1 min');
+  assert.equal(readPaused(UNTIL_RESUMED), 'Until you turn it back on');
+  assert.equal(readPaused(inMinutes(5), false), 'Ads can show on Demo');
   assert.equal(read({ displayName: 'dEmo' }, false).text, 'Ads can show on DEmo');
   assert.equal(read({ state: 'subscribed' }, false).text, 'No ads to block on Demo');
 

@@ -257,6 +257,25 @@ try {
     '1',
   );
 
+  // Pausing brings the ads back, and resuming removes them again.
+  const setPause = (until) =>
+    inPopup(async (youtube) => {
+      const stored = await browser.storage.local.get({
+        stream: true,
+        display: true,
+        indicator: false,
+        whitelist: [],
+      });
+      return browser.runtime.sendMessage({ ...stored, pausedUntil: { youtube } });
+    }, until);
+  assert.equal(await setPause(Date.now() + 60_000), true);
+  await waitFor(async () => (await status(youtubeTab))?.state, 'paused');
+  await waitFor(readAds, { inline: false, fetched: true, slot: true });
+  await send('browsingContext.reload', { context: youtube, wait: 'complete' });
+  await waitFor(readAds, { inline: true, fetched: true, slot: true });
+  assert.equal(await setPause(Date.now() + 1_000), true);
+  await waitFor(readAds, { inline: true, fetched: false, slot: false });
+
   const requestAllowedTabs = () =>
     inPopup(async () =>
       (await browser.declarativeNetRequest.getSessionRules()).flatMap(
@@ -285,7 +304,7 @@ try {
   await waitFor(requestAllowedTabs, [youtubeTab]);
 
   console.log(
-    `Firefox ${capabilities.browserVersion} passed. Popup, content scripts, request rules, badge, and YouTube allow list checked.`,
+    `Firefox ${capabilities.browserVersion} passed. Popup, content scripts, request rules, badge, pause, and YouTube allow list checked.`,
   );
 } finally {
   const exited = new Promise((done) => firefox.once('exit', done));

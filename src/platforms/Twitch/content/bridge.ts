@@ -120,20 +120,25 @@ function detectDomSubscribed(channel?: string): boolean {
   return false;
 }
 
-const settingsWatcher = createSettingsWatcher((settings) => {
-  syncChannel();
-  const active = settings.platforms.twitch;
-  window.postMessage(
-    {
-      twitchAdblockerSettings: {
-        stream: active && settings.stream,
-        indicator: active && settings.stream && settings.indicator,
-        whitelist: settings.whitelist,
+const settingsWatcher = createSettingsWatcher(
+  'twitch',
+  (settings, paused) => {
+    syncChannel();
+    const active = settings.platforms.twitch;
+    window.postMessage(
+      {
+        twitchAdblockerSettings: {
+          paused,
+          stream: active && settings.stream,
+          indicator: active && settings.stream && settings.indicator,
+          whitelist: settings.whitelist,
+        },
       },
-    },
-    location.origin,
-  );
-});
+      location.origin,
+    );
+  },
+  reportBadge,
+);
 
 watchNavigation(() => syncChannel(true), reportBadge);
 document.addEventListener('visibilitychange', () => {

@@ -8,6 +8,7 @@ import {
 import { inspectGqlResponse } from '../../../api/Twitch/profile.ts';
 import { addBounded, setBounded } from '../../../shared/bounded.ts';
 import { createAdShield } from '../../../shared/overlay.ts';
+import { readPauseHint } from '../../../shared/pause.ts';
 import type { Activity } from '../../../shared/types.ts';
 import { channelFromUrl } from '../channel.ts';
 import { filterPlaylists, type Catalog } from '../playback/playback.ts';
@@ -48,19 +49,22 @@ function installTwitchPage(): void {
   });
 
   let whitelist = new Set<string>();
+  let paused = readPauseHint() > 0;
   let recoveryChannel: string | undefined;
   let needsPostBreakCatchUp = false;
   let catchUpUntil = 0;
 
-  const isBypassed = (channel: string) => whitelist.has(channel) || subscribedChannels.has(channel);
+  const isBypassed = (channel: string) =>
+    paused || whitelist.has(channel) || subscribedChannels.has(channel);
   const currentChannelBypassed = () => {
+    if (paused) return true;
     const channel = channelFromUrl(location.href);
     return Boolean(channel && isBypassed(channel));
   };
 
   function reportAdBlocked(kind: 'csai'): void {
+    if (currentChannelBypassed()) return;
     const id = channelFromUrl(location.href);
-    if (id && isBypassed(id)) return;
     window.postMessage(
       { twitchAdblockerAdBlocked: { kind, ...(id ? { id } : {}) } },
       location.origin,
@@ -107,6 +111,7 @@ function installTwitchPage(): void {
     catalog,
     buildStateMessage: () => ({
       twitchAdblockerState: {
+        paused,
         whitelist: [...new Set([...whitelist, ...subscribedChannels])],
         gqlHeaders: { ...capturedHeaders },
       },
@@ -174,6 +179,7 @@ function installTwitchPage(): void {
   const playlistFetch = filterPlaylists(nativeFetch, {
     catalog,
     isWhitelisted: isBypassed,
+    isPaused: () => paused,
     getGqlHeaders: () => capturedHeaders,
     getPathname: () => location.pathname,
     onActivity: reportActivity,
@@ -273,6 +279,14 @@ function installTwitchPage(): void {
 
     if (typeof incoming.indicator === 'boolean') {
       shield.setEnabled(incoming.indicator);
+    }
+
+    if (typeof incoming.paused === 'boolean' && incoming.paused !== paused) {
+      paused = incoming.paused;
+      const current = channelFromUrl(location.href);
+      if (paused) hermes.clear(false);
+      if (paused && current) reportActivity({ id: current, state: 'idle' });
+      workerHook.broadcastState();
     }
 
     if (Array.isArray(incoming.whitelist)) {

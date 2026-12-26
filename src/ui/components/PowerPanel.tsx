@@ -8,18 +8,20 @@ interface PowerPanelProps {
   /** Missing on every other site, where the button is for all platforms. */
   tab?: ActiveTab | undefined;
   on: boolean;
+  paused: boolean;
   summary: TabSummary;
   busy: boolean;
   onToggle?: (() => void) | undefined;
 }
 
-export function PowerPanel({ tab, on, summary, busy, onToggle }: PowerPanelProps) {
+export function PowerPanel({ tab, on, paused, summary, busy, onToggle }: PowerPanelProps) {
   const subscribed = tab?.status?.state === 'subscribed';
+  const heading = paused ? 'Blocking is paused' : on ? 'Blocking is on' : 'Blocking is off';
   return (
     <section className="ta-power" aria-label="Current tab">
       {subscribed ? (
         <span className="ta-power-button" data-subscribed>
-          <Icon name="subscribed" size={50} />
+          <Icon name="subscribed" size={46} />
         </span>
       ) : (
         <button
@@ -27,14 +29,14 @@ export function PowerPanel({ tab, on, summary, busy, onToggle }: PowerPanelProps
           className="ta-power-button"
           aria-pressed={on}
           aria-label={tab ? 'Block ads here' : 'Block ads on all platforms'}
-          title={on ? 'Stop blocking' : 'Start blocking'}
+          title={on ? 'Stop blocking' : paused ? 'Resume blocking' : 'Start blocking'}
           disabled={busy || !onToggle}
           onClick={onToggle}
         >
-          <Icon name="power" size={50} />
+          <Icon name="power" size={46} />
         </button>
       )}
-      <h2>{subscribed ? 'You’re subscribed' : on ? 'Blocking is on' : 'Blocking is off'}</h2>
+      <h2>{subscribed ? 'You’re subscribed' : heading}</h2>
       <p className="ta-power-line" data-tone={summary.tone} role="status">
         {tab && <TabPicture tab={tab} />}
         <span className="ta-truncate" title={summary.text}>

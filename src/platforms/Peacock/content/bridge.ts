@@ -14,19 +14,24 @@ const tracker = createTabTracker(
 );
 tracker.report();
 
-const settingsWatcher = createSettingsWatcher((settings) => {
-  tracker.sync();
-  const active = settings.platforms.peacock;
-  window.postMessage(
-    {
-      peacockAdblockerSettings: {
-        vod: active && settings.peacock.vod,
-        live: active && settings.peacock.live,
+const settingsWatcher = createSettingsWatcher(
+  'peacock',
+  (settings, paused) => {
+    tracker.sync();
+    const active = settings.platforms.peacock;
+    window.postMessage(
+      {
+        peacockAdblockerSettings: {
+          paused,
+          vod: active && settings.peacock.vod,
+          live: active && settings.peacock.live,
+        },
       },
-    },
-    location.origin,
-  );
-});
+      location.origin,
+    );
+  },
+  tracker.report,
+);
 
 watchNavigation(tracker.sync, tracker.report);
 

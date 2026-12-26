@@ -1,50 +1,53 @@
-// The player and chat can both live inside shared layout wrappers.
-[data-test-selector='display-ad'],
-[data-test-selector='ad-banner'],
-[data-test-selector='sda-wrapper'],
-[data-test-selector='sda-container'],
-[data-a-target='ads-banner'],
-[data-a-target='display-ad'],
-[data-a-target='sda-wrapper'],
-[data-a-target='sda-container'],
-[data-a-target='channel-skins-banner'],
-[data-a-target='shoppable-ad-surface']:not(:has(video)),
-[data-a-target='shoppable-video-card']:not(:has(video)),
-.video-player__overlay
-  div:has(> [data-a-target='video-ad-label'] + [data-a-target='video-ad-countdown']:empty):not(
-    :has(video, button)
+// The page carries this attribute while blocking is paused in its tab.
+:root:not([data-ta-paused]) {
+  // The player and chat can both live inside shared layout wrappers.
+  [data-test-selector='display-ad'],
+  [data-test-selector='ad-banner'],
+  [data-test-selector='sda-wrapper'],
+  [data-test-selector='sda-container'],
+  [data-a-target='ads-banner'],
+  [data-a-target='display-ad'],
+  [data-a-target='sda-wrapper'],
+  [data-a-target='sda-container'],
+  [data-a-target='channel-skins-banner'],
+  [data-a-target='shoppable-ad-surface']:not(:has(video)),
+  [data-a-target='shoppable-video-card']:not(:has(video)),
+  .video-player__overlay
+    div:has(> [data-a-target='video-ad-label'] + [data-a-target='video-ad-countdown']:empty):not(
+      :has(video, button)
+    ),
+  [data-a-target='video-ad-overlay']:not(
+    :has(
+      [data-a-target='video-ad-countdown'],
+      [data-a-target='video-ad-label'],
+      [data-test-selector$='ad-countdown']
+    )
   ),
-[data-a-target='video-ad-overlay']:not(
-  :has(
-    [data-a-target='video-ad-countdown'],
-    [data-a-target='video-ad-label'],
-    [data-test-selector$='ad-countdown']
-  )
-),
-[data-test-selector='channel-skins-banner'],
-[data-test-selector='ad-slot'],
-iframe[data-test-selector^='sda-iframe-'],
-iframe[title='Stream Display Ad'],
-iframe[src*='.amazon-adsystem.com/'],
-.sda-container,
-.sda-wrapper,
-.stream-display-ad__iframe,
-.stream-display-ad__banner,
-.stream-display-ad__wrapper:not(:has(video, [data-a-target='video-player'])),
-.channel-skins-banner,
-.channel-skins-video-overlay,
-.pushdown-sda-portal,
-#twilight-sticky-footer-root {
-  display: none !important;
-}
+  [data-test-selector='channel-skins-banner'],
+  [data-test-selector='ad-slot'],
+  iframe[data-test-selector^='sda-iframe-'],
+  iframe[title='Stream Display Ad'],
+  iframe[src*='.amazon-adsystem.com/'],
+  .sda-container,
+  .sda-wrapper,
+  .stream-display-ad__iframe,
+  .stream-display-ad__banner,
+  .stream-display-ad__wrapper:not(:has(video, [data-a-target='video-player'])),
+  .channel-skins-banner,
+  .channel-skins-video-overlay,
+  .pushdown-sda-portal,
+  #twilight-sticky-footer-root {
+    display: none !important;
+  }
 
-.video-player--stream-display-ad {
-  .video-player__container,
-  .video-player__default-player,
-  .video-player__video-container {
-    transform: none !important;
-    inset: 0 !important;
-    width: 100% !important;
-    height: 100% !important;
+  .video-player--stream-display-ad {
+    .video-player__container,
+    .video-player__default-player,
+    .video-player__video-container {
+      transform: none !important;
+      inset: 0 !important;
+      width: 100% !important;
+      height: 100% !important;
+    }
   }
 }

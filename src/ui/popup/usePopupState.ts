@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { channelFromUrl, platformFromUrl } from '../../platforms/urls.ts';
 import { api } from '../../shared/api.ts';
-import type { PlatformId } from '../../shared/platforms.ts';
+import { PLATFORMS, type PlatformId } from '../../shared/platforms.ts';
 import {
   readPlatformTotals,
   readSettings,
@@ -10,6 +10,7 @@ import {
   type Settings,
 } from '../../shared/settings.ts';
 import type { TabStatus } from '../../shared/types.ts';
+import { readPause } from './pause.ts';
 
 export interface ActiveTab {
   id: number;
@@ -29,6 +30,8 @@ function useActiveTab(settings?: Settings) {
 
   useEffect(() => {
     if (!settings) return;
+    // Reading again also keeps the time left of a pause up to date.
+    const paused = PLATFORMS.some(({ id }) => readPause(settings, id) > 0);
     let closed = false;
     let timer: number;
 
@@ -69,7 +72,7 @@ function useActiveTab(settings?: Settings) {
       if (closed) return;
       setTab(current);
       setTotals(nextTotals);
-      if (current) {
+      if (current || paused) {
         timer = window.setTimeout(refresh, 2000);
       }
     }

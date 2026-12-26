@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { formatStatCount } from '../../shared/format.ts';
 import type { PlatformInfo } from '../../shared/platforms.ts';
 import type { AdCounts } from '../../shared/types.ts';
@@ -13,6 +14,8 @@ interface PlatformOptionsProps {
   counts?: AdCounts | undefined;
   options: PlatformOption[];
   busy: boolean;
+  /** Shown below the platform's own options. */
+  children?: ReactNode;
   onToggle: (enabled: boolean) => void;
   onToggleOption: (option: PlatformOption, on: boolean) => void;
 }
@@ -24,6 +27,7 @@ export function PlatformOptions({
   counts = {},
   options,
   busy,
+  children,
   onToggle,
   onToggleOption,
 }: PlatformOptionsProps) {
@@ -64,6 +68,8 @@ export function PlatformOptions({
           </label>
         );
       })}
+
+      {children}
     </div>
   );
 }
