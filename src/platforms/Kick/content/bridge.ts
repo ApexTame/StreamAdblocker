@@ -1,10 +1,10 @@
 import { extractKickChannelProfile, fetchKickChannel } from '../../../api/Kick/channel.ts';
-import { api } from '../../../shared/api.ts';
 import { setBounded } from '../../../shared/bounded.ts';
 import {
   createSettingsWatcher,
   createTabTracker,
   reportTabBadge,
+  serveStatus,
   watchNavigation,
 } from '../../../shared/bridge.ts';
 import { isActivity } from '../../../shared/types.ts';
@@ -225,20 +225,14 @@ function readKickChannelProfile(channel?: string): KickCachedProfile {
   return profile;
 }
 
-api.runtime.onMessage.addListener((message, sender, reply) => {
-  if (sender.id !== api.runtime.id || message?.type !== 'counters') return;
-  const channel = syncChannel();
-  const profile = readKickChannelProfile(channel);
-  if (channel && !profile.avatar) {
-    void fetchProfile(channel).then(() => {
-      reply({
-        ...tracker.current(),
-        backups: 0,
-        adPlaying: false,
-        ...readKickChannelProfile(channel),
-      });
-    });
-    return true;
-  }
-  reply({ ...tracker.current(), backups: 0, adPlaying: false, ...profile });
-});
+serveStatus(
+  () => {
+    const channel = syncChannel();
+    return { ...tracker.current(), adPlaying: false, ...readKickChannelProfile(channel) };
+  },
+  settingsWatcher.hooked,
+  () => {
+    const { channel } = tracker.current();
+    return channel && !channelProfiles.get(channel)?.avatar ? fetchProfile(channel) : undefined;
+  },
+);

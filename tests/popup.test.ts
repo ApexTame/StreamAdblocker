@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { UNTIL_RESUMED } from '../src/shared/pause.ts';
 import { PLATFORMS } from '../src/shared/platforms.ts';
-import { parseSettings } from '../src/shared/settings.ts';
+import { parseSettings, settingsKey, usesBannerStyles } from '../src/shared/settings.ts';
 import { readAdCounts, type TabStatus } from '../src/shared/types.ts';
 import {
   allowListKey,
@@ -12,8 +12,9 @@ import {
   setChannelAllowed,
   setPlatformEnabled,
 } from '../src/ui/popup/options.ts';
-import { readPause, setPause } from '../src/ui/popup/pause.ts';
+import { nextPauseChange, readPause, setPause } from '../src/ui/popup/pause.ts';
 import { isBlockingHere, setBlockingHere } from '../src/ui/popup/power.ts';
+import { addedFilters } from '../src/ui/popup/reload.ts';
 import { summarizeTab } from '../src/ui/popup/tabSummary.ts';
 
 const settings = parseSettings({ stream: true, display: true, indicator: false, whitelist: [] })!;
@@ -71,8 +72,6 @@ test('the big button turns blocking off and on for what the tab shows', () => {
     adPlaying: false,
     blocked: 0,
     kinds: {},
-    backups: 0,
-    totalBlocked: 0,
     creatorId,
   });
   const creator = 'UC' + 'c'.repeat(22);
@@ -124,6 +123,66 @@ test('a pause covers one platform and ends by itself or by hand', () => {
   assert.deepEqual(parseSettings(kept), kept);
 });
 
+test('a save only concerns the pages of its own platform', () => {
+  for (const { id } of PLATFORMS) {
+    for (const next of [
+      setPlatformEnabled(settings, id, false),
+      setPause(settings, id, UNTIL_RESUMED),
+      ...platformOptions(settings, id).map((option) => option.set(!option.checked)),
+    ]) {
+      for (const other of PLATFORMS) {
+        const same = settingsKey(next, other.id) === settingsKey(settings, other.id);
+        assert.equal(same, other.id !== id);
+      }
+    }
+  }
+});
+
+test('banner styles follow their own switch and platform', () => {
+  assert.equal(usesBannerStyles(settings, 'twitch'), true);
+  assert.equal(usesBannerStyles({ ...settings, display: false }, 'twitch'), false);
+  assert.equal(usesBannerStyles(setPlatformEnabled(settings, 'youtube', false), 'youtube'), false);
+  assert.equal(usesBannerStyles(settings, 'kick'), undefined);
+  assert.equal(usesBannerStyles(settings, 'peacock'), undefined);
+});
+
+test('only filters that start to block can need a reload', () => {
+  const added = (...args: Parameters<typeof addedFilters>) =>
+    addedFilters(...args).map(({ id }) => id);
+  const kickOff = setPlatformEnabled(settings, 'kick', false);
+  assert.deepEqual(added(settings, settings, 'kick'), []);
+  assert.deepEqual(added(settings, kickOff, 'kick'), []);
+  assert.deepEqual(added(kickOff, settings, 'twitch'), []);
+  assert.deepEqual(added(kickOff, settings, 'kick'), [
+    'kick-live',
+    'kick-vod',
+    'kick-end-stream',
+    'kick-banners',
+  ]);
+  const paused = setPause(settings, 'twitch', UNTIL_RESUMED);
+  assert.deepEqual(added(settings, paused, 'twitch'), []);
+  assert.deepEqual(added(paused, settings, 'twitch'), ['stream', 'display']);
+  const withoutBanners = { ...settings, display: false };
+  assert.deepEqual(added(withoutBanners, settings, 'twitch'), ['display']);
+  assert.deepEqual(added(settings, { ...settings, indicator: true }, 'twitch'), []);
+
+  const allowed = setChannelAllowed(settings, 'twitch', 'demo', true);
+  const tab = { platform: 'twitch', channel: 'demo' } as const;
+  assert.deepEqual(added(settings, allowed, 'twitch', tab), []);
+  assert.deepEqual(added(allowed, settings, 'twitch', tab), ['stream', 'display']);
+  assert.deepEqual(added(allowed, settings, 'twitch', { ...tab, channel: 'other' }), []);
+});
+
+test('the time left of a pause is only read again when it changes', () => {
+  assert.equal(nextPauseChange(settings), undefined);
+  assert.equal(nextPauseChange(setPause(settings, 'kick', UNTIL_RESUMED)), undefined);
+  const long = setPause(settings, 'kick', Date.now() + 5 * 60_000 + 20_000);
+  const wait = nextPauseChange(long)!;
+  assert.ok(wait > 19_000 && wait <= 20_001, String(wait));
+  const both = setPause(long, 'twitch', Date.now() + 60_000 + 3_000);
+  assert.ok(nextPauseChange(both)! <= 3_001);
+});
+
 test('tab status reads as one plain sentence', () => {
   const read = (patch: Partial<TabStatus> = {}, on = true) =>
     summarizeTab(
@@ -135,8 +194,6 @@ test('tab status reads as one plain sentence', () => {
           adPlaying: false,
           blocked: 0,
           kinds: {},
-          backups: 0,
-          totalBlocked: 0,
           ...patch,
         },
       },

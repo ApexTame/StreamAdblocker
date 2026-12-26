@@ -46,6 +46,10 @@ export default defineConfig(
     },
   },
   {
+    files: ['tests/leaks.mjs'],
+    languageOptions: { globals: { ...globals.browser, chrome: 'readonly' } },
+  },
+  {
     files: ['tests/extension.mjs'],
     languageOptions: {
       globals: {

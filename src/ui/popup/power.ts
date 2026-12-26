@@ -10,7 +10,7 @@ import {
 } from './options.ts';
 import type { ActiveTab } from './usePopupState.ts';
 
-type PowerTab = Pick<ActiveTab, 'platform' | 'channel' | 'status'>;
+export type PowerTab = Pick<ActiveTab, 'platform' | 'channel' | 'status'>;
 
 const keyOf = ({ platform, channel, status }: PowerTab) =>
   allowListKey(platform, channel, status?.creatorId);

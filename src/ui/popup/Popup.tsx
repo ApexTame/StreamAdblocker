@@ -26,7 +26,7 @@ export function Popup() {
       busy={busy}
       error={error}
       returning={view === 'returned'}
-      onSave={(next, reloadTarget) => void save(next, reloadTarget)}
+      onSave={(next) => void save(next)}
       onOpenChangelog={() => setView('changelog')}
       onReload={() => void reload()}
     />

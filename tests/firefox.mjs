@@ -218,6 +218,9 @@ try {
   const findTab = (url) =>
     inPopup(async (pattern) => (await browser.tabs.query({ url: pattern }))[0].id, url);
 
+  const isHooked = (tabId) =>
+    inPopup(async (id) => browser.tabs.sendMessage(id, { type: 'hooked' }, { frameId: 0 }), tabId);
+
   // Every site gets its page hooks and answers the popup.
   for (const [url, pattern] of [
     ['https://www.twitch.tv/demo', 'https://www.twitch.tv/*'],
@@ -227,6 +230,7 @@ try {
     const context = await openTab(url);
     const tabId = await findTab(pattern);
     await waitFor(async () => (await status(tabId))?.state, 'ready');
+    await waitFor(() => isHooked(tabId), true);
     if (url.includes('twitch')) {
       assert.deepEqual(
         await evaluate(context, async () => ({
@@ -303,8 +307,34 @@ try {
   await waitFor(async () => (await status(youtubeTab))?.state, 'whitelisted');
   await waitFor(requestAllowedTabs, [youtubeTab]);
 
+  // Banner styles come and go in open pages, also in one that was opened without them.
+  const saveDisplay = (display) =>
+    inPopup(
+      async (value) =>
+        browser.runtime.sendMessage({
+          stream: true,
+          display: value,
+          indicator: false,
+          whitelist: [],
+        }),
+      display,
+    );
+  assert.equal(await saveDisplay(false), true);
+  const twitch = await openTab('https://www.twitch.tv/demo');
+  const readSlot = () =>
+    evaluate(twitch, async () => getComputedStyle(document.getElementById('ad-slot')).display);
+  await waitFor(readSlot, 'block');
+  for (const [display, expected] of [
+    [true, 'none'],
+    [false, 'block'],
+    [true, 'none'],
+  ]) {
+    assert.equal(await saveDisplay(display), true);
+    await waitFor(readSlot, expected);
+  }
+
   console.log(
-    `Firefox ${capabilities.browserVersion} passed. Popup, content scripts, request rules, badge, pause, and YouTube allow list checked.`,
+    `Firefox ${capabilities.browserVersion} passed. Popup, content scripts, request rules, badge, pause, live banner switch, and YouTube allow list checked.`,
   );
 } finally {
   const exited = new Promise((done) => firefox.once('exit', done));

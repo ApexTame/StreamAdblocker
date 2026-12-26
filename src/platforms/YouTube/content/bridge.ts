@@ -1,10 +1,10 @@
 import { cleanYouTubeTabTitle } from '../../../api/YouTube/profile.ts';
-import { api } from '../../../shared/api.ts';
 import { setBounded } from '../../../shared/bounded.ts';
 import {
   createSettingsWatcher,
   createTabTracker,
   reportTabBadge,
+  serveStatus,
   watchNavigation,
 } from '../../../shared/bridge.ts';
 import { isActivity } from '../../../shared/types.ts';
@@ -156,14 +156,12 @@ function readYouTubeChannelInfo(id?: string): { avatar?: string; displayName?: s
   };
 }
 
-api.runtime.onMessage.addListener((message, sender, reply) => {
-  if (sender.id !== api.runtime.id || message?.type !== 'counters') return;
+serveStatus(() => {
   const id = tracker.sync();
-  reply({
+  return {
     ...tracker.current(),
     creatorId: currentCreator(),
-    backups: 0,
     adPlaying: false,
     ...readYouTubeChannelInfo(id),
-  });
-});
+  };
+}, settingsWatcher.hooked);

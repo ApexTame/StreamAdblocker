@@ -99,9 +99,18 @@ export function createAdShield({
   let overlay: ReturnType<typeof mountOverlay> | undefined;
   let timer: number | undefined;
 
-  function hideOverlay() {
+  function stopTicking() {
     window.clearInterval(timer);
     timer = undefined;
+  }
+
+  // Nobody sees the notice in a hidden tab, and showing the tab again brings it up to date.
+  function startTicking() {
+    if (!document.hidden) timer ??= window.setInterval(tick, OVERLAY_TICK_MS);
+  }
+
+  function hideOverlay() {
+    stopTicking();
     overlay?.remove();
     overlay = undefined;
   }
@@ -151,7 +160,12 @@ export function createAdShield({
   window.addEventListener('popstate', relocate);
   document.addEventListener('fullscreenchange', relocate);
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') relocate();
+    if (document.hidden) {
+      stopTicking();
+      return;
+    }
+    relocate();
+    if (enabled && activity) startTicking();
   });
   window.navigation?.addEventListener('currententrychange', relocate);
 
@@ -162,7 +176,7 @@ export function createAdShield({
       if (!value) {
         hideOverlay();
       } else if (activity) {
-        if (timer === undefined) timer = window.setInterval(tick, OVERLAY_TICK_MS);
+        startTicking();
         relocate();
       }
     },
@@ -186,7 +200,7 @@ export function createAdShield({
         expires: now + ttlMs,
       };
       if (enabled) {
-        if (timer === undefined) timer = window.setInterval(tick, OVERLAY_TICK_MS);
+        startTicking();
         sync(false);
       }
     },

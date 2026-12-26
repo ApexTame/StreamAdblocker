@@ -37,6 +37,7 @@ interface YouTubePlayerElement extends HTMLElement {
 
 interface ShieldState {
   player: YouTubePlayerElement | null;
+  video: HTMLVideoElement | null;
   flexy: Element | null;
   errorScreen: HTMLElement | null;
   domChanged: boolean;
@@ -51,11 +52,13 @@ interface ShieldState {
   lastSsapCheckAt: number;
   microtaskPending: boolean;
   coalesceTimer: number | undefined;
+  coalesceDue: number;
 }
 
 function createShieldState(): ShieldState {
   return {
     player: null,
+    video: null,
     flexy: null,
     errorScreen: null,
     domChanged: true,
@@ -70,6 +73,7 @@ function createShieldState(): ShieldState {
     lastSsapCheckAt: 0,
     microtaskPending: false,
     coalesceTimer: undefined,
+    coalesceDue: 0,
   };
 }
 
@@ -429,9 +433,11 @@ function inspectPlayer(state: ShieldState, ctx: YouTubeHookContext): boolean {
   if (config.banners && state.enforcementSearchDue) dismissEnforcement(state);
   state.domChanged = false;
   const { player } = state;
+  state.video = null;
   if (!player) return false;
 
   const video = player.querySelector<HTMLVideoElement>('video.html5-main-video, video');
+  state.video = video;
   if (!config.video) {
     // Blocking can stop in the middle of an ad that was muted.
     restoreMute(video, state);
@@ -472,6 +478,15 @@ function inspectPlayer(state: ShieldState, ctx: YouTubeHookContext): boolean {
   return recovering;
 }
 
+// Once a video plays, or without a player, changes elsewhere on the page say nothing about it.
+function isPlayerSettled({ player, video }: ShieldState): boolean {
+  return !player || (video !== null && video.isConnected && video.currentTime > 0.5);
+}
+
+function isPageChange(records: readonly MutationRecord[], { player }: ShieldState): boolean {
+  return records.every(({ type, target }) => type === 'childList' && !player?.contains(target));
+}
+
 // Lightweight fallback for server-side/SSAP ads, anti-adblock enforcement dialogs, and
 // YouTube's abnormality error screen ("Something went wrong. Please try again later.").
 // Ad and error changes run immediately; everything else is coalesced.
@@ -485,18 +500,37 @@ export function startYouTubePlayerShield(ctx: YouTubeHookContext): () => void {
     state.coalesceTimer = undefined;
   };
 
-  const schedule = (): void => {
-    if (stopped || state.coalesceTimer !== undefined || state.microtaskPending) return;
+  // Runs once at the earliest time asked for.
+  const schedule = (earliest = 0): void => {
+    if (stopped || state.microtaskPending) return;
+    const now = performance.now();
+    const due = Math.max(now + COALESCE_DELAY_MS, earliest);
+    if (state.coalesceTimer !== undefined) {
+      if (state.coalesceDue <= due) return;
+      clearScheduled();
+    }
+    state.coalesceDue = due;
     state.coalesceTimer = window.setTimeout(() => {
       state.coalesceTimer = undefined;
       run();
-    }, COALESCE_DELAY_MS);
+    }, due - now);
+  };
+
+  const scheduleEnforcementSearch = (): void => {
+    if (!state.enforcementSearchDue || !ctx.getConfig().banners) return;
+    schedule(state.lastEnforcementSearchAt + ENFORCEMENT_SEARCH_INTERVAL_MS);
   };
 
   const run = (): void => {
     trackPlayerElements(state, observer);
-    const needsFollowUp = inspectPlayer(state, ctx);
-    if (needsFollowUp || (state.enforcementSearchDue && ctx.getConfig().banners)) schedule();
+    if (inspectPlayer(state, ctx)) schedule();
+    else scheduleEnforcementSearch();
+  };
+
+  // Nothing is left to do while all filters are off, except giving back the sound of an ad.
+  const isIdle = (): boolean => {
+    const { video, banners } = ctx.getConfig();
+    return !video && !banners && state.savedMuted === undefined;
   };
 
   const runSoon = (): void => {
@@ -515,9 +549,19 @@ export function startYouTubePlayerShield(ctx: YouTubeHookContext): () => void {
       state.enforcementSearchDue = true;
     }
     const newPlayer = document.getElementById('movie_player') !== state.player;
-    if (newPlayer || isUrgentMutation(records, state)) runSoon();
+    // A new player is followed even while idle, because filters can come back at any time.
+    if (newPlayer) runSoon();
+    else if (isIdle()) return;
+    else if (isUrgentMutation(records, state)) runSoon();
+    else if (isPlayerSettled(state) && isPageChange(records, state)) scheduleEnforcementSearch();
     else schedule();
   });
+
+  // Fires several times a second, and a settled video only needs the check for stitched ads.
+  const onTimeUpdate = (): void => {
+    if (isIdle()) return;
+    schedule(isPlayerSettled(state) ? state.lastSsapCheckAt + SSAP_CHECK_INTERVAL_MS : 0);
+  };
 
   const onNavigate = (): void => {
     state.flexy = null;
@@ -529,7 +573,7 @@ export function startYouTubePlayerShield(ctx: YouTubeHookContext): () => void {
     observer.observe(document.documentElement ?? document, { subtree: true, childList: true });
     document.addEventListener('yt-navigate-finish', onNavigate);
     // Stitched (SSAP) ads start without any page change, so playback itself drives that check.
-    document.addEventListener('timeupdate', schedule, true);
+    document.addEventListener('timeupdate', onTimeUpdate, true);
     run();
   };
 
@@ -544,7 +588,7 @@ export function startYouTubePlayerShield(ctx: YouTubeHookContext): () => void {
     observer.disconnect();
     document.removeEventListener('DOMContentLoaded', attach);
     document.removeEventListener('yt-navigate-finish', onNavigate);
-    document.removeEventListener('timeupdate', schedule, true);
+    document.removeEventListener('timeupdate', onTimeUpdate, true);
     clearScheduled();
     ctx.setRecoveryMode(undefined);
     restoreMute(state.player?.querySelector<HTMLVideoElement>('video') ?? null, state);

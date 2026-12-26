@@ -1,3 +1,4 @@
+import { savePageCache } from '../../../shared/pageCache.ts';
 import { readPauseHint } from '../../../shared/pause.ts';
 import type { Activity } from '../../../shared/types.ts';
 import { peacockAssetFromUrl } from '../channel.ts';
@@ -29,14 +30,6 @@ function readCachedConfig(): PeacockRuntimeConfig {
     };
   } catch {
     return { ...DEFAULT_CONFIG };
-  }
-}
-
-function writeCachedConfig(config: PeacockRuntimeConfig): void {
-  try {
-    window.localStorage.setItem(CONFIG_CACHE_KEY, JSON.stringify(config));
-  } catch {
-    // Ignore storage quota / private mode failures.
   }
 }
 
@@ -82,7 +75,7 @@ function installPeacockPage(): void {
       vod: typeof next.vod === 'boolean' ? next.vod : state.config.vod,
       live: typeof next.live === 'boolean' ? next.live : state.config.live,
     };
-    writeCachedConfig(state.config);
+    savePageCache(CONFIG_CACHE_KEY, state.config);
   }
 
   window.addEventListener('message', (event) => {

@@ -1,8 +1,20 @@
 import { api } from './api.ts';
-import { markPagePaused, parsePausedUntil, readPauseHint, UNTIL_RESUMED } from './pause.ts';
+import {
+  allowBanners,
+  parsePausedUntil,
+  readPauseHint,
+  savePauseHint,
+  UNTIL_RESUMED,
+} from './pause.ts';
 import type { PlatformId } from './platforms.ts';
-import { readSettings, type Settings } from './settings.ts';
-import { isAdKind, type Activity, type AdCounts, type AdKind, type BlockSource } from './types.ts';
+import {
+  parseSettings,
+  readSettings,
+  settingsKey,
+  usesBannerStyles,
+  type Settings,
+} from './settings.ts';
+import { isAdKind, STATUS_PORT, type Activity, type AdCounts, type AdKind } from './types.ts';
 
 export interface BadgeReport {
   blocked: number;
@@ -14,14 +26,17 @@ export interface BadgeReport {
   allowRequests?: boolean;
 }
 
-export function reportTabBadge(report: BadgeReport): void {
-  // The badge only counts the top frame, so embedded frames must not wake the background.
-  if (window !== window.top) return;
+function sendToBackground(message: object): void {
   try {
-    void api.runtime.sendMessage({ type: 'badge', ...report }).catch(() => {});
+    void api.runtime.sendMessage(message).catch(() => {});
   } catch {
     // Ignore when extension context reloads.
   }
+}
+
+export function reportTabBadge(report: BadgeReport): void {
+  // The badge only counts the top frame, so embedded frames must not wake the background.
+  if (window === window.top) sendToBackground({ type: 'badge', ...report });
 }
 
 export function watchNavigation(onNavigate: () => void, onRestore: () => void): void {
@@ -37,7 +52,6 @@ export function watchNavigation(onNavigate: () => void, onRestore: () => void): 
 export interface TabStats {
   channel: string | undefined;
   state: 'ready' | 'blocking';
-  source: BlockSource | undefined;
   blocked: number;
   kinds: AdCounts;
 }
@@ -58,7 +72,6 @@ export function createTabTracker(
   const fresh = (channel?: string): TabStats => ({
     channel,
     state: 'ready',
-    source: undefined,
     blocked: 0,
     kinds: {},
   });
@@ -69,7 +82,6 @@ export function createTabTracker(
     window.clearTimeout(idleTimer);
     if (stats.state === 'ready') return;
     stats.state = 'ready';
-    stats.source = undefined;
     report(stats, 0);
   }
 
@@ -98,7 +110,6 @@ export function createTabTracker(
         return;
       }
       stats.state = 'blocking';
-      stats.source = activity.source;
       count(isAdKind(activity.source) ? activity.source : undefined);
       window.clearTimeout(idleTimer);
       idleTimer = window.setTimeout(settle, BLOCKING_IDLE_MS);
@@ -106,21 +117,34 @@ export function createTabTracker(
   };
 }
 
-const COUNTER_ONLY_KEYS = new Set(['blockedByPlatform', 'totalBlocked']);
-
 /** Hands the page its settings, and tells it while blocking is paused. */
 export function createSettingsWatcher(
   platform: PlatformId,
   onSettings: (settings: Settings, paused: boolean) => void,
   onPauseChange: () => void,
 ): {
-  refresh: () => Promise<void>;
   pushCached: () => void;
+  /** Whether the page script runs here, which it does not in pages opened while it was off. */
+  hooked: () => boolean;
 } {
   let latest: Settings | undefined;
+  let latestKey = '';
   let pausedUntil = readPauseHint();
   let paused = false;
+  let hooked = false;
+  // The browser adds the styles by itself to pages that load while they are on.
+  let hasStyles: boolean | undefined;
   let resumeTimer: number | undefined;
+
+  function applyBannerStyles(): void {
+    const wanted = latest && usesBannerStyles(latest, platform);
+    allowBanners(paused || wanted === false);
+    if (wanted === undefined) return;
+    hasStyles ??= wanted;
+    if (!wanted || hasStyles) return;
+    hasStyles = true;
+    sendToBackground({ type: 'styles' });
+  }
 
   function applyPause(pushSettings = false): void {
     const until = parsePausedUntil(pausedUntil);
@@ -129,18 +153,27 @@ export function createSettingsWatcher(
     if (until > 0 && until !== UNTIL_RESUMED) {
       resumeTimer = window.setTimeout(applyPause, until - Date.now());
     }
-    markPagePaused(until);
+    savePauseHint(until);
     const next = until > 0;
     const changed = paused !== next;
     paused = next;
+    applyBannerStyles();
     if (latest && (changed || pushSettings)) onSettings(latest, paused);
     if (changed) onPauseChange();
   }
 
-  async function refresh(): Promise<void> {
-    latest = await readSettings();
-    pausedUntil = latest.pausedUntil[platform];
+  function apply(next: Settings): void {
+    const key = settingsKey(next, platform);
+    const relevant = key !== latestKey;
+    latest = next;
+    latestKey = key;
+    if (!relevant) return;
+    pausedUntil = next.pausedUntil[platform];
     applyPause(true);
+  }
+
+  async function refresh(): Promise<void> {
+    apply(await readSettings());
   }
 
   applyPause();
@@ -150,19 +183,84 @@ export function createSettingsWatcher(
   });
 
   void refresh();
+  // Every open tab hears every save, so they take the new values from it instead of all reading
+  // the storage again, and stay idle when it is about something else.
   api.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
-    // Ignore cross-tab counter updates so blocking on another tab never re-pushes settings.
-    const keys = Object.keys(changes);
-    if (keys.length > 0 && keys.every((key) => COUNTER_ONLY_KEYS.has(key))) return;
-    void refresh();
+    const current = latest;
+    if (!current) {
+      void refresh();
+      return;
+    }
+    const changed = Object.entries(changes).filter(([name]) => name in current);
+    if (changed.length === 0) return;
+    const next = parseSettings({
+      ...current,
+      ...Object.fromEntries(changed.map(([name, { newValue }]) => [name, newValue])),
+    });
+    if (next) apply(next);
+    else void refresh();
   });
 
   return {
-    refresh,
+    hooked: () => hooked,
     pushCached() {
+      hooked = true;
       if (latest) onSettings(latest, paused);
       else void refresh();
     },
   };
+}
+
+const POPUP_CHECK_MS = 1_000;
+
+/** Answers the popup, and while it is open also tells it when the page shows something else. */
+export function serveStatus(
+  read: () => object,
+  hooked: () => boolean,
+  /** Loads what the page does not show yet, if anything. */
+  complete: () => Promise<unknown> | undefined = () => undefined,
+): void {
+  api.runtime.onMessage.addListener((message, sender, reply) => {
+    if (sender.id !== api.runtime.id) return;
+    if (message?.type === 'hooked') {
+      reply(hooked());
+      return;
+    }
+    if (message?.type !== 'counters') return;
+    const current = read();
+    const pending = complete();
+    if (!pending) {
+      reply(current);
+      return;
+    }
+    void pending.then(() => reply(read()));
+    return true;
+  });
+
+  api.runtime.onConnect.addListener((port) => {
+    if (port.sender?.id !== api.runtime.id || port.name !== STATUS_PORT) return;
+    let last = JSON.stringify(read());
+    let timer: number | undefined;
+    const check = (): void => {
+      timer = undefined;
+      const next = JSON.stringify(read());
+      if (next === last) return;
+      last = next;
+      port.postMessage(true);
+    };
+    const observer = new MutationObserver(() => {
+      timer ??= window.setTimeout(check, POPUP_CHECK_MS);
+    });
+    observer.observe(document, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+      attributeFilter: ['src'],
+    });
+    port.onDisconnect.addListener(() => {
+      observer.disconnect();
+      window.clearTimeout(timer);
+    });
+  });
 }

@@ -558,6 +558,9 @@ try {
   }
 
   // Home shows every platform enabled by default with separate local counts.
+  await popup.waitForFunction(() =>
+    /^3 blocked$/.test(document.querySelector('.ta-total')?.textContent ?? ''),
+  );
   const { blockedByPlatform } = await worker.evaluate(() =>
     chrome.storage.local.get('blockedByPlatform'),
   );
@@ -634,10 +637,14 @@ try {
   };
   // Turning a platform off hides its badge, and turning it back on restores the count.
   await waitForBadge(twitchTabId, '3');
+  // Both take effect in the open page, without a reload.
   await toggle('platform-twitch');
   await waitForBadge(twitchTabId, '');
+  assert.equal(await fromPage(), nativeMedia);
+  await banner.waitFor();
   await toggle('platform-twitch');
   await waitForBadge(twitchTabId, '3');
+  await banner.waitFor({ state: 'hidden' });
   // A synchronous request freezes the tab, so it cannot answer until the response is released.
   const freezeTab = async () => {
     holdPage = Promise.withResolvers();
@@ -675,6 +682,8 @@ try {
     ),
     [false, false, false],
   );
+  assert.equal(await fromPage(), clean);
+  await waitForBadge(twitchTabId, '4');
   // Toggling Adblocker notification ON shows the notice immediately on an already-open tab (no reload needed).
   await toggle('indicator');
   assert.deepEqual(await registrations(), [
@@ -1623,10 +1632,18 @@ try {
     opened.on('pageerror', (error) => errors.push(error.message));
     opened.setDefaultTimeout(5000);
     await opened.setViewportSize({ width: 340, height: 600 });
-    await opened.addInitScript((tab) => (chrome.tabs.query = async () => [tab]), {
-      id: tabId,
-      url,
-    });
+    await opened.addInitScript(
+      (tab) => {
+        chrome.tabs.query = async () => [tab];
+        globalThis.statusRequests = 0;
+        const send = chrome.runtime.sendMessage.bind(chrome.runtime);
+        chrome.runtime.sendMessage = (message) => {
+          if (message.type === 'status') globalThis.statusRequests += 1;
+          return send(message);
+        };
+      },
+      { id: tabId, url },
+    );
     await opened.goto(popup.url());
     return opened;
   };
@@ -1652,6 +1669,40 @@ try {
   await otherPage.goto('https://www.twitch.tv/demo');
 
   const pausePopup = await openPopupFor(twitchTabId, 'https://www.twitch.tv/demo');
+  // The popup asks once, and again only when the tab reports something new.
+  const reloadNotice = pausePopup.getByText('to apply');
+  const statusRequests = () => pausePopup.evaluate(() => globalThis.statusRequests);
+  const tabLine = pausePopup.locator('.ta-power-line');
+  const readTotal = () => pausePopup.locator('.ta-total').textContent();
+  await tabLine.getByText('Blocking an ad now').waitFor();
+  await delay(1_500);
+  const idleRequests = await statusRequests();
+  assert.ok(idleRequests <= 3, `${idleRequests} status requests`);
+  await delay(4_500);
+  assert.equal(await statusRequests(), idleRequests);
+  // A new page in the tab answers without the popup being opened again.
+  await page.reload();
+  await tabLine.getByText('No ads so far on Demo').waitFor();
+  const totalBefore = await readTotal();
+  await page.evaluate(() => fetch('https://edge.ads.twitch.tv/v1/ad'));
+  await tabLine.getByText('1 ad blocked on Demo').waitFor();
+  await pausePopup.waitForFunction(
+    (before) => document.querySelector('.ta-total').textContent !== before,
+    totalBefore,
+  );
+  // An ad that gets through only shows up in the page itself.
+  await page.evaluate(() => {
+    const countdown = document.createElement('span');
+    countdown.id = 'test-countdown';
+    countdown.dataset.aTarget = 'video-ad-countdown';
+    countdown.textContent = '0:10';
+    document.querySelector('.video-player').append(countdown);
+  });
+  await tabLine.getByText('Ad playing').waitFor();
+  await page.evaluate(() => document.getElementById('test-countdown').remove());
+  await tabLine.getByText('1 ad blocked on Demo').waitFor();
+  assert.ok((await statusRequests()) <= idleRequests + 8);
+
   const pauseBox = pausePopup.getByRole('combobox', { name: 'Pause Twitch' });
   const choosePause = async (name) => {
     await pauseBox.click();
@@ -1676,7 +1727,6 @@ try {
   await pausePopup.getByText('Resumes in 30 min').waitFor();
   await pausePopup.waitForFunction(() => document.activeElement?.role === 'combobox');
   assert.equal(await pauseBox.textContent(), '30 min left');
-  await pausePopup.getByText('Reload Twitch to apply').waitFor();
   assert.ok(await pausePopup.evaluate(() => document.documentElement.scrollHeight <= 600));
 
   await banner.waitFor();
@@ -1709,6 +1759,7 @@ try {
   await pausePopup.getByRole('heading', { name: 'Blocking is on' }).waitFor();
   await choosePause('Until I turn it back on');
   await pausePopup.getByText('Until you turn it back on').waitFor();
+  assert.equal(await reloadNotice.count(), 0);
   await banner.waitFor();
   await otherBanner.waitFor();
   await page.reload();
@@ -1718,6 +1769,41 @@ try {
   await otherPage.close();
   await choosePause('Off');
   await banner.waitFor({ state: 'hidden' });
+
+  // Every switch works in a page that was opened with all of them on.
+  const flip = async (id) => {
+    await pausePopup.locator('#' + id).click();
+    await pausePopup.waitForSelector('#' + id + ':enabled');
+  };
+  await flip('stream');
+  assert.equal(await fromPage(), nativeMedia);
+  assert.equal(await fromWorker(true), nativeMedia);
+  assert.equal(await banner.isVisible(), false);
+  await flip('stream');
+  assert.equal(await fromPage(), clean);
+  await flip('display');
+  await banner.waitFor();
+  assert.equal(await fromPage(), clean);
+  // The styles are missing from a page that was opened without them, and reach it later.
+  await page.reload();
+  assert.equal(await banner.isVisible(), true);
+  await flip('display');
+  await banner.waitFor({ state: 'hidden' });
+  await delay(300);
+  assert.equal(await reloadNotice.count(), 0);
+  // The page scripts cannot be added later, so only then a reload is needed.
+  await flip('platform-twitch');
+  await page.reload();
+  assert.equal(await fromPage(), nativeMedia);
+  await flip('platform-twitch');
+  await pausePopup.getByText('Reload Twitch to apply').waitFor();
+  await flip('platform-twitch');
+  await reloadNotice.waitFor({ state: 'hidden' });
+  await flip('platform-twitch');
+  await page.reload();
+  assert.equal(await fromPage(), clean);
+  await banner.waitFor({ state: 'hidden' });
+  await reloadNotice.waitFor({ state: 'hidden' });
 
   // Any other site can be paused from here too.
   await pausePopup.getByRole('button', { name: 'Kick', exact: true }).click();

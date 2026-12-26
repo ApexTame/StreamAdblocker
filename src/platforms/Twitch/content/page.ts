@@ -281,8 +281,10 @@ function installTwitchPage(): void {
       shield.setEnabled(incoming.indicator);
     }
 
-    if (typeof incoming.paused === 'boolean' && incoming.paused !== paused) {
-      paused = incoming.paused;
+    // Turning the video filter off stops it here too, and it can come back without a reload.
+    const nextPaused = incoming.paused === true || incoming.stream === false;
+    if (nextPaused !== paused) {
+      paused = nextPaused;
       const current = channelFromUrl(location.href);
       if (paused) hermes.clear(false);
       if (paused && current) reportActivity({ id: current, state: 'idle' });
@@ -311,7 +313,9 @@ function installTwitchPage(): void {
   });
   window.addEventListener('popstate', hermes.syncRoute);
   window.navigation?.addEventListener('currententrychange', hermes.syncRoute);
-  window.addEventListener('pagehide', () => {
+  window.addEventListener('pagehide', (event) => {
+    // The browser may show a page it keeps in memory again, and then blocking has to go on.
+    if (event.persisted) return;
     stopGapJumper();
     hermes.clear(false);
     workerHook.dispose();

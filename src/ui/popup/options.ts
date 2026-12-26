@@ -13,6 +13,10 @@ export interface PlatformOption {
   disabled?: boolean;
   /** The in-player notice applies to open tabs without a reload. */
   notice?: boolean;
+  /** The site settles the ads when playback starts, so a running stream keeps them. */
+  fromStart?: boolean;
+  /** Needs no page script, and the styles can be added to an open page. */
+  stylesOnly?: boolean;
   set: (on: boolean) => Settings;
 }
 
@@ -30,6 +34,7 @@ function twitchOptions(settings: Settings): PlatformOption[] {
       id: 'display',
       icon: 'banner',
       label: 'Banners & overlays',
+      stylesOnly: true,
       checked: settings.display,
       set: (display) => ({ ...settings, display }),
     },
@@ -53,6 +58,7 @@ function kickOptions(settings: Settings): PlatformOption[] {
       icon: 'live',
       label: 'Live ads',
       kind: 'live',
+      fromStart: true,
       checked: kick.live,
       set: (live) => ({ ...settings, kick: { ...kick, live } }),
     },
@@ -61,6 +67,7 @@ function kickOptions(settings: Settings): PlatformOption[] {
       icon: 'vod',
       label: 'VOD ads',
       kind: 'vod',
+      fromStart: true,
       checked: kick.vod,
       set: (vod) => ({ ...settings, kick: { ...kick, vod } }),
     },
@@ -100,6 +107,7 @@ function peacockOptions(settings: Settings): PlatformOption[] {
       icon: 'movies',
       label: 'Shows & movies',
       kind: 'vod',
+      fromStart: true,
       checked: peacock.vod,
       set: (vod) => ({ ...settings, peacock: { ...peacock, vod } }),
     },
@@ -108,6 +116,7 @@ function peacockOptions(settings: Settings): PlatformOption[] {
       icon: 'live',
       label: 'Live & sports',
       kind: 'live',
+      fromStart: true,
       checked: peacock.live,
       set: (live) => ({ ...settings, peacock: { ...peacock, live } }),
     },

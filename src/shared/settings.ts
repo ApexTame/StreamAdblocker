@@ -81,7 +81,7 @@ const defaults: Settings = {
 export type PlatformTotals = Record<PlatformId, number>;
 
 const TOTAL_BLOCKED_KEY = 'totalBlocked';
-const BLOCKED_BY_PLATFORM_KEY = 'blockedByPlatform';
+export const BLOCKED_BY_PLATFORM_KEY = 'blockedByPlatform';
 
 function sanitizeCount(raw: unknown): number {
   return typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 0;
@@ -229,6 +229,20 @@ export function parseSettings(value: unknown): Settings | undefined {
     youtube,
     pausedUntil: parsePausedSites(candidate.pausedUntil),
   };
+}
+
+/** Everything one platform's pages use, to tell whether a save concerns them. */
+export function settingsKey(settings: Settings, id: PlatformId): string {
+  const { platforms, pausedUntil, stream, display, indicator, whitelist } = settings;
+  const own = id === 'twitch' ? { stream, display, indicator, whitelist } : settings[id];
+  return JSON.stringify([platforms[id], pausedUntil[id], own]);
+}
+
+/** Whether a platform's banner styles apply, or undefined where it has none. */
+export function usesBannerStyles(settings: Settings, id: PlatformId): boolean | undefined {
+  if (id === 'twitch') return settings.platforms.twitch && settings.display;
+  if (id === 'youtube') return settings.platforms.youtube && settings.youtube.banners;
+  return undefined;
 }
 
 export async function readSettings(): Promise<Settings> {

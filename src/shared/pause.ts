@@ -4,7 +4,7 @@ export const UNTIL_RESUMED = Number.MAX_SAFE_INTEGER;
 /** Longer ends come from a changed clock or broken storage. */
 const MAX_PAUSE_MS = 60 * 60_000;
 
-/** Marks a paused page, so that the styles that hide banners stop applying. */
+/** Marks a page on which the styles that hide banners must not apply. */
 const PAUSED_ATTR = 'data-ta-paused';
 const HINT_KEY = 'ta_paused_until';
 
@@ -25,8 +25,11 @@ export function readPauseHint(): number {
   }
 }
 
-export function markPagePaused(until: number): void {
-  document.documentElement.toggleAttribute(PAUSED_ATTR, until > 0);
+export function allowBanners(allowed: boolean): void {
+  document.documentElement.toggleAttribute(PAUSED_ATTR, allowed);
+}
+
+export function savePauseHint(until: number): void {
   try {
     if (until > 0) window.localStorage.setItem(HINT_KEY, String(until));
     else window.localStorage.removeItem(HINT_KEY);

@@ -1,8 +1,8 @@
-import { api } from '../../../shared/api.ts';
 import {
   createSettingsWatcher,
   createTabTracker,
   reportTabBadge,
+  serveStatus,
   watchNavigation,
 } from '../../../shared/bridge.ts';
 import { isActivity } from '../../../shared/types.ts';
@@ -74,8 +74,7 @@ function readPeacockTitleInfo(asset?: string): { avatar?: string; displayName?: 
   };
 }
 
-api.runtime.onMessage.addListener((message, sender, reply) => {
-  if (sender.id !== api.runtime.id || message?.type !== 'counters') return;
+serveStatus(() => {
   const asset = tracker.sync();
-  reply({ ...tracker.current(), backups: 0, adPlaying: false, ...readPeacockTitleInfo(asset) });
-});
+  return { ...tracker.current(), adPlaying: false, ...readPeacockTitleInfo(asset) };
+}, settingsWatcher.hooked);

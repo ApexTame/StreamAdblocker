@@ -5,6 +5,17 @@ import type { ProtectionState } from '../shared/types.ts';
 const BADGE_COLOR = '#101c3f';
 const BADGE_TEXT_COLOR = '#ffffff';
 
+let colors: Promise<unknown> | undefined;
+
+// The colors never change, so they are set once for all tabs instead of with every count.
+function setBadgeColors(): Promise<unknown> {
+  colors ??= Promise.all([
+    api.action.setBadgeBackgroundColor({ color: BADGE_COLOR }),
+    api.action.setBadgeTextColor?.({ color: BADGE_TEXT_COLOR }),
+  ]);
+  return colors;
+}
+
 export async function updateTabBadge(
   tabId: number,
   blocked: number,
@@ -14,13 +25,8 @@ export async function updateTabBadge(
   const shouldHide = (state !== 'ready' && state !== 'blocking') || blocked <= 0;
   const text = shouldHide ? '' : formatBadgeCount(blocked);
   try {
+    if (text) await setBadgeColors();
     await api.action.setBadgeText({ tabId, text });
-    if (text) {
-      await api.action.setBadgeBackgroundColor({ tabId, color: BADGE_COLOR });
-      if (typeof api.action.setBadgeTextColor === 'function') {
-        await api.action.setBadgeTextColor({ tabId, color: BADGE_TEXT_COLOR });
-      }
-    }
   } catch {
     // Tab may have closed while updating the toolbar badge.
   }

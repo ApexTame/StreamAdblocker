@@ -1,5 +1,6 @@
 import { extractYouTubePlayerProfile } from '../../../api/YouTube/profile.ts';
 import { setBounded } from '../../../shared/bounded.ts';
+import { savePageCache } from '../../../shared/pageCache.ts';
 import { readPauseHint } from '../../../shared/pause.ts';
 import type { Activity } from '../../../shared/types.ts';
 import { isYouTubeCreatorId, youtubeIdFromUrl } from '../channel.ts';
@@ -37,14 +38,6 @@ function readCachedConfig(): YouTubeRuntimeConfig {
     };
   } catch {
     return { ...DEFAULT_CONFIG };
-  }
-}
-
-function writeCachedConfig(config: YouTubeRuntimeConfig): void {
-  try {
-    window.localStorage.setItem(CONFIG_CACHE_KEY, JSON.stringify(config));
-  } catch {
-    // Ignore storage quota / private mode failures.
   }
 }
 
@@ -118,7 +111,11 @@ function installYouTubePage(): void {
   installYouTubeNetworkHook(hookContext);
   // Live chat frames never hold a player but add messages constantly.
   if (!location.pathname.startsWith('/live_chat')) {
-    window.addEventListener('pagehide', startYouTubePlayerShield(hookContext));
+    const stopShield = startYouTubePlayerShield(hookContext);
+    window.addEventListener('pagehide', (event) => {
+      // The browser may show a page it keeps in memory again, and then blocking has to go on.
+      if (!event.persisted) stopShield();
+    });
   }
 
   function applyIncomingSettings(raw: unknown): void {
@@ -142,7 +139,7 @@ function installYouTubePage(): void {
       banners: typeof next.banners === 'boolean' ? next.banners : state.config.banners,
     };
     if (state.paused || !state.config.video) state.recoveryMode = undefined;
-    writeCachedConfig(state.config);
+    savePageCache(CONFIG_CACHE_KEY, state.config);
   }
 
   window.addEventListener('message', (event) => {

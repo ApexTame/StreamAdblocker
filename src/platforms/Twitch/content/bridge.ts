@@ -2,26 +2,26 @@ import {
   fetchTwitchChannelProfile,
   type TwitchChannelProfile,
 } from '../../../api/Twitch/profile.ts';
-import { api } from '../../../shared/api.ts';
 import { addBounded, setBounded } from '../../../shared/bounded.ts';
-import { createSettingsWatcher, reportTabBadge, watchNavigation } from '../../../shared/bridge.ts';
-import { isActivity, isAdBlockedEvent, type BlockSource } from '../../../shared/types.ts';
+import {
+  createSettingsWatcher,
+  reportTabBadge,
+  serveStatus,
+  watchNavigation,
+} from '../../../shared/bridge.ts';
+import { isActivity, isAdBlockedEvent } from '../../../shared/types.ts';
 import { channelFromUrl, isTrustedAvatarUrl } from '../channel.ts';
 
 interface ChannelStats {
   channel: string | undefined;
   state: 'ready' | 'blocking';
-  source: BlockSource | undefined;
   blocked: number;
-  backups: number;
 }
 
 const fresh = (channel?: string): ChannelStats => ({
   channel,
   state: 'ready',
-  source: undefined,
   blocked: 0,
-  backups: 0,
 });
 
 let stats: ChannelStats = fresh(channelFromUrl(location.href));
@@ -109,9 +109,7 @@ function detectDomSubscribed(channel?: string): boolean {
     const displayName = gqlProfiles.get(channel)?.displayName?.toLowerCase();
     if (!heading || heading === channel || heading === displayName) {
       addBounded(subscribedChannels, channel, 128, stats.channel);
-      stats.state = 'ready';
-      stats.source = undefined;
-      stats.blocked = 0;
+      stats = fresh(channel);
       reportBadge(0);
       window.postMessage({ twitchAdblockerDomSub: { channel, subscribed: true } }, location.origin);
       return true;
@@ -188,9 +186,7 @@ window.addEventListener('message', (event) => {
     if (subStatus.subscribed) {
       addBounded(subscribedChannels, channel, 128, stats.channel);
       if (stats.channel === channel) {
-        stats.state = 'ready';
-        stats.source = undefined;
-        stats.blocked = 0;
+        stats = fresh(channel);
         reportBadge(0);
       }
     } else if (subscribedChannels.delete(channel) && stats.channel === channel) {
@@ -213,29 +209,13 @@ window.addEventListener('message', (event) => {
   if (!isActivity(activity)) return;
   const channel = syncChannel();
   if (!channel || activity.id !== channel) return;
-  if (isSubscribed(channel)) {
-    stats.state = 'ready';
-    stats.source = undefined;
-    stats.blocked = 0;
-    reportBadge(0);
-    return;
-  }
-  if (activity.state === 'blocking') {
-    let delta = 0;
-    if (stats.state !== 'blocking') {
-      stats.blocked++;
-      delta = 1;
-    }
-    if (activity.source === 'backup' || activity.source === 'archive') stats.backups++;
-    stats.state = 'blocking';
-    stats.source = activity.source;
-    reportBadge(delta);
-  } else {
-    const changed = stats.state !== 'ready';
-    stats.state = 'ready';
-    stats.source = undefined;
-    if (changed) reportBadge(0);
-  }
+  // The page repeats its state with every playlist, and only a change is worth a report.
+  if (isSubscribed(channel)) return;
+  const state = activity.state === 'blocking' ? 'blocking' : 'ready';
+  if (stats.state === state) return;
+  stats.state = state;
+  if (state === 'blocking') stats.blocked++;
+  reportBadge(state === 'blocking' ? 1 : 0);
 });
 
 function readChannelProfile(channel?: string): TwitchChannelProfile {
@@ -314,23 +294,27 @@ function readChannelProfile(channel?: string): TwitchChannelProfile {
   return profile;
 }
 
-api.runtime.onMessage.addListener((message, sender, reply) => {
-  if (sender.id !== api.runtime.id || message?.type !== 'counters') return;
-  const channel = syncChannel();
-  const subscribed = detectDomSubscribed(channel);
-  const countdown = document.querySelector(
-    ':is([data-a-target="video-player"], .video-player) [data-a-target="video-ad-countdown"]',
-  );
-  const adPlaying = Boolean(
-    !subscribed && countdown?.textContent?.trim() && countdown.getClientRects().length,
-  );
-  const counters = { ...stats, kinds: { video: stats.blocked }, adPlaying, subscribed };
-  const profile = readChannelProfile(channel);
-  if (channel && !profile.avatar) {
-    void fetchProfile(channel).then(() => {
-      reply({ ...counters, ...readChannelProfile(channel) });
-    });
-    return true;
-  }
-  reply({ ...counters, ...profile });
-});
+serveStatus(
+  () => {
+    const channel = syncChannel();
+    const subscribed = detectDomSubscribed(channel);
+    const countdown = document.querySelector(
+      ':is([data-a-target="video-player"], .video-player) [data-a-target="video-ad-countdown"]',
+    );
+    const adPlaying = Boolean(
+      !subscribed && countdown?.textContent?.trim() && countdown.getClientRects().length,
+    );
+    return {
+      ...stats,
+      kinds: { video: stats.blocked },
+      adPlaying,
+      subscribed,
+      ...readChannelProfile(channel),
+    };
+  },
+  settingsWatcher.hooked,
+  () => {
+    const { channel } = stats;
+    return channel && !gqlProfiles.get(channel)?.avatar ? fetchProfile(channel) : undefined;
+  },
+);

@@ -14,7 +14,8 @@ import { isPlatformBlocking, platformOptions, setPlatformEnabled } from '../opti
 import { readPause, setPause } from '../pause.ts';
 import { isBlockingHere, setBlockingHere } from '../power.ts';
 import { summarizeTab } from '../tabSummary.ts';
-import type { ActiveTab, ReloadTarget } from '../usePopupState.ts';
+import type { ReloadTarget } from '../reload.ts';
+import type { ActiveTab } from '../usePopupState.ts';
 
 interface HomeViewProps {
   settings: Settings;
@@ -24,7 +25,7 @@ interface HomeViewProps {
   busy: boolean;
   error: string;
   returning: boolean;
-  onSave: (next: Settings, reloadTarget?: ReloadTarget) => void;
+  onSave: (next: Settings) => void;
   onOpenChangelog: () => void;
   onReload: () => void;
 }
@@ -58,7 +59,7 @@ export function HomeView({
 
   function togglePower() {
     const next = paused ? settings : setBlockingHere(settings, !on, tab);
-    onSave(tab ? setPause(next, tab.platform, 0) : next, tab?.platform ?? 'all');
+    onSave(tab ? setPause(next, tab.platform, 0) : next);
   }
 
   return (
@@ -92,10 +93,8 @@ export function HomeView({
         counts={active && tab?.platform === selected ? tab.status?.kinds : undefined}
         options={platformOptions(settings, selected)}
         busy={busy}
-        onToggle={(enabled) => onSave(setPlatformEnabled(settings, selected, enabled), selected)}
-        onToggleOption={(option, checked) =>
-          onSave(option.set(checked), option.notice ? undefined : selected)
-        }
+        onToggle={(enabled) => onSave(setPlatformEnabled(settings, selected, enabled))}
+        onToggleOption={(option, checked) => onSave(option.set(checked))}
       >
         <PauseOption
           key={selected}
@@ -103,7 +102,7 @@ export function HomeView({
           until={readPause(settings, selected)}
           available={isPlatformBlocking(settings, selected)}
           busy={busy}
-          onPause={(until) => onSave(setPause(settings, selected, until), selected)}
+          onPause={(until) => onSave(setPause(settings, selected, until))}
         />
       </PlatformOptions>
 

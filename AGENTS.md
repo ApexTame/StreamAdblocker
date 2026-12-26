@@ -17,6 +17,7 @@ Find the root cause, make the smallest correct change, and remove complexity tha
 - **Session correlation and low-res lock-in.** Twitch ties ad state to `Authorization`, `X-Device-Id`, and `Client-Session-Id`, and reuses session IDs on cached masters. Anonymous backup requests must strip all three headers, and any temporary 480p fallback must periodically probe fresh HD sessions instead of staying locked on 480p for the full break.
 - **Stale playlists and worker races.** Twitch creates its player worker from a Blob URL and may revoke it immediately, and a switched backup stream can restart `EXT-X-MEDIA-SEQUENCE` at zero. Preserve bounded Blob capture, monotonic live sequence alignment, and generation checks so late responses never revive an ended break.
 - **One-way state doors and leaks.** Every state transition needs a clean way back and visible status (480p -> HD upgrade, whitelisted -> resume blocking, paused -> active, overlay mounted -> cleared). Release timers, listeners, Shadow DOM overlays, and worker references on navigation, channel switches, disable/re-enable, or `pagehide`.
+- **Work in idle or many tabs.** Every open tab hears every storage change, and every page changes its DOM all the time. Compare `settingsKey` before acting on a save, report only state changes to the background, and let page changes that cannot matter wait for the slow scans. Pages kept in memory (`pagehide` with `persisted`) come back, so do not tear blocking down there.
 - **YouTube anti-adblock integrity traps.** Never hide `#player-ads` directly with CSS, never strip `adBreakHeartbeatParams` or `bkaEnforcementMessageViewModel`, and never block `/api/stats/watchtime`, `/api/stats/playback`, `/api/stats/qoe`, or `jnn-pa.googleapis.com`. Keep native-looking `Proxy` hooks, neutralize `onAbnormalityDetected`, and preserve real captchas during `UNPLAYABLE` recovery.
 
 ## Cover the affected paths
@@ -40,11 +41,13 @@ Exercise the applicable cases and state clearly what was tested with controlled 
 | Unit tests only            | `npm test` (`node --test tests/*.test.ts`)                                                                |
 | Chromium integration test  | `npm run test:extension` (Playwright against `dist/chrome-mv3`)                                           |
 | Firefox integration test   | `npm run test:firefox` (WebDriver BiDi against `dist/firefox-mv3`; set `FIREFOX_PATH` if it is not found) |
+| Leak test                  | `npm run test:leaks` (repeated navigation, pauses, and popup visits on every site, and back/forward)      |
 | Live site check            | `npm run test:live` (real YouTube, Twitch, and Kick in a desktop Chromium; run it before each release)    |
 | Release                    | `npm version patch -m "chore(release): Bump version to %s"`, then `git push --follow-tags`                |
 | Format all files           | `npm run format`                                                                                          |
 
 - Fix lint, format, typecheck, knip, and test failures before handoff. Run `npm run check`, `npm run test:extension`, and `npm run test:firefox` after changes affecting playback, background, content scripts, or popup/overlay UI.
+- Run `npm run test:leaks` too after changes to workers, listeners, timers, observers, or navigation. When a site changes, `npm run test:live` names the part of it that blocking no longer finds; add the parts new code relies on there.
 - When preparing a release, run `npm run package` after the version bump and hand over the ZIPs in `release/` for the store uploads. Building locally is faster than downloading them from the GitHub release, which the pushed `v*` tag creates for everyone else (`.github/workflows/release.yml`).
 - Run `git diff --check` before committing or handing off. Distinguish controlled Playwright/unit checks from live Twitch observations and note any unverified browser or live ad-break paths.
 

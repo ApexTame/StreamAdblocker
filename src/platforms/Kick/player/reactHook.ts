@@ -39,8 +39,12 @@ interface Subscriber {
 }
 
 const MIN_SCAN_INTERVAL_MS = 200;
-// New chat messages never mount ad components, so they only trigger an occasional safety scan.
-const CHAT_SCAN_INTERVAL_MS = 1_000;
+// Chat messages, pictures, and text never mount ad components, so they only trigger an
+// occasional safety scan.
+const MINOR_SCAN_INTERVAL_MS = 1_000;
+const HIDDEN_MINOR_SCAN_INTERVAL_MS = 5_000;
+// Long pages take longer to scan, so scanning never uses more than this share of the time.
+const MAX_SCAN_SHARE = 1 / 20;
 const CHAT_MESSAGES_SELECTOR = '#chatroom-messages';
 const rootKeyCache = new WeakMap<Document, string>();
 const watchers = new WeakMap<Document, ReturnType<typeof createDocumentWatcher>>();
@@ -75,12 +79,24 @@ function getReactRoot(doc: Document): ReactFiber | null {
   return null;
 }
 
+function isPlainContent(node: Node): boolean {
+  return node.nodeType === Node.TEXT_NODE || node instanceof HTMLImageElement;
+}
+
+function isMinorChange({ type, target, addedNodes, removedNodes }: MutationRecord): boolean {
+  const element = target instanceof Element ? target : target.parentElement;
+  if (element?.closest(CHAT_MESSAGES_SELECTOR)) return true;
+  if (type === 'attributes') return target instanceof HTMLImageElement;
+  return [...addedNodes, ...removedNodes].every(isPlainContent);
+}
+
 function createDocumentWatcher(doc: Document) {
   const subscribers = new Set<Subscriber>();
   let frame = 0;
   let timer = 0;
   let lastScanAt = 0;
-  let chatScanPending = false;
+  let lastScanMs = 0;
+  let minorScanPending = false;
 
   const cancel = () => {
     if (frame) {
@@ -91,14 +107,14 @@ function createDocumentWatcher(doc: Document) {
       window.clearTimeout(timer);
       timer = 0;
     }
-    chatScanPending = false;
+    minorScanPending = false;
   };
 
   // Traverse the React fiber tree once per scan and fan out to all active subscribers.
   const scan = () => {
     frame = 0;
     timer = 0;
-    chatScanPending = false;
+    minorScanPending = false;
     lastScanAt = performance.now();
     const active = [...subscribers];
     if (!active.length) return;
@@ -118,15 +134,16 @@ function createDocumentWatcher(doc: Document) {
     for (const sub of active) {
       if (subscribers.has(sub)) sub.commit();
     }
+    lastScanMs = performance.now() - lastScanAt;
   };
 
-  const schedule = (interval = MIN_SCAN_INTERVAL_MS) => {
+  const schedule = (interval: number, minor = false) => {
     if (!subscribers.size) return;
-    const chatOnly = interval === CHAT_SCAN_INTERVAL_MS;
-    if (chatScanPending && !chatOnly) cancel();
+    if (minorScanPending && !minor) cancel();
     if (frame || timer) return;
-    chatScanPending = chatOnly;
-    const remaining = interval - (performance.now() - lastScanAt);
+    minorScanPending = minor;
+    const rest = Math.min(lastScanMs / MAX_SCAN_SHARE, MINOR_SCAN_INTERVAL_MS);
+    const remaining = (interval && Math.max(interval, rest)) - (performance.now() - lastScanAt);
     if (remaining > 8) {
       timer = window.setTimeout(scan, Math.ceil(remaining));
     } else if (doc.hidden) {
@@ -137,18 +154,11 @@ function createDocumentWatcher(doc: Document) {
   };
 
   const observer = new MutationObserver((records) => {
-    let chatChanged = false;
-    for (const record of records) {
-      const target = record.target instanceof Element ? record.target : record.target.parentElement;
-      if (target?.closest(CHAT_MESSAGES_SELECTOR)) {
-        chatChanged = true;
-        continue;
-      }
-      if (target?.closest(`[${OVERLAY_ATTR}]`)) continue;
-      schedule();
-      return;
+    if (records.every(isMinorChange)) {
+      schedule(doc.hidden ? HIDDEN_MINOR_SCAN_INTERVAL_MS : MINOR_SCAN_INTERVAL_MS, true);
+    } else {
+      schedule(MIN_SCAN_INTERVAL_MS);
     }
-    if (chatChanged) schedule(CHAT_SCAN_INTERVAL_MS);
   });
   observer.observe(doc, {
     childList: true,

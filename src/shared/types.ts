@@ -33,15 +33,15 @@ export interface AdBlockedEvent {
   id?: string;
 }
 
+/** An open popup connects to its tab under this name, to hear when the page changes. */
+export const STATUS_PORT = 'status';
+
 export interface TabStatus {
   state: ProtectionState;
-  source?: BlockSource | undefined;
   adPlaying: boolean;
   blocked: number;
   /** How much of it each switch blocked. */
   kinds: AdCounts;
-  backups: number;
-  totalBlocked: number;
   /** YouTube creator behind the current video, used by the allow list. */
   creatorId?: string | undefined;
   avatar?: string | undefined;

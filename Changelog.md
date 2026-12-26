@@ -1,6 +1,10 @@
 # December 26, 2026
 
 - Added: Pause blocking on any site for 5 to 30 minutes, or until you turn it back on.
+- Improved: Settings now apply to open pages right away. The popup only asks for a reload when a page really needs one.
+- Improved: The popup updates the moment something changes, instead of checking every two seconds.
+- Improved: Less background work with several streams open, in busy chats, and while scrolling.
+- Fixed: Blocking keeps working when you use the back button to return to a page.
 - Fixed: YouTube videos no longer stay muted when blocking is turned off during an ad.
 - Fixed: The popup now clearly shows when you're subscribed to a Twitch channel.
 

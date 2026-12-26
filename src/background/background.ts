@@ -8,7 +8,9 @@ import {
   parseSettings,
   readPlatformTotals,
   readSettings,
+  settingsKey,
   writePlatformTotals,
+  type PlatformTotals,
   type Settings,
 } from '../shared/settings.ts';
 import { readAdCounts, type ProtectionState, type TabStatus } from '../shared/types.ts';
@@ -52,19 +54,34 @@ function sanitizeCount(raw: unknown): number {
   return typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, Math.floor(raw)) : 0;
 }
 
-async function apply(settings: Settings) {
+interface BrowserPlan {
+  scripts: { enabled: boolean; definition: chrome.scripting.RegisteredContentScript }[];
+  rulesets: Record<'display' | 'youtube_display', boolean>;
+}
+
+/** What the browser has to run on its own for these settings. */
+function planFor(settings: Settings): BrowserPlan {
+  const { platforms, youtube } = settings;
+  return {
+    scripts: PLATFORM_HANDLERS.flatMap((handler) => handler.scripts(settings)),
+    rulesets: {
+      display: platforms.twitch && settings.display,
+      youtube_display: platforms.youtube && (youtube.video || youtube.banners),
+    },
+  };
+}
+
+async function apply({ scripts, rulesets }: BrowserPlan) {
   const existingIds = new Set(
     (await api.scripting.getRegisteredContentScripts()).map((script) => script.id),
   );
   const toRegister: chrome.scripting.RegisteredContentScript[] = [];
   const toUnregister: string[] = [];
 
-  for (const handler of PLATFORM_HANDLERS) {
-    for (const { enabled, definition } of handler.scripts(settings)) {
-      const registered = existingIds.has(definition.id);
-      if (enabled && !registered) toRegister.push(definition);
-      else if (!enabled && registered) toUnregister.push(definition.id);
-    }
+  for (const { enabled, definition } of scripts) {
+    const registered = existingIds.has(definition.id);
+    if (enabled && !registered) toRegister.push(definition);
+    else if (!enabled && registered) toUnregister.push(definition.id);
   }
 
   if (toUnregister.length > 0) {
@@ -74,19 +91,18 @@ async function apply(settings: Settings) {
     await api.scripting.registerContentScripts(toRegister);
   }
 
-  const twitchDisplay = settings.platforms.twitch && settings.display;
-  const youtubeRules =
-    settings.platforms.youtube && (settings.youtube.video || settings.youtube.banners);
   const enableRulesetIds: string[] = [];
   const disableRulesetIds: string[] = [];
-  (twitchDisplay ? enableRulesetIds : disableRulesetIds).push('display');
-  (youtubeRules ? enableRulesetIds : disableRulesetIds).push('youtube_display');
+  for (const [id, enabled] of Object.entries(rulesets)) {
+    (enabled ? enableRulesetIds : disableRulesetIds).push(id);
+  }
   await api.declarativeNetRequest.updateEnabledRulesets({
     ...(enableRulesetIds.length ? { enableRulesetIds } : {}),
     ...(disableRulesetIds.length ? { disableRulesetIds } : {}),
   });
 }
 
+// Only this worker writes the settings, so its copy stays right for as long as it runs.
 let cachedSettings: Settings | undefined;
 async function getSettingsCached(): Promise<Settings> {
   if (cachedSettings) return cachedSettings;
@@ -101,57 +117,79 @@ function refresh(settings?: Settings) {
     .catch(() => {})
     .then(async () => {
       const previous = await getSettingsCached();
+      if (!settings) {
+        await apply(planFor(previous));
+        await syncBadgesForSettings(previous, PLATFORM_HANDLERS);
+        return;
+      }
+      const changed = PLATFORM_HANDLERS.filter(
+        ({ id }) => settingsKey(settings, id) !== settingsKey(previous, id),
+      );
+      if (changed.length === 0) return;
+      const plan = planFor(settings);
+      const previousPlan = planFor(previous);
+      const planChanged = JSON.stringify(plan) !== JSON.stringify(previousPlan);
       try {
-        const next = settings ?? previous;
-        await apply(next);
-        if (settings) {
-          cachedSettings = settings;
-          await api.storage.local.set(settings);
-        }
-        await syncBadgesForSettings(next);
+        if (planChanged) await apply(plan);
+        cachedSettings = settings;
+        await api.storage.local.set(settings);
+        await syncBadgesForSettings(settings, changed);
       } catch (error) {
-        if (settings) {
-          cachedSettings = previous;
-          await apply(previous);
-        }
+        cachedSettings = previous;
+        if (planChanged) await apply(previousPlan);
         throw error;
       }
     });
   return pending;
 }
 
-// Coalesce bursty per-tab ad block increments into a single storage.local write.
+// Several tabs can block ads at once, so their counts share one write a second.
+const TOTALS_WRITE_MS = 1_000;
 const pendingDeltas = new Map<PlatformId, number>();
-let totalQueue = Promise.resolve();
-let totalFlushScheduled = false;
+let storedTotals: Promise<PlatformTotals> | undefined;
+let totalsTimer: ReturnType<typeof setTimeout> | undefined;
 
 function addTotalBlocked(platform: PlatformId, delta: number) {
   if (!Number.isInteger(delta) || delta <= 0) return;
-  const clamped = Math.min(delta, 50);
-  pendingDeltas.set(platform, (pendingDeltas.get(platform) ?? 0) + clamped);
-  if (totalFlushScheduled) return;
-  totalFlushScheduled = true;
-  queueMicrotask(() => {
-    totalFlushScheduled = false;
-    const batch = [...pendingDeltas.entries()];
-    pendingDeltas.clear();
-    if (batch.length === 0) return;
-    totalQueue = totalQueue
-      .catch(() => {})
-      .then(async () => {
-        const totals = await readPlatformTotals();
-        for (const [id, count] of batch) {
-          totals[id] = Math.max(0, Math.floor(totals[id] + count));
-        }
-        await writePlatformTotals(totals);
-      });
-  });
+  pendingDeltas.set(platform, (pendingDeltas.get(platform) ?? 0) + Math.min(delta, 50));
+  totalsTimer ??= setTimeout(() => {
+    totalsTimer = undefined;
+    void writeTotals();
+  }, TOTALS_WRITE_MS);
 }
 
-async function syncBadgesForSettings(settings: Settings) {
+async function writeTotals() {
+  storedTotals ??= readPlatformTotals();
+  let totals: PlatformTotals;
+  try {
+    totals = await storedTotals;
+  } catch {
+    storedTotals = undefined;
+    return;
+  }
+  for (const [id, count] of pendingDeltas) totals[id] += count;
+  pendingDeltas.clear();
+  // After a failed write, the next one still holds these counts.
+  await writePlatformTotals(totals).catch(() => {});
+}
+
+/** Adds the styles to a page that was opened while they were off. */
+async function insertBannerStyles(tabId: number, frameId: number, url: string) {
+  const platform = platformFromUrl(url);
+  if (!platform) return;
+  const files = PLATFORM_REGISTRY[platform]
+    .scripts(await getSettingsCached())
+    .flatMap(({ enabled, definition }) => (enabled && definition.css) || []);
+  if (files.length === 0) return;
+  await api.scripting
+    .insertCSS({ target: { tabId, frameIds: [frameId] }, files })
+    .catch(() => undefined);
+}
+
+async function syncBadgesForSettings(settings: Settings, handlers: readonly PlatformHandler[]) {
   try {
     const groups = await Promise.all(
-      PLATFORM_HANDLERS.map(
+      handlers.map(
         async (handler) => [handler, await api.tabs.query({ url: handler.urlPattern })] as const,
       ),
     );
@@ -277,11 +315,7 @@ async function restoreTabBadge(
 
 async function tabStatus(tabId: number): Promise<TabStatus> {
   const gen = bumpBadgeGen(tabId);
-  const [settings, tab, totals] = await Promise.all([
-    getSettingsCached(),
-    api.tabs.get(tabId),
-    readPlatformTotals(),
-  ]);
+  const [settings, tab] = await Promise.all([getSettingsCached(), api.tabs.get(tabId)]);
   const url = tab.url ?? '';
   const platform = platformFromUrl(url) ?? 'twitch';
   const handler = PLATFORM_REGISTRY[platform];
@@ -337,25 +371,14 @@ async function tabStatus(tabId: number): Promise<TabStatus> {
   }
   return {
     state,
-    source: typeof current?.source === 'string' ? current.source : undefined,
     adPlaying: current?.adPlaying === true,
     blocked,
     kinds: readAdCounts(current?.kinds),
-    backups: typeof current?.backups === 'number' ? current.backups : 0,
-    totalBlocked: totals[platform],
     creatorId: isYouTubeCreatorId(current?.creatorId) ? current.creatorId : undefined,
     avatar,
     displayName,
   };
 }
-
-api.storage.onChanged.addListener((changes, area) => {
-  if (area !== 'local') return;
-  const keys = Object.keys(changes);
-  if (keys.some((key) => key !== 'blockedByPlatform' && key !== 'totalBlocked')) {
-    cachedSettings = undefined;
-  }
-});
 
 api.runtime.onInstalled.addListener(() => {
   void refresh();
@@ -397,6 +420,11 @@ api.runtime.onMessage.addListener((message, sender, reply) => {
       );
       return updateTabBadge(tabId, blocked, effectiveState);
     });
+    return;
+  }
+
+  if (message.type === 'styles' && sender.tab?.id !== undefined) {
+    void insertBannerStyles(sender.tab.id, sender.frameId ?? 0, sender.url ?? '');
     return;
   }
 

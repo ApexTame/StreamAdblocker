@@ -1,4 +1,5 @@
 import { createAdShield } from '../../../shared/overlay.ts';
+import { savePageCache } from '../../../shared/pageCache.ts';
 import { readPauseHint } from '../../../shared/pause.ts';
 import type { Activity } from '../../../shared/types.ts';
 import { getKickRoute, kickChannelFromUrl } from '../channel.ts';
@@ -52,14 +53,6 @@ function readCachedPreferences(): KickPreferences {
   }
 }
 
-function writeCachedPreferences(next: KickPreferences): void {
-  try {
-    window.localStorage.setItem(CACHE_KEY, JSON.stringify(next));
-  } catch {
-    // Blocking continues via in-memory settings when storage is unavailable.
-  }
-}
-
 function preferencesEqual(left: KickPreferences, right: KickPreferences): boolean {
   return (
     left.live === right.live &&
@@ -99,7 +92,7 @@ function isValidWorkerReport(value: unknown): value is KickWorkerReport {
 
 let preferences = readPauseHint() > 0 ? DISABLED_KICK_PREFERENCES : readCachedPreferences();
 let cancellation = new AbortController();
-let nativeBlocker: ReturnType<typeof startKickNativeBlocker> | undefined;
+let stopPageWatchers = (): void => {};
 const shield = createAdShield({ currentId: () => kickChannelFromUrl(location.href) });
 shield.setEnabled(preferences.indicator && (preferences.live || preferences.vod));
 
@@ -230,11 +223,32 @@ function syncWorkers(): void {
   for (const worker of workers) worker.synchronize();
 }
 
-function syncNativeBlocker(): void {
-  nativeBlocker?.dispose();
-  nativeBlocker = hasKickBlockingEnabled(preferences)
-    ? startKickNativeBlocker(window, policy, reportBlocked)
-    : undefined;
+// Resynchronizes reused IVS workers whenever Kick mounts a new video player across SPA navigations.
+function watchPlayers(): () => void {
+  return watchReactComponents<Record<string, unknown>, null>({
+    document: window.document,
+    prop: 'id',
+    identify: (fiber) =>
+      fiber.type === 'video' && fiber.memoizedProps?.id === 'video-player'
+        ? { key: `${location.pathname}${location.search}`, data: null }
+        : null,
+    hook: () => {
+      syncWorkers();
+      return () => undefined;
+    },
+  });
+}
+
+function syncPageWatchers(): void {
+  stopPageWatchers();
+  stopPageWatchers = () => {};
+  if (!hasKickBlockingEnabled(preferences)) return;
+  const { dispose } = startKickNativeBlocker(window, policy, reportBlocked);
+  const stopPlayerSync = watchPlayers();
+  stopPageWatchers = () => {
+    dispose();
+    stopPlayerSync();
+  };
 }
 
 installKickPlaybackInterceptor(window, {
@@ -248,30 +262,16 @@ installKickPlaybackInterceptor(window, {
   },
 });
 
-syncNativeBlocker();
-
-// Resynchronize reused IVS workers whenever Kick mounts a new video player across SPA navigations.
-const stopPlayerSync = watchReactComponents<Record<string, unknown>, null>({
-  document: window.document,
-  prop: 'id',
-  identify: (fiber) =>
-    fiber.type === 'video' && fiber.memoizedProps?.id === 'video-player'
-      ? { key: `${location.pathname}${location.search}`, data: null }
-      : null,
-  hook: () => {
-    syncWorkers();
-    return () => undefined;
-  },
-});
+syncPageWatchers();
 
 window.addEventListener('pageshow', syncWorkers);
 window.addEventListener('popstate', syncWorkers);
 window.navigation?.addEventListener('currententrychange', syncWorkers);
-window.addEventListener('pagehide', () => {
+window.addEventListener('pagehide', (event) => {
+  // The browser may show a page it keeps in memory again, and then blocking has to go on.
+  if (event.persisted) return;
   cancellation.abort();
-  stopPlayerSync();
-  nativeBlocker?.dispose();
-  nativeBlocker = undefined;
+  stopPageWatchers();
   flushKickBlobRevokes();
   shield.clear();
 });
@@ -294,7 +294,7 @@ window.addEventListener('message', (event) => {
   };
 
   // Other tabs read the same cache, so it never holds a pause.
-  writeCachedPreferences(saved);
+  savePageCache(CACHE_KEY, saved);
   const next = incoming.paused === true ? DISABLED_KICK_PREFERENCES : saved;
   const changed = !preferencesEqual(next, preferences);
   preferences = next;
@@ -303,7 +303,7 @@ window.addEventListener('message', (event) => {
   if (changed) {
     cancellation.abort();
     cancellation = new AbortController();
-    syncNativeBlocker();
+    syncPageWatchers();
   }
   syncWorkers();
 });
