@@ -1,4 +1,5 @@
 import { asRecord } from '../../../shared/record.ts';
+import type { AdType } from '../../../shared/types.ts';
 import { getKickRoute, normalizeKickChannelSlug } from '../channel.ts';
 import type { KickAdKind, KickPolicy } from '../playback/types.ts';
 import { patchReactRenderer, watchReactComponents, type ReactFiber } from './reactHook.ts';
@@ -160,7 +161,7 @@ function teardownNativeAdPlayer(fiber: ReactFiber, destroyManager: boolean): boo
 export function startKickNativeBlocker(
   page: Window,
   policy: (channel: string) => KickPolicy,
-  onBlocked: (kind: KickAdKind, channel: string) => void,
+  onBlocked: (kind: KickAdKind, channel: string, adType?: AdType) => void,
 ): { dispose: () => void } {
   let active = true;
 
@@ -202,7 +203,11 @@ export function startKickNativeBlocker(
       );
 
       if (teardownNativeAdPlayer(fiber, true)) {
-        onBlocked(placement.kind, placement.channel);
+        onBlocked(
+          placement.kind,
+          placement.channel,
+          placement.kind === 'endStream' ? undefined : 'preroll',
+        );
       }
 
       return () => {

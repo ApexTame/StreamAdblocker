@@ -1,4 +1,5 @@
 import { api } from './api.ts';
+import { formatResolution } from './format.ts';
 import {
   allowBanners,
   parsePausedUntil,
@@ -14,7 +15,15 @@ import {
   usesBannerStyles,
   type Settings,
 } from './settings.ts';
-import { isAdKind, STATUS_PORT, type Activity, type AdCounts, type AdKind } from './types.ts';
+import {
+  isAdKind,
+  isResolution,
+  STATUS_PORT,
+  type Activity,
+  type AdCounts,
+  type AdKind,
+  type LiveBlocking,
+} from './types.ts';
 
 interface BadgeReport {
   blocked: number;
@@ -73,9 +82,72 @@ interface TabStats {
   state: 'ready' | 'blocking';
   blocked: number;
   kinds: AdCounts;
+  live?: LiveBlocking | undefined;
 }
 
 const BLOCKING_IDLE_MS = 6_000;
+// Playlist-derived estimates move in whole segments, so only a larger shift (such as a
+// chained ad break) moves an existing countdown.
+const LIVE_COUNTDOWN_DRIFT_MS = 8_000;
+
+export function readPlaybackResolution(root: ParentNode = document): string | undefined {
+  let bestHeight = 0;
+  let bestScore = -1;
+  for (const video of root.querySelectorAll('video')) {
+    const width = video.videoWidth;
+    const height = video.videoHeight;
+    const effective = width > 0 && width < height ? width : height;
+    if (!(effective > 0)) continue;
+    const playing = !video.paused && !video.ended;
+    const area = video.clientWidth * video.clientHeight;
+    const score = (playing ? 1e12 : 0) + (area > 0 ? area * 1e4 : 0) + effective;
+    if (score > bestScore) {
+      bestScore = score;
+      bestHeight = effective;
+    }
+  }
+  return formatResolution(bestHeight);
+}
+
+export function nextLiveBlocking(
+  current: LiveBlocking | undefined,
+  activity: Activity,
+  now = Date.now(),
+): LiveBlocking | undefined {
+  if (activity.state !== 'blocking') return undefined;
+  const sameSource = !activity.source || !current?.source || activity.source === current.source;
+  const source = activity.source ?? current?.source;
+  const adType = activity.adType ?? (sameSource ? current?.adType : undefined);
+  let endsAt = source === 'banners' ? undefined : current?.endsAt;
+  if (activity.remainingSec !== undefined && source !== 'banners') {
+    const nextEnd = Math.round(now + activity.remainingSec * 1_000);
+    if (endsAt === undefined || Math.abs(nextEnd - endsAt) > LIVE_COUNTDOWN_DRIFT_MS) {
+      endsAt = nextEnd;
+    }
+  }
+  const streamResolution =
+    source === 'blank' || source === 'banners'
+      ? undefined
+      : (activity.resolution ?? (isResolution(activity.quality) ? activity.quality : undefined));
+  if (!source && !adType && !streamResolution && endsAt === undefined) return undefined;
+  return {
+    ...(source ? { source } : {}),
+    ...(adType ? { adType } : {}),
+    ...(streamResolution ? { resolution: streamResolution } : {}),
+    ...(endsAt !== undefined ? { endsAt } : {}),
+  };
+}
+
+/** Prefers the actual decoded <video> resolution over stream-reported metadata. */
+export function resolveLiveBlocking(
+  live: LiveBlocking | undefined,
+  root: ParentNode = document,
+): LiveBlocking | undefined {
+  if (!live) return undefined;
+  if (live.source === 'blank' || live.source === 'banners') return live;
+  const actual = readPlaybackResolution(root);
+  return actual ? { ...live, resolution: actual } : live;
+}
 
 /** Counts blocked ads for the current channel or video and starts over when it changes. */
 export function createTabTracker(
@@ -99,8 +171,9 @@ export function createTabTracker(
 
   function settle(): void {
     window.clearTimeout(idleTimer);
-    if (stats.state === 'ready') return;
+    if (stats.state === 'ready' && !stats.live) return;
     stats.state = 'ready';
+    stats.live = undefined;
     report(stats, 0);
   }
 
@@ -129,6 +202,7 @@ export function createTabTracker(
         return;
       }
       stats.state = 'blocking';
+      stats.live = nextLiveBlocking(stats.live, activity);
       count(isAdKind(activity.source) ? activity.source : undefined);
       window.clearTimeout(idleTimer);
       idleTimer = window.setTimeout(settle, BLOCKING_IDLE_MS);
@@ -234,6 +308,7 @@ export function createSettingsWatcher(
 }
 
 const POPUP_CHECK_MS = 1_000;
+const LIVE_UPDATE_MS = 200;
 
 /** Answers the popup, and while it is open also tells it when the page shows something else. */
 export function serveStatus(
@@ -241,7 +316,9 @@ export function serveStatus(
   hooked: () => boolean,
   /** Loads what the page does not show yet, if anything. */
   complete: () => Promise<unknown> | undefined = () => undefined,
-): void {
+): () => void {
+  const activePorts = new Set<() => void>();
+
   api.runtime.onMessage.addListener((message, sender, reply) => {
     if (sender.id !== api.runtime.id) return;
     if (message?.type === 'hooked') {
@@ -270,18 +347,33 @@ export function serveStatus(
       last = next;
       port.postMessage(true);
     };
-    const observer = new MutationObserver(() => {
-      timer ??= window.setTimeout(check, POPUP_CHECK_MS);
-    });
+    const schedule = (delay = POPUP_CHECK_MS): void => {
+      timer ??= window.setTimeout(check, delay);
+    };
+    const notify = (): void => schedule(LIVE_UPDATE_MS);
+    const onVideo = (event: Event): void => {
+      if ((event.target as { tagName?: string } | null)?.tagName === 'VIDEO') notify();
+    };
+    const observer = new MutationObserver(() => schedule(POPUP_CHECK_MS));
     observer.observe(document, {
       subtree: true,
       childList: true,
       characterData: true,
       attributeFilter: ['src'],
     });
+    document.addEventListener('resize', onVideo, true);
+    document.addEventListener('loadedmetadata', onVideo, true);
+    activePorts.add(notify);
     port.onDisconnect.addListener(() => {
+      activePorts.delete(notify);
+      document.removeEventListener('resize', onVideo, true);
+      document.removeEventListener('loadedmetadata', onVideo, true);
       observer.disconnect();
       window.clearTimeout(timer);
     });
   });
+
+  return () => {
+    for (const notify of activePorts) notify();
+  };
 }

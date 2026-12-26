@@ -81,7 +81,7 @@ export interface BackupPool {
   fetchArchivePlaylist(
     target: Variant,
     signal?: AbortSignal | null,
-  ): Promise<{ url: string; body: string } | undefined>;
+  ): Promise<{ url: string; body: string; variant?: Variant } | undefined>;
 }
 
 export interface BackupPoolOptions {
@@ -442,7 +442,7 @@ export function createBackupPool({
         return;
       }
 
-      return { url: match.url, body };
+      return { url: match.url, body, variant: match };
     },
   };
 }

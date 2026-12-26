@@ -1,14 +1,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  nextLiveBlocking,
+  readPlaybackResolution,
+  resolveLiveBlocking,
+} from '../src/shared/bridge.ts';
+import {
   formatBadgeCount,
   formatChannelName,
+  formatResolution,
   formatStatCount,
   formatTime,
 } from '../src/shared/format.ts';
 import { nextOverlayTiming } from '../src/shared/overlay.ts';
 import { parsePlatformTotals, parseSettings } from '../src/shared/settings.ts';
-import { isActivity, isAdBlockedEvent } from '../src/shared/types.ts';
+import { isActivity, isAdBlockedEvent, readLiveBlocking } from '../src/shared/types.ts';
 
 test('formatBadgeCount formats toolbar counts compactly', () => {
   assert.equal(formatBadgeCount(0), '');
@@ -32,6 +38,12 @@ test('formatStatCount, formatTime, and formatChannelName stay clean across edge 
   assert.equal(formatChannelName('acie'), 'Acie');
   assert.equal(formatChannelName('KaiCenat'), 'KaiCenat');
   assert.equal(formatChannelName('  '), '');
+  assert.equal(formatResolution(1080), '1080p');
+  assert.equal(formatResolution(480.4), '480p');
+  assert.equal(formatResolution(2160), '2160p');
+  for (const invalid of [0, -1080, 9, 10000, Number.NaN, Infinity]) {
+    assert.equal(formatResolution(invalid), undefined);
+  }
 });
 
 test('a notice keeps its countdown until expiry or a new break', () => {
@@ -126,9 +138,192 @@ test('activity reports reject unknown sources and invalid IDs', () => {
     assert.equal(isActivity({ ...event, source }), true);
   }
   assert.equal(isActivity({ ...event, source: 'other' }), false);
+  for (const adType of ['preroll', 'midroll', 'commercial', 'csai', 'ssai', 'shorts']) {
+    assert.equal(isActivity({ ...event, adType, resolution: '1080p' }), true);
+  }
+  assert.equal(isActivity({ ...event, adType: 'unknown' }), false);
+  assert.equal(isActivity({ ...event, resolution: '1080p!' }), false);
+  assert.equal(isActivity({ ...event, resolution: 'HD' }), true);
   assert.equal(isAdBlockedEvent({ kind: 'csai' }), true);
   for (const id of ['', 'invalid/route', 42, 'a'.repeat(101)]) {
     assert.equal(isActivity({ ...event, id }), false);
     assert.equal(isAdBlockedEvent({ kind: 'csai', id }), false);
   }
+});
+
+test('live blocking state stabilizes countdowns, validates boundaries, and prefers decoded video height', () => {
+  const now = 1_800_000_000_000;
+  const first = nextLiveBlocking(
+    undefined,
+    {
+      id: 'demo',
+      state: 'blocking',
+      source: 'backup',
+      adType: 'midroll',
+      resolution: '480p',
+      remainingSec: 60,
+    },
+    now,
+  );
+  assert.deepEqual(first, {
+    source: 'backup',
+    adType: 'midroll',
+    resolution: '480p',
+    endsAt: now + 60_000,
+  });
+
+  // Small playlist jitter keeps the same deadline while resolution upgrades take effect immediately.
+  const upgraded = nextLiveBlocking(
+    first,
+    {
+      id: 'demo',
+      state: 'blocking',
+      source: 'backup',
+      adType: 'midroll',
+      resolution: '1080p',
+      remainingSec: 53,
+    },
+    now + 5_000,
+  );
+  assert.deepEqual(upgraded, {
+    source: 'backup',
+    adType: 'midroll',
+    resolution: '1080p',
+    endsAt: now + 60_000,
+  });
+
+  // A chained ad break shifts the deadline by more than 8s.
+  const chained = nextLiveBlocking(
+    upgraded,
+    { id: 'demo', state: 'blocking', source: 'backup', resolution: '1080p', remainingSec: 90 },
+    now + 10_000,
+  );
+  assert.equal(chained?.endsAt, now + 100_000);
+  assert.equal(chained?.adType, 'midroll');
+
+  // Blank fallback and banners never expose playback resolution or inherit an unrelated adType.
+  assert.deepEqual(
+    nextLiveBlocking(
+      chained,
+      { id: 'demo', state: 'blocking', source: 'blank', adType: 'midroll', remainingSec: 12 },
+      now + 88_000,
+    ),
+    { source: 'blank', adType: 'midroll', endsAt: now + 100_000 },
+  );
+  assert.deepEqual(
+    nextLiveBlocking(
+      { source: 'video', adType: 'shorts', resolution: '1080p' },
+      { id: 'demo', state: 'blocking', source: 'banners' },
+      now,
+    ),
+    { source: 'banners' },
+  );
+  assert.equal(nextLiveBlocking(chained, { id: 'demo', state: 'idle' }, now), undefined);
+
+  // readLiveBlocking rejects bogus timestamps, unknown sources, and malformed resolutions.
+  assert.deepEqual(
+    readLiveBlocking(
+      {
+        source: 'backup',
+        adType: 'preroll',
+        resolution: '720p',
+        endsAt: now + 30_000,
+      },
+      now,
+    ),
+    { source: 'backup', adType: 'preroll', resolution: '720p', endsAt: now + 30_000 },
+  );
+  assert.equal(
+    readLiveBlocking(
+      { source: 'invalid', adType: 'other', resolution: 'huge', endsAt: now + 60 * 60_000 },
+      now,
+    ),
+    undefined,
+  );
+  assert.deepEqual(readLiveBlocking({ source: 'backup', endsAt: now - 5_000 }, now), {
+    source: 'backup',
+    endsAt: now - 5_000,
+  });
+
+  // Actual <video> selection prefers actively playing largest player and handles portrait Shorts.
+  const root = (videos: Partial<HTMLVideoElement>[]) =>
+    ({ querySelectorAll: () => videos }) as unknown as ParentNode;
+  assert.equal(
+    readPlaybackResolution(
+      root([
+        {
+          paused: true,
+          ended: false,
+          clientWidth: 1280,
+          clientHeight: 720,
+          videoWidth: 1920,
+          videoHeight: 1080,
+        },
+        {
+          paused: false,
+          ended: false,
+          clientWidth: 400,
+          clientHeight: 225,
+          videoWidth: 852,
+          videoHeight: 480,
+        },
+        {
+          paused: false,
+          ended: false,
+          clientWidth: 800,
+          clientHeight: 450,
+          videoWidth: 1280,
+          videoHeight: 720,
+        },
+      ]),
+    ),
+    '720p',
+  );
+  assert.equal(
+    readPlaybackResolution(
+      root([
+        {
+          paused: false,
+          ended: false,
+          clientWidth: 360,
+          clientHeight: 640,
+          videoWidth: 1080,
+          videoHeight: 1920,
+        },
+      ]),
+    ),
+    '1080p',
+  );
+  assert.deepEqual(
+    resolveLiveBlocking(
+      { source: 'backup', adType: 'midroll', resolution: '480p' },
+      root([
+        {
+          paused: false,
+          ended: false,
+          clientWidth: 800,
+          clientHeight: 450,
+          videoWidth: 1920,
+          videoHeight: 1080,
+        },
+      ]),
+    ),
+    { source: 'backup', adType: 'midroll', resolution: '1080p' },
+  );
+  assert.deepEqual(
+    resolveLiveBlocking(
+      { source: 'blank', adType: 'midroll' },
+      root([
+        {
+          paused: false,
+          ended: false,
+          clientWidth: 800,
+          clientHeight: 450,
+          videoWidth: 1920,
+          videoHeight: 1080,
+        },
+      ]),
+    ),
+    { source: 'blank', adType: 'midroll' },
+  );
 });

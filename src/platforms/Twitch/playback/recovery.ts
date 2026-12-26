@@ -1,4 +1,5 @@
-import type { Activity, BlockSource } from '../../../shared/types.ts';
+import { formatResolution } from '../../../shared/format.ts';
+import type { Activity, AdType, BlockSource } from '../../../shared/types.ts';
 import { isHdQuality, type BackupPool, type BackupResult } from './backups.ts';
 import {
   alignLive,
@@ -90,6 +91,8 @@ export function recovery({
   let active = false;
   let latest: Poll;
   let changed = false;
+  let seenLive = false;
+  let breakAdType: AdType | undefined;
   let remainingSec: number | undefined;
   let lastSeq: number | undefined;
   let advancedAt = 0;
@@ -107,6 +110,7 @@ export function recovery({
     cancelUpgrade();
     activeBackup = undefined;
     archiveState = undefined;
+    breakAdType = undefined;
     if (active) onActivity?.({ id: channel, state: 'idle' });
     active = false;
   }
@@ -134,7 +138,7 @@ export function recovery({
     if (response.ok) return { url: variant.url, body: await response.text() };
   }
 
-  function recordOutput(text: string, source?: BlockSource, quality?: string) {
+  function recordOutput(text: string, source?: BlockSource, quality?: string, resolution?: string) {
     const end = lastSequence(text);
     if (end !== undefined) {
       if (lastSeq !== end) advancedAt = Date.now();
@@ -148,7 +152,9 @@ export function recovery({
         id: channel,
         state: 'blocking',
         source,
+        ...(breakAdType ? { adType: breakAdType } : {}),
         ...(quality ? { quality } : {}),
+        ...(resolution ? { resolution } : {}),
         ...(remainingSec !== undefined ? { remainingSec } : {}),
       });
     }
@@ -180,12 +186,17 @@ export function recovery({
     }
 
     Object.assign(timeline, next);
-    return recordOutput(aligned, 'backup', qualityTag(found.variant));
+    return recordOutput(
+      aligned,
+      'backup',
+      qualityTag(found.variant),
+      formatResolution(found.variant.height),
+    );
   }
 
   function acceptArchive(
     native: string,
-    archive: { url: string; body: string },
+    archive: { url: string; body: string; variant?: Variant },
   ): string | undefined {
     if (archive.body.includes('#EXT-X-ENDLIST')) return;
     const nextSeq = (lastSeq ?? lastSequence(native) ?? 0) + 1;
@@ -210,7 +221,12 @@ export function recovery({
       newest: windowed.newest,
       advancedAt: archiveState?.newest === windowed.newest ? archiveState.advancedAt : Date.now(),
     };
-    return recordOutput(windowed.text, 'archive', 'Archive');
+    return recordOutput(
+      windowed.text,
+      'archive',
+      'Archive',
+      archive.variant ? formatResolution(archive.variant.height) : undefined,
+    );
   }
 
   function consumeUpgrade(): string | undefined {
@@ -268,9 +284,11 @@ export function recovery({
       if (detection.stitched || detection.activeMarker) {
         lastAd = now;
         cleanCount = 0;
+        breakAdType = detection.rollType ?? breakAdType ?? 'csai';
         pool.prewarm();
-        return recordOutput(cleaned, 'csai', qualityTag(target));
+        return recordOutput(cleaned, 'csai', qualityTag(target), formatResolution(target.height));
       }
+      seenLive = true;
       if (++cleanCount >= 3 && now - lastAd >= 6000) clearBreakState();
       return recordOutput(cleaned);
     }
@@ -280,6 +298,7 @@ export function recovery({
       detection.trailingLiveOnly &&
       ((!activeBackup && !archiveState?.playing) || detection.liveSegments >= 3)
     ) {
+      seenLive = true;
       const trimmed = blankAdSegments(body, playlistUrl, onBlankUri, detection);
       if (++cleanCount >= 2) clearBreakState();
       return recordOutput(alignLive(trimmed, timeline, changed));
@@ -287,6 +306,10 @@ export function recovery({
 
     // A zero-based pre-roll cannot seed the live timeline.
     const isZeroBasedAd = /^#EXT-X-MEDIA-SEQUENCE:0(?:\r?$)/m.test(body);
+    breakAdType =
+      detection.rollType ??
+      breakAdType ??
+      (isZeroBasedAd && !seenLive ? 'preroll' : seenLive ? 'midroll' : 'ssai');
     const native =
       timeline.offset !== undefined || !isZeroBasedAd ? alignLive(body, timeline, changed) : body;
     lastAd = now;

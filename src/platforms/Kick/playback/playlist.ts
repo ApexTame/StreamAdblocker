@@ -3,6 +3,7 @@ import type { BlockedAdSegment } from './types.ts';
 export interface KickPlaylistRewriteResult {
   playlist: string;
   segments: BlockedAdSegment[];
+  preroll?: boolean;
 }
 
 export function rewriteKickAds(
@@ -130,7 +131,7 @@ export function rewriteKickAds(
       else output[lineIndex] = `${tag}:${previous + delta}`;
     }
 
-    return { playlist: output.join('\n'), segments: blockedSegments };
+    return { playlist: output.join('\n'), segments: blockedSegments, preroll: true };
   }
 
   // Preserve encryption, byte ranges, and separate A/V timelines; IVS skips segments marked with #EXT-X-GAP.

@@ -682,12 +682,15 @@ test('uses a 480p-only live fallback ahead of the archive and returns to HD when
   const { fetch, state, events, poll, sessionCount } = pictureByPictureFixture([480]);
   await fetch(master + '&fast_bread=false');
   assert.equal(await poll(), windowAt(10));
+  assert.equal(events.at(-1)?.source, 'backup');
   assert.equal(events.at(-1)?.quality, 'HD');
+  assert.equal(events.at(-1)?.resolution, '1080p');
 
   state.hdAnonDirty = true;
   assert.equal(await poll(), windowAt(11));
   assert.equal(events.at(-1)?.source, 'backup');
   assert.equal(events.at(-1)?.quality, '480p');
+  assert.equal(events.at(-1)?.resolution, '480p');
 
   const release = gate();
   const finished = gate();
@@ -716,6 +719,7 @@ test('uses a 480p-only live fallback ahead of the archive and returns to HD when
   assert.equal(state.archiveRequests, 0);
   assert.equal(events.at(-1)?.source, 'backup');
   assert.equal(events.at(-1)?.quality, 'HD');
+  assert.equal(events.at(-1)?.resolution, '1080p');
 });
 
 test('a stalled archive gives way to a newly clean low-latency bridge when HD is dirty', async (t) => {
@@ -800,9 +804,23 @@ test('reports the time left in an ad break from Twitch pod metadata', async () =
   await poll();
   assert.equal(events.at(-1)?.state, 'blocking');
   assert.equal(events.at(-1)?.remainingSec, 178);
+  assert.equal(events.at(-1)?.resolution, '1080p');
   assert.equal(isActivity(events.at(-1)), true);
   assert.equal(isActivity({ id: 'demo', state: 'blocking', remainingSec: Number.NaN }), false);
   assert.equal(isActivity({ id: 'demo', state: 'blocking', remainingSec: '178' }), false);
+
+  // Roll type metadata distinguishes pre-rolls and mid-rolls, with zero-based / post-live fallbacks.
+  const withRoll = (roll: string) =>
+    `#EXTM3U\n#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",X-TV-TWITCH-AD-ROLL-TYPE="${roll}"\n#EXTINF:2,Amazon|1\nhttps://a.ttvnw.net/1.ts`;
+  assert.equal(detectAds(withRoll('PREROLL')).rollType, 'preroll');
+  assert.equal(detectAds(withRoll('MIDROLL')).rollType, 'midroll');
+
+  const prerollFixture = fixture();
+  await (await prerollFixture.fetch(master)).text();
+  prerollFixture.state.native = ad(0);
+  await prerollFixture.poll();
+  assert.equal(prerollFixture.events.at(-1)?.adType, 'preroll');
+  assert.equal(prerollFixture.events.at(-1)?.resolution, '1080p');
 });
 
 test('parseCommercialEvent extracts Hermes/PubSub ad break durations and ignores unrelated messages', () => {

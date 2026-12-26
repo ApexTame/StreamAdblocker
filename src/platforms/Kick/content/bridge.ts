@@ -4,6 +4,7 @@ import {
   createSettingsWatcher,
   createTabTracker,
   reportTabBadge,
+  resolveLiveBlocking,
   serveStatus,
   watchNavigation,
 } from '../../../shared/bridge.ts';
@@ -176,7 +177,13 @@ function readKickChannelProfile(channel?: string): ChannelProfile {
 serveStatus(
   () => {
     const channel = syncChannel();
-    return { ...tracker.current(), adPlaying: false, ...readKickChannelProfile(channel) };
+    const current = tracker.current();
+    return {
+      ...current,
+      live: current.state === 'blocking' ? resolveLiveBlocking(current.live) : undefined,
+      adPlaying: false,
+      ...readKickChannelProfile(channel),
+    };
   },
   settingsWatcher.hooked,
   profiles.refresh,

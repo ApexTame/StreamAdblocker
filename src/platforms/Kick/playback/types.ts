@@ -36,6 +36,7 @@ export interface KickWorkerReport {
   kind: 'live' | 'vod';
   channel: string;
   segments: BlockedAdSegment[];
+  preroll?: boolean;
 }
 
 const DISABLED_KICK_POLICY: KickPolicy = {

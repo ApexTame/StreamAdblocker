@@ -35,6 +35,7 @@ export function installHermesObserver({
         id: channel,
         state: 'blocking',
         source: 'embed',
+        adType: 'commercial',
         quality: 'HD',
         remainingSec: Math.max(0, (endsAt - performance.now()) / 1_000),
       });

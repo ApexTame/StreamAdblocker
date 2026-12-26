@@ -172,7 +172,7 @@ test('stitched ads survive throttled checks and retry only safe ad seeks until a
   tick(3000);
   assert.deepEqual(seeks, [15, 15]);
   assert.equal(state.video.currentTime, 2);
-  assert.deepEqual(events, [{ source: 'video' }]);
+  assert.deepEqual(events, [{ source: 'video', adType: 'ssai' }]);
   state.debug = 'SSAP, CONTENT';
   tick(700);
   state.debug = 'SSAP, AD';

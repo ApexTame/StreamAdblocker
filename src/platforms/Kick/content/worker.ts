@@ -168,6 +168,7 @@ if (initConfig) {
           kind: isVodPlaylist ? 'vod' : 'live',
           channel: settings.channel,
           segments: freshSegments,
+          ...(adResult.preroll ? { preroll: true } : {}),
         });
       }
 

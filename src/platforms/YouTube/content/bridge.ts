@@ -5,6 +5,7 @@ import {
   createSettingsWatcher,
   createTabTracker,
   reportTabBadge,
+  resolveLiveBlocking,
   serveStatus,
   watchNavigation,
 } from '../../../shared/bridge.ts';
@@ -164,8 +165,10 @@ function readYouTubeChannelInfo(id?: string): { avatar?: string; displayName?: s
 
 serveStatus(() => {
   const id = tracker.sync();
+  const current = tracker.current();
   return {
-    ...tracker.current(),
+    ...current,
+    live: current.state === 'blocking' ? resolveLiveBlocking(current.live) : undefined,
     creatorId: currentCreator(),
     adPlaying: false,
     ...readYouTubeChannelInfo(id),

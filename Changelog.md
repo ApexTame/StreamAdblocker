@@ -1,3 +1,7 @@
+# December 27, 2026
+
+- Added: Live blocking details in the popup, showing the ad type, blocking method, actual playback resolution, and remaining ad duration while an ad is being blocked.
+
 # December 26, 2026
 
 - Added: Pause blocking on any site for 5 to 30 minutes, or until you turn it back on.

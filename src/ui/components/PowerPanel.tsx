@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Icon } from '../elements/Icon.tsx';
 import { PlatformIcon } from '../elements/PlatformIcon.tsx';
-import type { TabSummary } from '../popup/tabSummary.ts';
+import type { LiveDetails, TabSummary } from '../popup/tabSummary.ts';
 import type { ActiveTab } from '../popup/power.ts';
 
 interface PowerPanelProps {
@@ -9,14 +9,18 @@ interface PowerPanelProps {
   on: boolean;
   paused: boolean;
   summary: TabSummary;
+  live?: LiveDetails | undefined;
   busy: boolean;
   onToggle?: (() => void) | undefined;
 }
 
-export function PowerPanel({ tab, on, paused, summary, busy, onToggle }: PowerPanelProps) {
+export function PowerPanel({ tab, on, paused, summary, live, busy, onToggle }: PowerPanelProps) {
   const subscribed = tab?.status?.state === 'subscribed';
   const heading = paused ? 'Blocking is paused' : on ? 'Blocking is on' : 'Blocking is off';
   const action = on ? 'Stop blocking' : paused ? 'Resume blocking' : 'Start blocking';
+  const hasInfo = Boolean(live?.adType || live?.method);
+  const hasMetrics = Boolean(live?.resolution || live?.remaining);
+
   return (
     <section className="ta-power" aria-label="Current tab">
       {subscribed ? (
@@ -43,6 +47,43 @@ export function PowerPanel({ tab, on, paused, summary, busy, onToggle }: PowerPa
           {summary.text}
         </span>
       </p>
+      {live && (
+        <div className="ta-live" aria-label="Live blocking details">
+          {hasInfo && (
+            <span className="ta-live-kind">
+              {live.adType && (
+                <span className="ta-live-type" title="Ad type">
+                  {live.adType}
+                </span>
+              )}
+              {live.adType && live.method && (
+                <span className="ta-live-sep" aria-hidden="true">
+                  ·
+                </span>
+              )}
+              {live.method && (
+                <span className="ta-live-method" title="Blocking method">
+                  {live.method}
+                </span>
+              )}
+            </span>
+          )}
+          {hasMetrics && (
+            <span className="ta-live-metrics">
+              {live.resolution && (
+                <span className="ta-live-resolution" title="Actual playback resolution">
+                  {live.resolution}
+                </span>
+              )}
+              {live.remaining && (
+                <time className="ta-live-time" title="Remaining ad duration">
+                  {live.remaining}
+                </time>
+              )}
+            </span>
+          )}
+        </div>
+      )}
     </section>
   );
 }

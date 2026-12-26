@@ -23,3 +23,8 @@ export function formatChannelName(name: string): string {
   const trimmed = name.trim();
   return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
 }
+
+export function formatResolution(height: number): string | undefined {
+  if (!Number.isFinite(height) || height < 10 || height > 9999) return undefined;
+  return `${Math.round(height)}p`;
+}

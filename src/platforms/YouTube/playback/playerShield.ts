@@ -502,7 +502,8 @@ function inspectPlayer(state: ShieldState, ctx: YouTubeHookContext): boolean {
     const entering = !state.activeAd;
     state.activeAd = adClass ? 'class' : 'ssap';
     skipActiveAd(player, video, !adClass, response);
-    if (entering) ctx.onBlocked({ source: 'video' });
+    if (entering)
+      ctx.onBlocked(adClass ? { source: 'video' } : { source: 'video', adType: 'ssai' });
     return true;
   }
 

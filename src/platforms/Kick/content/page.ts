@@ -2,7 +2,7 @@ import { createAdShield } from '../../../shared/overlay.ts';
 import { savePageCache } from '../../../shared/pageCache.ts';
 import { readPauseHint } from '../../../shared/pause.ts';
 import { asRecord } from '../../../shared/record.ts';
-import type { Activity } from '../../../shared/types.ts';
+import type { Activity, AdType } from '../../../shared/types.ts';
 import { getKickRoute, kickChannelFromUrl, normalizeKickChannelSlug } from '../channel.ts';
 import { installKickPlaybackInterceptor } from '../playback/playbackInterceptor.ts';
 import {
@@ -75,6 +75,7 @@ function isValidWorkerReport(value: unknown): value is KickWorkerReport {
   return (
     report.name === KICK_WORKER_PROTOCOL &&
     (report.kind === 'vod' || report.kind === 'live') &&
+    (report.preroll === undefined || typeof report.preroll === 'boolean') &&
     typeof report.channel === 'string' &&
     report.channel.length <= 100 &&
     Array.isArray(report.segments) &&
@@ -107,12 +108,13 @@ function reportActivity(activity: Activity): void {
   window.postMessage({ kickAdblockerActivity: activity }, location.origin);
 }
 
-function reportBlocked(kind: KickAdKind, channel: string): void {
+function reportBlocked(kind: KickAdKind, channel: string, adType?: AdType): void {
   if (kind === 'live' || kind === 'vod') {
     reportActivity({
       id: channel || kickChannelFromUrl(location.href) || 'kick',
       state: 'blocking',
       source: kind,
+      ...(adType ? { adType } : {}),
     });
   } else {
     window.postMessage({ kickAdblockerAdBlocked: { kind, channel } }, location.origin);
@@ -205,7 +207,7 @@ class KickPlayerWorker extends NativeWorker {
 
     if (!this.active || !isValidWorkerReport(message)) return;
     if (!policy(message.channel)[message.kind]) return;
-    reportBlocked(message.kind, message.channel);
+    reportBlocked(message.kind, message.channel, message.preroll ? 'preroll' : undefined);
   };
 
   private readonly release = (): void => {

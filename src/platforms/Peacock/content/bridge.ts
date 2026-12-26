@@ -2,6 +2,7 @@ import {
   createSettingsWatcher,
   createTabTracker,
   reportTabBadge,
+  resolveLiveBlocking,
   serveStatus,
   watchNavigation,
 } from '../../../shared/bridge.ts';
@@ -80,5 +81,11 @@ function readPeacockTitleInfo(asset?: string): { avatar?: string; displayName?: 
 
 serveStatus(() => {
   const asset = tracker.sync();
-  return { ...tracker.current(), adPlaying: false, ...readPeacockTitleInfo(asset) };
+  const current = tracker.current();
+  return {
+    ...current,
+    live: current.state === 'blocking' ? resolveLiveBlocking(current.live) : undefined,
+    adPlaying: false,
+    ...readPeacockTitleInfo(asset),
+  };
 }, settingsWatcher.hooked);

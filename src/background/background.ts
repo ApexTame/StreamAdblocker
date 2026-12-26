@@ -15,7 +15,12 @@ import {
   type PlatformTotals,
   type Settings,
 } from '../shared/settings.ts';
-import { readAdCounts, type ProtectionState, type TabStatus } from '../shared/types.ts';
+import {
+  readAdCounts,
+  readLiveBlocking,
+  type ProtectionState,
+  type TabStatus,
+} from '../shared/types.ts';
 import { channelFromUrl, platformFromUrl } from '../platforms/urls.ts';
 import { isYouTubeCreatorId } from '../platforms/YouTube/channel.ts';
 import { updateTabBadge } from './badge.ts';
@@ -372,6 +377,7 @@ async function tabStatus(tabId: number): Promise<TabStatus> {
     adPlaying: current?.adPlaying === true,
     blocked,
     kinds: readAdCounts(current?.kinds),
+    live: state === 'blocking' ? readLiveBlocking(current?.live) : undefined,
     creatorId: isYouTubeCreatorId(current?.creatorId) ? current.creatorId : undefined,
     avatar,
     displayName,

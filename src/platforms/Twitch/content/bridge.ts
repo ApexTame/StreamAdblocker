@@ -4,18 +4,21 @@ import { createChannelProfiles, type ChannelProfile } from '../../../shared/chan
 import {
   allowChannelRequests,
   createSettingsWatcher,
+  nextLiveBlocking,
   reportTabBadge,
+  resolveLiveBlocking,
   serveStatus,
   watchNavigation,
 } from '../../../shared/bridge.ts';
 import { isRecord } from '../../../shared/record.ts';
-import { isActivity, isAdBlockedEvent } from '../../../shared/types.ts';
+import { isActivity, isAdBlockedEvent, type LiveBlocking } from '../../../shared/types.ts';
 import { channelFromUrl, isChannelName, isTrustedAvatarUrl } from '../channel.ts';
 
 interface ChannelStats {
   channel: string | undefined;
   state: 'ready' | 'blocking';
   blocked: number;
+  live?: LiveBlocking | undefined;
 }
 
 const fresh = (channel?: string): ChannelStats => ({
@@ -25,6 +28,7 @@ const fresh = (channel?: string): ChannelStats => ({
 });
 
 let stats: ChannelStats = fresh(channelFromUrl(location.href));
+let notifyStatus = (): void => {};
 
 const subscribedChannels = new Set<string>();
 let allowedChannels: readonly string[] = [];
@@ -104,6 +108,7 @@ const settingsWatcher = createSettingsWatcher(
     const allowed = channelAllowed();
     if ((videoDisabled || allowed) && stats.state === 'blocking') {
       stats.state = 'ready';
+      stats.live = undefined;
       reportBadge();
     } else {
       allowChannelRequests(allowed);
@@ -187,7 +192,13 @@ window.addEventListener('message', (event) => {
   // The page repeats its state with every playlist, and only a change is worth a report.
   if (videoDisabled || channelAllowed()) return;
   const state = activity.state === 'blocking' ? 'blocking' : 'ready';
-  if (stats.state === state) return;
+  const nextLive = state === 'blocking' ? nextLiveBlocking(stats.live, activity) : undefined;
+  const liveChanged = JSON.stringify(stats.live) !== JSON.stringify(nextLive);
+  stats.live = nextLive;
+  if (stats.state === state) {
+    if (liveChanged) notifyStatus();
+    return;
+  }
   stats.state = state;
   if (state === 'blocking') stats.blocked++;
   reportBadge(state === 'blocking' ? 1 : 0);
@@ -259,7 +270,7 @@ function readChannelProfile(channel?: string): ChannelProfile {
   return profiles.merge(channel, avatar, displayName);
 }
 
-serveStatus(
+notifyStatus = serveStatus(
   () => {
     const channel = syncChannel();
     const subscribed = detectDomSubscribed(channel);
@@ -271,6 +282,10 @@ serveStatus(
     );
     return {
       ...stats,
+      live:
+        stats.state === 'blocking' && !subscribed && !adPlaying
+          ? resolveLiveBlocking(stats.live)
+          : undefined,
       kinds: { video: stats.blocked },
       adPlaying,
       subscribed,

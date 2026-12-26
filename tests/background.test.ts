@@ -169,3 +169,38 @@ test('a failed banner stylesheet retries on re-enable and a successful one is re
   }
   assert.equal(attempts, 2);
 });
+
+test('tab status keeps validated live details only while actively blocking', async () => {
+  const endsAt = Date.now() + 45_000;
+  readCounters = async () => ({
+    channel: 'abcdef',
+    state: 'blocking',
+    blocked: 1,
+    kinds: { video: 1 },
+    live: { source: 'video', adType: 'ssai', resolution: '1080p', endsAt },
+  });
+  const active = (await send({ type: 'status', tabId: tab.id })) as {
+    state: string;
+    live?: unknown;
+  };
+  assert.equal(active.state, 'blocking');
+  assert.deepEqual(active.live, {
+    source: 'video',
+    adType: 'ssai',
+    resolution: '1080p',
+    endsAt,
+  });
+
+  readCounters = async () => ({
+    channel: 'abcdef',
+    state: 'ready',
+    blocked: 1,
+    live: { source: 'video', resolution: '1080p' },
+  });
+  const idle = (await send({ type: 'status', tabId: tab.id })) as {
+    state: string;
+    live?: unknown;
+  };
+  assert.equal(idle.state, 'ready');
+  assert.equal(idle.live, undefined);
+});

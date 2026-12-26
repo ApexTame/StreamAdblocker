@@ -1365,9 +1365,13 @@ try {
   const reloadNotice = pausePopup.getByText('to apply');
   const statusRequests = () => evaluate(pausePopup, () => globalThis.statusRequests);
   const tabLine = pausePopup.locator('.ta-power-line');
+  const liveDetails = pausePopup.locator('.ta-live');
   const totalLabel = (totals) =>
     Object.values(totals).reduce((sum, count) => sum + count, 0) + ' blocked';
   await tabLine.getByText('Blocking an ad now').waitFor();
+  await liveDetails.getByText('Live backup').waitFor();
+  await liveDetails.getByText('720p').waitFor();
+  assert.ok(await evaluate(pausePopup, () => document.documentElement.scrollHeight <= 600));
   await delay(1_500);
   const idleRequests = await statusRequests();
   assert.ok(idleRequests > 0 && idleRequests <= 3, `${idleRequests} status requests`);
@@ -1376,6 +1380,7 @@ try {
   // A new page in the tab answers without the popup being opened again.
   await page.reload();
   await tabLine.getByText('No ads so far on Demo').waitFor();
+  assert.equal(await liveDetails.count(), 0);
   const before = await readTotals();
   assert.equal(await pausePopup.locator('.ta-total').textContent(), totalLabel(before));
   assert.deepEqual(await readCsai(page), blockedAd);
@@ -1848,24 +1853,51 @@ try {
         video.addEventListener('resize', listener);
         draw(height);
       });
-    globalThis.activity = (state, quality) => {
+    globalThis.activity = (state, quality, extra = {}) => {
       globalThis.dispatchEvent(
         new MessageEvent('message', {
           source: globalThis,
           origin: globalThis.location.origin,
-          data: { twitchAdblockerActivity: { id: 'demo', state, quality } },
+          data: { twitchAdblockerActivity: { id: 'demo', state, quality, ...extra } },
         }),
       );
     };
   });
   await page.waitForFunction(() => document.querySelector('video[muted]').videoHeight === 1080);
+  // Live blocking details in the popup track actual video resolution changes and count down live.
+  const livePopup = await openPopupFor(twitchTabId);
+  const liveBox = livePopup.locator('.ta-live');
   await evaluate(page, () => {
-    globalThis.activity('blocking', '480p');
+    globalThis.activity('blocking', '480p', {
+      source: 'backup',
+      adType: 'midroll',
+      resolution: '480p',
+      remainingSec: 95,
+    });
     document.querySelector('video[muted]').dispatchEvent(new Event('waiting'));
   });
+  await liveBox.getByText('Mid-roll ad').waitFor();
+  await liveBox.getByText('Live backup').waitFor();
+  // Even when the playlist label says 480p, the popup shows the actual decoded <video> height (1080p).
+  await liveBox.getByText('1080p').waitFor();
+  const readPopupRemaining = async () => {
+    const text = (await liveBox.locator('time').textContent()) ?? '';
+    const match = /^(\d+):(\d{2}) left$/.exec(text);
+    assert.ok(match, `unexpected live countdown ${text}`);
+    return Number(match[1]) * 60 + Number(match[2]);
+  };
+  const firstPopupLeft = await readPopupRemaining();
+  assert.ok(firstPopupLeft > 85 && firstPopupLeft <= 95, `unexpected left ${firstPopupLeft}`);
+  let laterPopupLeft = firstPopupLeft;
+  for (let i = 0; i < 40 && laterPopupLeft >= firstPopupLeft; i++) {
+    await delay(100);
+    laterPopupLeft = await readPopupRemaining();
+  }
+  assert.ok(laterPopupLeft < firstPopupLeft, `popup countdown stayed at ${laterPopupLeft}`);
   for (const height of [720, 480, 1080]) {
     await evaluate(page, (next) => globalThis.playHeight(next), height);
-    await evaluate(page, () => globalThis.activity('blocking', 'HD'));
+    await liveBox.getByText(`${height}p`).waitFor();
+    await evaluate(page, () => globalThis.activity('blocking', 'HD', { source: 'backup' }));
   }
   const phases = await evaluate(page, () => {
     globalThis.activity('idle');
@@ -1873,6 +1905,8 @@ try {
       .readTwitchVideo()
       .phases.map(({ name, heights, waits }) => [name, heights, waits]);
   });
+  await liveBox.waitFor({ state: 'hidden' });
+  await livePopup.close();
   assert.deepEqual(phases, [
     ['before', [1080], 0],
     ['during', [1080, 720, 480, 1080], 1],

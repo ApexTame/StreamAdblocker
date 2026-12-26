@@ -103,7 +103,10 @@ function rewriteOptions(ctx: YouTubeHookContext): RewriteOptions {
 function cleanResponse(parsed: unknown, url: string, ctx: YouTubeHookContext): unknown {
   ctx.onProfile(parsed);
   const { source } = pruneYouTubeDynamicObject(parsed, rewriteOptions(ctx), url, location.href);
-  if (source) ctx.onBlocked({ source });
+  if (source) {
+    const shorts = source === 'video' && classifyYouTubeRequest(url, location.href) === 'shorts';
+    ctx.onBlocked(shorts ? { source, adType: 'shorts' } : { source });
+  }
   return parsed;
 }
 
@@ -126,7 +129,9 @@ function attachXhrRewrite(xhr: XMLHttpRequest, request: XhrRequest, ctx: YouTube
     if (!rewritten) return;
     const { text, prunedCount } = rewritten;
     if (setResponse(xhr, request, text) && prunedCount > 0) {
-      ctx.onBlocked({ source: 'video' });
+      ctx.onBlocked(
+        request.kind === 'shorts' ? { source: 'video', adType: 'shorts' } : { source: 'video' },
+      );
     }
   };
   xhr.addEventListener('readystatechange', onReady, true);
@@ -167,7 +172,9 @@ function installFetchHook(realm: Window, ctx: YouTubeHookContext): void {
       const rewritten = rewriteYouTubeJsonText(original, rawUrl, rewriteOptions(ctx), base);
       if (rewritten && rewritten.prunedCount > 0 && !reported) {
         reported = true;
-        ctx.onBlocked({ source: 'video' });
+        ctx.onBlocked(
+          kind === 'shorts' ? { source: 'video', adType: 'shorts' } : { source: 'video' },
+        );
       }
       return rewritten?.text;
     };

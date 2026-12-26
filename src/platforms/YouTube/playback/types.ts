@@ -1,3 +1,5 @@
+import type { AdType } from '../../../shared/types.ts';
+
 export interface YouTubeRuntimeConfig {
   video: boolean;
   banners: boolean;
@@ -5,6 +7,7 @@ export interface YouTubeRuntimeConfig {
 
 export interface YouTubeBlockEvent {
   source: 'video' | 'banners';
+  adType?: AdType;
 }
 
 // 'plain' sends player requests untouched, in case YouTube stops accepting the no-ads request.

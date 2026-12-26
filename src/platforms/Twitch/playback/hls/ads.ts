@@ -11,6 +11,7 @@ export interface AdDetection {
   stitched: boolean;
   activeMarker: boolean;
   remainingSec?: number | undefined;
+  rollType?: 'preroll' | 'midroll' | undefined;
 }
 
 interface ParsedSegment {
@@ -204,6 +205,16 @@ function collectStitchedMetadata(lines: string[]) {
   return { ranges, sources };
 }
 
+function detectRollType(lines: string[]): 'preroll' | 'midroll' | undefined {
+  for (const line of lines) {
+    if (!line.startsWith('#EXT-X-DATERANGE:') || !isAdDaterange(line)) continue;
+    const roll = quotedAttr(line, 'X-TV-TWITCH-AD-ROLL-TYPE').toUpperCase();
+    if (roll === 'PREROLL') return 'preroll';
+    if (roll === 'MIDROLL') return 'midroll';
+  }
+  return undefined;
+}
+
 // Every ad in a Twitch pod repeats the whole pod's length, and the pod's first marker stays
 // listed until the break ends. Measured against the newest segment instead of the viewer's
 // clock, which can be wrong.
@@ -283,6 +294,7 @@ export function detectAds(body: string): AdDetection {
 
   const activeMarker = trimmed.some(isActiveAdMarker);
   const remainingSec = remainingAdSeconds(trimmed, segments);
+  const rollType = detectRollType(trimmed);
   const liveSegments = segments.length - adSegments.length;
   const trailingLiveOnly =
     adSegments.length > 0 &&
@@ -298,6 +310,7 @@ export function detectAds(body: string): AdDetection {
       stitched,
       activeMarker,
       remainingSec,
+      rollType,
     };
   }
   return {
