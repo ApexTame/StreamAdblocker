@@ -29,7 +29,7 @@ Refresh any open Twitch, Kick, Peacock, or YouTube tabs after installing.
 
 ## Build from Source
 
-Requires Node.js 22+.
+Requires Node.js 22.18 or later.
 
 ```sh
 npm ci

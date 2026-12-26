@@ -3,12 +3,11 @@ import { Button } from '../elements/Button.tsx';
 interface ReloadNoticeProps {
   target?: string | undefined;
   error: string;
-  canReload: boolean;
   busy: boolean;
-  onReload: () => void;
+  onReload: (() => void) | undefined;
 }
 
-export function ReloadNotice({ target, error, canReload, busy, onReload }: ReloadNoticeProps) {
+export function ReloadNotice({ target, error, busy, onReload }: ReloadNoticeProps) {
   return (
     <div className="ta-notices">
       {error && (
@@ -20,7 +19,7 @@ export function ReloadNotice({ target, error, canReload, busy, onReload }: Reloa
       {target && (
         <div className="ta-notice" role="status">
           <span>Reload {target} to apply</span>
-          {canReload && (
+          {onReload && (
             <Button variant="primary" onClick={onReload} disabled={busy}>
               Reload
             </Button>

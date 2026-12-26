@@ -1,13 +1,18 @@
 import { classifyYouTubeRequest, type YouTubeRequestKind } from '../../../api/YouTube/endpoints.ts';
-import { pruneYouTubeDynamicObject, rewriteYouTubeJsonText } from '../../../api/YouTube/prune.ts';
+import {
+  pruneYouTubeDynamicObject,
+  rewriteYouTubeJsonText,
+  type RewriteOptions,
+} from '../../../api/YouTube/prune.ts';
 import { createJsonObjectRewriter } from '../../../api/YouTube/watchStream.ts';
+import { dispatchXhrEvents, overrideXhr } from '../../../shared/xhr.ts';
 import { youtubeIdFromUrl } from '../channel.ts';
 import {
   installYouTubeJsonParseHook,
   installYouTubePromiseGuard,
   proxyApply,
 } from './initialDataHook.ts';
-import type { YouTubeHookContext } from './types.ts';
+import type { YouTubeHookContext, YouTubeRuntimeConfig } from './types.ts';
 
 const STRIP_RESPONSE_HEADERS = ['content-length', 'content-encoding', 'etag', 'content-range'];
 const hookedRealms = new WeakSet<Window>();
@@ -55,61 +60,77 @@ function isNetworkUrl(url: string): boolean {
 
 const REWRITTEN_KINDS = new Set<YouTubeRequestKind>(['player', 'watch', 'shorts', 'api']);
 
-function classifyRequest(rawUrl: string, ctx: YouTubeHookContext): YouTubeRequestKind {
-  const config = ctx.getConfig();
-  if (!config.video && !config.banners) return 'none';
-  const kind = classifyYouTubeRequest(rawUrl, location.href);
-  return kind === 'ad' && ctx.isVideoAllowed(youtubeIdFromUrl(location.href)) ? 'none' : kind;
+function shouldBlockAd(kind: YouTubeRequestKind, config: YouTubeRuntimeConfig): boolean {
+  return kind === 'videoAd' ? config.video : kind === 'ad' && (config.video || config.banners);
 }
 
-function resolveBlockedXhr(
+interface XhrRequest {
+  url: string;
+  kind: YouTubeRequestKind;
+  cleanup?: () => void;
+}
+
+const requests = new WeakMap<XMLHttpRequest, XhrRequest>();
+
+function resetXhr(xhr: XMLHttpRequest): void {
+  requests.get(xhr)?.cleanup?.();
+  requests.delete(xhr);
+}
+
+function setResponse(
   xhr: XMLHttpRequest,
-  realmGlobal: typeof globalThis,
-  ctx: YouTubeHookContext,
-): void {
-  const config = ctx.getConfig();
-  ctx.onBlocked({ source: config.video ? 'video' : 'banners' });
+  request: XhrRequest,
+  text: string,
+  blocked = false,
+): boolean {
   try {
-    Object.defineProperty(xhr, 'readyState', { configurable: true, value: 4 });
-    Object.defineProperty(xhr, 'status', { configurable: true, value: 200 });
-    Object.defineProperty(xhr, 'responseText', { configurable: true, value: '' });
-    Object.defineProperty(xhr, 'response', { configurable: true, value: '' });
+    request.cleanup = overrideXhr(xhr, {
+      response: { get: () => text },
+      responseText: { get: () => text },
+      ...(blocked && { readyState: { value: 4 }, status: { value: 200 } }),
+    });
+    return true;
   } catch {
-    // Ignore if browser freezes XHR properties.
+    // Some iframe realms freeze XHR properties.
+    return false;
   }
-  queueMicrotask(() => {
-    xhr.dispatchEvent(new realmGlobal.Event('readystatechange'));
-    xhr.dispatchEvent(new realmGlobal.ProgressEvent('load'));
-    xhr.dispatchEvent(new realmGlobal.ProgressEvent('loadend'));
-  });
 }
 
-function attachXhrRewrite(xhr: XMLHttpRequest, rawUrl: string, ctx: YouTubeHookContext): void {
-  xhr.addEventListener(
-    'readystatechange',
-    () => {
-      if (xhr.readyState !== 4 || xhr.status < 200 || xhr.status >= 300) return;
-      if (!isNetworkUrl(xhr.responseURL)) return;
-      if (xhr.responseType !== '' && xhr.responseType !== 'text') return;
-      const original = xhr.responseText;
-      if (!original) return;
-      const rewritten = rewriteYouTubeJsonText(
-        original,
-        rawUrl,
-        { ...ctx.getConfig(), allowsAds: ctx.allowsAds, adFreeVideos: ctx.adFreeVideos },
-        location.href,
-      );
-      if (!rewritten) return;
-      try {
-        Object.defineProperty(xhr, 'responseText', { configurable: true, value: rewritten.text });
-        Object.defineProperty(xhr, 'response', { configurable: true, value: rewritten.text });
-        if (rewritten.prunedCount > 0) ctx.onBlocked({ source: 'video', quality: 'Video' });
-      } catch {
-        // Leave response untouched if XHR properties cannot be redefined.
-      }
-    },
-    true,
-  );
+function rewriteOptions(ctx: YouTubeHookContext): RewriteOptions {
+  return { ...ctx.getConfig(), allowsAds: ctx.allowsAds, adFreeVideos: ctx.adFreeVideos };
+}
+
+function cleanResponse(parsed: unknown, url: string, ctx: YouTubeHookContext): unknown {
+  ctx.onProfile(parsed);
+  const { source } = pruneYouTubeDynamicObject(parsed, rewriteOptions(ctx), url, location.href);
+  if (source) ctx.onBlocked({ source });
+  return parsed;
+}
+
+function attachXhrRewrite(xhr: XMLHttpRequest, request: XhrRequest, ctx: YouTubeHookContext): void {
+  const onReady = () => {
+    if (xhr.readyState !== 4 || requests.get(xhr) !== request) return;
+    xhr.removeEventListener('readystatechange', onReady, { capture: true });
+    if (xhr.status < 200 || xhr.status >= 300 || !isNetworkUrl(xhr.responseURL)) return;
+    if (xhr.responseType === 'json') {
+      cleanResponse(xhr.response, xhr.responseURL, ctx);
+      return;
+    }
+    if (xhr.responseType !== '' && xhr.responseType !== 'text') return;
+    const rewritten = rewriteYouTubeJsonText(
+      xhr.responseText,
+      request.url,
+      rewriteOptions(ctx),
+      location.href,
+    );
+    if (!rewritten) return;
+    const { text, prunedCount } = rewritten;
+    if (setResponse(xhr, request, text) && prunedCount > 0) {
+      ctx.onBlocked({ source: 'video' });
+    }
+  };
+  xhr.addEventListener('readystatechange', onReady, true);
+  request.cleanup = () => xhr.removeEventListener('readystatechange', onReady, { capture: true });
 }
 
 function installFetchHook(realm: Window, ctx: YouTubeHookContext): void {
@@ -123,9 +144,9 @@ function installFetchHook(realm: Window, ctx: YouTubeHookContext): void {
       input instanceof realmGlobal.Request || input instanceof Request ? input.url : String(input);
     const config = ctx.getConfig();
     const base = location.href;
-    const kind = classifyRequest(rawUrl, ctx);
+    const kind = config.video || config.banners ? classifyYouTubeRequest(rawUrl, base) : 'none';
 
-    if (kind === 'ad') {
+    if (shouldBlockAd(kind, config) && !ctx.isVideoAllowed(youtubeIdFromUrl(base))) {
       ctx.onBlocked({ source: config.video ? 'video' : 'banners' });
       return new realmGlobal.Response('', { status: 200 });
     }
@@ -133,6 +154,7 @@ function installFetchHook(realm: Window, ctx: YouTubeHookContext): void {
     const response = await Reflect.apply(target, thisArg ?? realm, args);
     if (
       !config.video ||
+      !ctx.getConfig().video ||
       !REWRITTEN_KINDS.has(kind) ||
       !response.ok ||
       !isNetworkUrl(response.url)
@@ -142,15 +164,10 @@ function installFetchHook(realm: Window, ctx: YouTubeHookContext): void {
 
     let reported = false;
     const rewrite = (original: string): string | undefined => {
-      const rewritten = rewriteYouTubeJsonText(
-        original,
-        rawUrl,
-        { ...config, allowsAds: ctx.allowsAds, adFreeVideos: ctx.adFreeVideos },
-        base,
-      );
+      const rewritten = rewriteYouTubeJsonText(original, rawUrl, rewriteOptions(ctx), base);
       if (rewritten && rewritten.prunedCount > 0 && !reported) {
         reported = true;
-        ctx.onBlocked({ source: 'video', quality: 'Video' });
+        ctx.onBlocked({ source: 'video' });
       }
       return rewritten?.text;
     };
@@ -188,28 +205,7 @@ function installResponseJsonHook(realm: Window, ctx: YouTubeHookContext): void {
         ? thisArg.url
         : '';
     if (!isNetworkUrl(responseUrl)) return promise;
-    return promise.then((parsed: unknown) => {
-      ctx.onProfile(parsed);
-      const config = ctx.getConfig();
-      const outcome = pruneYouTubeDynamicObject(
-        parsed,
-        {
-          video: config.video,
-          banners: config.banners,
-          allowsAds: ctx.allowsAds,
-          adFreeVideos: ctx.adFreeVideos,
-        },
-        responseUrl,
-        location.href,
-      );
-      if (outcome.source) {
-        ctx.onBlocked({
-          source: outcome.source,
-          ...(outcome.quality ? { quality: outcome.quality } : {}),
-        });
-      }
-      return parsed;
-    });
+    return promise.then((parsed: unknown) => cleanResponse(parsed, responseUrl, ctx));
   });
 }
 
@@ -218,40 +214,51 @@ function installXhrHook(realm: Window, ctx: YouTubeHookContext): void {
   const xhrProto = realmGlobal.XMLHttpRequest?.prototype;
   if (!xhrProto) return;
 
-  const xhrUrls = new WeakMap<XMLHttpRequest, { url: string; kind: YouTubeRequestKind }>();
-  const xhrBlocked = new WeakSet<XMLHttpRequest>();
   const isXhr = (value: unknown): value is XMLHttpRequest =>
     value instanceof realmGlobal.XMLHttpRequest || value instanceof XMLHttpRequest;
 
   xhrProto.open = proxyApply(xhrProto.open, (target, thisArg, args) => {
-    if (!isXhr(thisArg)) {
-      Reflect.apply(target, thisArg, args);
-      return;
+    if (isXhr(thisArg)) {
+      resetXhr(thisArg);
+      const url = String(args[1]);
+      const kind = classifyYouTubeRequest(url, location.href);
+      if (kind !== 'none') requests.set(thisArg, { url, kind });
     }
-    const rawUrl = String(args[1]);
-    const kind = classifyRequest(rawUrl, ctx);
-    xhrUrls.set(thisArg, { url: rawUrl, kind });
-    if (kind === 'ad') {
-      xhrBlocked.add(thisArg);
-      return;
-    }
-    xhrBlocked.delete(thisArg);
+    // Native open resets prior requests and permits headers even for a synthetic reply.
+    Reflect.apply(target, thisArg, args);
+  });
+
+  xhrProto.abort = proxyApply(xhrProto.abort, (target, thisArg, args) => {
+    if (isXhr(thisArg)) resetXhr(thisArg);
     Reflect.apply(target, thisArg, args);
   });
 
   xhrProto.send = proxyApply(xhrProto.send, (target, thisArg, args) => {
-    if (!isXhr(thisArg)) {
-      Reflect.apply(target, thisArg, args);
-      return;
-    }
-    if (xhrBlocked.has(thisArg)) {
-      xhrBlocked.delete(thisArg);
-      resolveBlockedXhr(thisArg, realmGlobal, ctx);
-      return;
-    }
-    const entry = xhrUrls.get(thisArg);
-    if (entry && ctx.getConfig().video && REWRITTEN_KINDS.has(entry.kind)) {
-      attachXhrRewrite(thisArg, entry.url, ctx);
+    const request = isXhr(thisArg) && requests.get(thisArg);
+    if (request) {
+      const config = ctx.getConfig();
+      if (request.kind === 'ad' || request.kind === 'videoAd') {
+        if (request.cleanup) {
+          throw new realmGlobal.DOMException('Request already sent', 'InvalidStateError');
+        }
+        if (
+          shouldBlockAd(request.kind, config) &&
+          !ctx.isVideoAllowed(youtubeIdFromUrl(location.href)) &&
+          setResponse(thisArg, request, '', true)
+        ) {
+          ctx.onBlocked({ source: config.video ? 'video' : 'banners' });
+          queueMicrotask(() =>
+            dispatchXhrEvents(thisArg, () => requests.get(thisArg) === request, realmGlobal),
+          );
+          return;
+        }
+      } else if (
+        !request.cleanup &&
+        ((config.video && REWRITTEN_KINDS.has(request.kind)) ||
+          (config.banners && thisArg.responseType === 'json'))
+      ) {
+        attachXhrRewrite(thisArg, request, ctx);
+      }
     }
     Reflect.apply(target, thisArg, args);
   });
@@ -287,21 +294,17 @@ function inspectAppendedNode(node: unknown, ctx: YouTubeHookContext): void {
 // Guards against YouTube creating a hidden about:blank/same-origin iframe to grab unpatched
 // fetch/XHR/JSON.parse/Response built-ins.
 function installIframeBypassGuard(ctx: YouTubeHookContext): void {
-  Node.prototype.appendChild = proxyApply(Node.prototype.appendChild, (target, thisArg, args) => {
-    const result = Reflect.apply(target, thisArg, args);
-    inspectAppendedNode(result, ctx);
-    return result;
-  });
-
-  Node.prototype.insertBefore = proxyApply(Node.prototype.insertBefore, (target, thisArg, args) => {
-    const result = Reflect.apply(target, thisArg, args);
-    inspectAppendedNode(result, ctx);
-    return result;
-  });
+  function hook<K extends 'appendChild' | 'insertBefore'>(method: K) {
+    Node.prototype[method] = proxyApply(Node.prototype[method], (target, thisArg, args) => {
+      const result = Reflect.apply(target, thisArg, args);
+      inspectAppendedNode(result, ctx);
+      return result;
+    });
+  }
+  hook('appendChild');
+  hook('insertBefore');
 }
 
-// Wraps fetch, Response.prototype.json, XMLHttpRequest, and same-origin iframe realms
-// to dynamically block YouTube ad endpoints and prune ad objects before playback.
 export function installYouTubeNetworkHook(ctx: YouTubeHookContext): void {
   if (hookedRealms.has(window)) return;
   hookedRealms.add(window);

@@ -29,21 +29,12 @@ test('Peacock endpoint classifiers match OVP playouts, browser-config, and ad se
     false,
   );
 
+  const playout = 'https://play.ovp.peacocktv.com/video/playouts/';
+  assert.equal(classifyPeacockPlayoutUrl(playout + 'vod'), 'vod');
+  assert.equal(classifyPeacockPlayoutUrl(playout + 'live'), 'live');
+  assert.equal(classifyPeacockPlayoutUrl(playout + 'event'), 'live');
   assert.equal(
-    classifyPeacockPlayoutUrl('https://play.ovp.peacocktv.com/video/playouts/vod'),
-    'vod',
-  );
-  assert.equal(
-    classifyPeacockPlayoutUrl('https://play.ovp.peacocktv.com/video/playouts/live'),
-    'live',
-  );
-  assert.equal(
-    classifyPeacockPlayoutUrl('https://play.ovp.peacocktv.com/video/playouts/event'),
-    'live',
-  );
-  // Preview trailers are never rewritten.
-  assert.equal(
-    classifyPeacockPlayoutUrl('https://ovp.peacocktv.com/play-preview/playouts/vod'),
+    classifyPeacockPlayoutUrl('https://play.ovp.peacocktv.com/play-preview/video/playouts/vod'),
     undefined,
   );
 
@@ -72,7 +63,7 @@ test('Peacock endpoint classifiers match OVP playouts, browser-config, and ad se
 });
 
 test('rewritePeacockBrowserConfig disables adInsertion and SLE preroll without breaking player config', () => {
-  const input = JSON.stringify({
+  const config = {
     default: {
       defaultPlayer: 'Tape',
       requestSlePreroll: true,
@@ -101,23 +92,25 @@ test('rewritePeacockBrowserConfig disables adInsertion and SLE preroll without b
         },
       },
     ],
-  });
+  };
 
-  const rewritten = rewritePeacockBrowserConfig(input);
+  const rewritten = rewritePeacockBrowserConfig(JSON.stringify(config));
   assert.equal(rewritten.modified, true);
-  const parsed = JSON.parse(rewritten.text);
-  assert.equal(parsed.default.defaultPlayer, 'Tape');
-  assert.equal(parsed.default.requestSlePreroll, false);
-  assert.equal(parsed.default.addons.adInsertion.enabled, false);
-  assert.equal(parsed.default.addons.adInsertion.forceDisableAdInsertion, true);
-  assert.equal(parsed.default.addons.heartbeat.enabled, true);
-  assert.equal(parsed.deviceMatchers[0].config.default.addons.adInsertion.enabled, false);
+  const disabled = { enabled: false, forceDisableAdInsertion: true };
+  config.default.requestSlePreroll = false;
+  Object.assign(config.default.addons.adInsertion, disabled);
+  Object.assign(config.deviceMatchers[0]!.config.default.addons.adInsertion, disabled);
+  assert.deepEqual(JSON.parse(rewritten.text), config);
+  assert.deepEqual(rewritePeacockBrowserConfig(rewritten.text), {
+    text: rewritten.text,
+    modified: false,
+  });
 });
 
 test('rewritePeacockPlayout disables DAI flags while keeping clean origin CDN and DRM intact', () => {
   const originUrl =
     'https://g005-sf-us-cmaf-prd-fy.cdn.peacocktv.com/pub/global/episode/master_cmaf.mpd';
-  const playout = JSON.stringify({
+  const playout = {
     asset: {
       endpoints: [{ url: originUrl, cdn: 'fastly' }],
       format: { transport: 'DASH', protection: 'WIDEVINE' },
@@ -134,45 +127,48 @@ test('rewritePeacockPlayout disables DAI flags while keeping clean origin CDN an
       FREEWHEEL: { contentId: 'ep-1', adCompatibilityEncodingProfile: 'cmaf' },
     },
     bookmark: { position: 120 },
-  });
+  };
 
-  const result = rewritePeacockPlayout(playout, { blockAds: true });
+  const result = rewritePeacockPlayout(JSON.stringify(playout));
   assert.equal(result.blocked, true);
-  const parsed = JSON.parse(result.text);
-  assert.equal(parsed.adInstructions.dai_PreRollEnabled, 'false');
-  assert.equal(parsed.adInstructions.dai_MidRollEnabled, 'false');
-  assert.equal(parsed.asset.endpoints[0].url, originUrl);
-  assert.equal(parsed.protection.type, 'WIDEVINE');
-  assert.equal(parsed.bookmark.position, 120);
-
-  // Already ad-free playout is left untouched.
-  const cleanPlayout = JSON.stringify({
-    asset: { endpoints: [{ url: originUrl }] },
+  assert.deepEqual(JSON.parse(result.text), {
+    ...playout,
     adInstructions: { dai_PreRollEnabled: 'false', dai_MidRollEnabled: 'false' },
   });
-  assert.equal(rewritePeacockPlayout(cleanPlayout, { blockAds: true }).blocked, false);
-  assert.equal(rewritePeacockPlayout(playout, { blockAds: false }).blocked, false);
+  assert.deepEqual(rewritePeacockPlayout(result.text), { text: result.text, blocked: false });
+
+  const implicit = rewritePeacockPlayout('{"thirdParties":{"FREEWHEEL":{}}}');
+  assert.equal(implicit.blocked, true);
+  for (const text of [
+    implicit.text,
+    '{"adInstructions":{"dai_PreRollEnabled":"false","dai_MidRollEnabled":"false"}}',
+    '{',
+    '[]',
+    '{"adInstructions":[]}',
+    '{"thirdParties":{"FREEWHEEL":[]}}',
+  ]) {
+    assert.deepEqual(rewritePeacockPlayout(text), { text, blocked: false });
+  }
 });
 
 test('Peacock URL and trusted artwork helpers parse watch URLs safely', () => {
-  assert.equal(
-    isPeacockUrl(
-      'https://www.peacocktv.com/watch/asset/tv/law-and-order-special-victims-unit/7323295882704556112',
-    ),
-    true,
-  );
-  assert.equal(isPeacockUrl('https://evil.example/peacocktv.com'), false);
-  assert.equal(
-    peacockAssetFromUrl(
-      'https://www.peacocktv.com/watch/asset/tv/law-and-order-special-victims-unit/7323295882704556112',
-    ),
-    'law-and-order-special-victims-unit',
-  );
+  const asset = 'https://www.peacocktv.com/watch/asset/tv/example-series/7323295882704556112';
+  assert.equal(isPeacockUrl(asset), true);
+  assert.equal(peacockAssetFromUrl(asset), 'example-series');
   assert.equal(
     peacockAssetFromUrl('https://www.peacocktv.com/watch/playback/vod/PVD_12345'),
     'pvd_12345',
   );
   assert.equal(peacockAssetFromUrl('https://www.peacocktv.com/watch/home'), undefined);
+  for (const url of [
+    'invalid',
+    'https://evil.example/peacocktv.com',
+    'http://peacocktv.com/watch/asset/example',
+    'https://fakepeacocktv.com/watch/asset/example',
+  ]) {
+    assert.equal(isPeacockUrl(url), false);
+    assert.equal(peacockAssetFromUrl(url), undefined);
+  }
 
   assert.equal(
     isTrustedPeacockAvatarUrl(
@@ -217,9 +213,9 @@ test('patchPeacockCvsdk enforces dynamic per-session adsDisabled.Browser and dis
     { getConfig: () => config, onBlocked: (event) => events.push(event) },
   );
 
-  // Selective VOD-only mode keeps global initialise enabled and filters per-session via adsDisabled.Browser.
   const initOpts = { sdkConfig: { addons: { adInsertion: { enabled: true } } } };
   await FakeCoreVideoSdk.initialise(initOpts);
+  assert.equal(FakeCoreVideoSdk.initArg, initOpts);
   assert.equal(initOpts.sdkConfig.addons.adInsertion.enabled, true);
 
   const adsDisabled = (
@@ -229,27 +225,28 @@ test('patchPeacockCvsdk enforces dynamic per-session adsDisabled.Browser and dis
   ).Browser;
   assert.equal(adsDisabled({ type: 'VOD' }), true);
   assert.equal(adsDisabled({ type: 'Live' }), false);
-  assert.equal(events.length, 1);
-  assert.equal(events[0]?.source, 'vod');
+  assert.deepEqual(events, [{ source: 'vod' }]);
 
-  // Turning Live blocking on takes effect immediately without re-initialising.
   config = { vod: true, live: true };
   assert.equal(adsDisabled({ type: 'SingleLiveEvent' }), true);
   assert.equal(events[1]?.source, 'live');
 
-  // Prefetch & player controller mark sessionItem.adInsertion.disabled = true.
   const prefetchItem: Record<string, unknown> = { type: 'VOD' };
   FakeCoreVideoSdk.prefetch(prefetchItem);
-  assert.deepEqual(prefetchItem.adInsertion, { disabled: true });
+  assert.equal(FakeCoreVideoSdk.prefetchedItem, prefetchItem);
+  assert.deepEqual(FakeCoreVideoSdk.prefetchedItem, {
+    type: 'VOD',
+    adInsertion: { disabled: true },
+  });
 
-  const loaded = FakeCoreVideoSdk.getPlayerController().load({ type: 'Live' }) as Record<
-    string,
-    unknown
-  >;
+  const loaded = FakeCoreVideoSdk.getPlayerController().load({ type: 'Live' });
   assert.deepEqual(loaded.adInsertion, { disabled: true });
 
-  // When both VOD and Live are enabled, initialise also disables global adInsertion.
   const fullInitOpts = { sdkConfig: { addons: { adInsertion: { enabled: true } } } };
   await FakeCoreVideoSdk.initialise(fullInitOpts);
-  assert.equal(fullInitOpts.sdkConfig.addons.adInsertion.enabled, false);
+  assert.equal(FakeCoreVideoSdk.initArg, fullInitOpts);
+  assert.deepEqual(FakeCoreVideoSdk.initArg, {
+    sdkConfig: { addons: { adInsertion: { enabled: false, forceDisableAdInsertion: true } } },
+  });
+  assert.deepEqual(events, [{ source: 'vod' }, { source: 'live' }]);
 });

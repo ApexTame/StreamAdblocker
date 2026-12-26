@@ -1,33 +1,23 @@
+import { asRecord } from '../../shared/record.ts';
 import { classifyYouTubeRequest, isYouTubeFeedApiUrl } from './endpoints.ts';
-import { compilePruneRules, type ObjectPruneResult, pruneCompiledRules } from './objectPrune.ts';
+import {
+  compilePruneRules,
+  type ObjectPruneResult as PruneResult,
+  pruneCompiledRules,
+} from './objectPrune.ts';
 
 // Never prune adBreakHeartbeatParams or auxiliaryUi's bkaEnforcementMessageViewModel. YouTube
 // compares responses with a signed copy, and a missing enforcement message makes it replace the
 // video with an error, which playlists then skip after 5 seconds.
+const PLAYER_AD_KEYS = ['adPlacements', 'playerAds', 'adSlots'];
 const PLAYER_PRUNE_RULES = compilePruneRules([
-  {
-    anyRequiredPaths: ['adPlacements', 'playerAds', 'adSlots'],
-    paths: ['adPlacements', 'playerAds', 'adSlots'],
-  },
-  {
-    anyRequiredPaths: ['playerResponse', '[].playerResponse'],
-    paths: [
-      'playerResponse.adPlacements',
-      'playerResponse.playerAds',
-      'playerResponse.adSlots',
-      '[].playerResponse.adPlacements',
-      '[].playerResponse.playerAds',
-      '[].playerResponse.adSlots',
-    ],
-  },
-  {
-    anyRequiredPaths: ['endpoint.watchEndpoint.unserializedPrefetchData.playerResponse'],
-    paths: [
-      'endpoint.watchEndpoint.unserializedPrefetchData.playerResponse.adPlacements',
-      'endpoint.watchEndpoint.unserializedPrefetchData.playerResponse.playerAds',
-      'endpoint.watchEndpoint.unserializedPrefetchData.playerResponse.adSlots',
-    ],
-  },
+  { paths: PLAYER_AD_KEYS },
+  ...['playerResponse', 'endpoint.watchEndpoint.unserializedPrefetchData.playerResponse'].map(
+    (prefix) => ({
+      anyRequiredPaths: [prefix],
+      paths: PLAYER_AD_KEYS.map((key) => `${prefix}.${key}`),
+    }),
+  ),
 ]);
 
 const SHORTS_PRUNE_RULES = compilePruneRules([
@@ -62,9 +52,19 @@ const FEED_AD_KEYS = new Set([
   'companionAdRenderer',
 ]);
 
-const FEED_STRIP_KEYS = new Set(['companionSlots', 'playerCompanionAds', 'adSlots']);
+// Player and Shorts payloads can share a response with a feed. Even their nested
+// adSlotRenderers must survive banner-only filtering and page-made JSON probes.
+const PLAYER_KEYS = new Set([
+  'playerResponse',
+  'adPlacements',
+  'playerAds',
+  'adBreakHeartbeatParams',
+  'auxiliaryUi',
+  'entries',
+  'reelWatchSequenceResponse',
+]);
 
-const FEED_MARKER_KEYS = [
+const FEED_MARKER_KEYS = new Set([
   'contents',
   'continuationContents',
   'engagementPanels',
@@ -75,7 +75,7 @@ const FEED_MARKER_KEYS = [
   'playerCompanionAds',
   'response',
   'watchNextResponse',
-] as const;
+]);
 
 // Fast text checks so responses without ads skip parsing and re-serialization entirely.
 const PLAYER_MARKER_RE = /adPlacements|playerAds|adSlots|muteOnStart|answer\/3037019/;
@@ -85,8 +85,6 @@ const ANTI_ADBLOCK_HELP_URL = 'https://support.google.com/youtube/answer/3037019
 const XSSI_PREFIX = /^\)\]\}'\r?\n/;
 const MAX_DEPTH = 24;
 const nativeJsonParse = JSON.parse;
-
-export type PruneResult = ObjectPruneResult;
 
 export interface RewriteOptions {
   video: boolean;
@@ -100,26 +98,11 @@ export interface RewriteOptions {
 export interface DynamicPruneOutcome {
   prunedCount: number;
   source?: 'video' | 'banners';
-  quality?: 'Video' | 'Shorts';
 }
 
 export interface RewriteOutcome {
   text: string;
   prunedCount: number;
-}
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
-
-export function pruneYouTubePlayerPayload(payload: unknown): PruneResult {
-  return pruneCompiledRules(payload, PLAYER_PRUNE_RULES);
-}
-
-export function pruneYouTubeShortsPayload(payload: unknown): PruneResult {
-  return pruneCompiledRules(payload, SHORTS_PRUNE_RULES);
 }
 
 function hasAnyFeedAdKey(rec: Record<string, unknown>): boolean {
@@ -141,7 +124,7 @@ function isFeedAdObject(value: unknown): boolean {
   return panel?.targetId === 'engagement-panel-ads';
 }
 
-function pruneFeedNode(node: object, depth: number): number {
+function pruneFeedNode(node: object, depth: number, inFeed: boolean): number {
   let prunedCount = 0;
   if (Array.isArray(node)) {
     let write = 0;
@@ -154,7 +137,7 @@ function pruneFeedNode(node: object, depth: number): number {
       if (write !== read) node[write] = item;
       write += 1;
       if (depth < MAX_DEPTH && item && typeof item === 'object') {
-        prunedCount += pruneFeedNode(item, depth + 1);
+        prunedCount += pruneFeedNode(item, depth + 1, inFeed);
       }
     }
     if (write !== node.length) node.length = write;
@@ -165,27 +148,30 @@ function pruneFeedNode(node: object, depth: number): number {
   for (const key in rec) {
     const value = rec[key];
     if (!value || typeof value !== 'object') continue;
-    if (FEED_STRIP_KEYS.has(key)) {
+    if (PLAYER_KEYS.has(key) || (key === 'adSlots' && !inFeed)) continue;
+    if (key === 'companionSlots' || key === 'playerCompanionAds' || key === 'adSlots') {
       prunedCount += Array.isArray(value) ? value.length : 1;
       delete rec[key];
     } else if (depth < MAX_DEPTH) {
-      prunedCount += pruneFeedNode(value, depth + 1);
+      prunedCount += pruneFeedNode(value, depth + 1, inFeed || FEED_MARKER_KEYS.has(key));
     }
   }
   return prunedCount;
 }
 
-// Removes sponsored ad slots, mastheads, and companion ad panels from browse/search/next/ytInitialData.
 // Feeds hold tens of thousands of objects, so this walks them once without allocating.
 export function pruneYouTubeFeedPayload(payload: unknown): PruneResult {
-  const prunedCount = payload && typeof payload === 'object' ? pruneFeedNode(payload, 0) : 0;
+  const prunedCount = payload && typeof payload === 'object' ? pruneFeedNode(payload, 0, false) : 0;
   return { changed: prunedCount > 0, prunedCount };
 }
 
 function hasFeedMarker(value: unknown): boolean {
-  if (Array.isArray(value)) return value.some((item) => hasFeedMarker(item));
+  if (Array.isArray(value)) return value.some(hasFeedMarker);
   const rec = asRecord(value);
-  return rec ? FEED_MARKER_KEYS.some((key) => key in rec) : false;
+  if (rec) {
+    for (const key of FEED_MARKER_KEYS) if (key in rec) return true;
+  }
+  return false;
 }
 
 // Prunes feed ads from JSON text the page parses itself, which is how YouTube reads its feeds.
@@ -196,8 +182,31 @@ export function pruneYouTubeParsedText(payload: unknown, options: RewriteOptions
   return pruneYouTubeFeedPayload(payload);
 }
 
-// Unified dynamic pruner for network payloads so even renamed or cached YouTube API responses
-// are cleaned without hardcoding every URL path.
+function pruneVideo(
+  payload: unknown,
+  options: RewriteOptions,
+  player = true,
+  shorts = true,
+): PruneResult {
+  let prunedCount = 0;
+  let changed = false;
+  // A get_watch or PBJ batch can contain videos from different creators.
+  for (const entry of Array.isArray(payload) ? payload : [payload]) {
+    const record = asRecord(entry);
+    if (!record || options.allowsAds?.(record)) continue;
+    if (player) {
+      for (const response of [record, asRecord(record.playerResponse)]) {
+        if (!response) continue;
+        if (keepRefusedVideo(response)) changed = true;
+        if (removeForcedMute(response, options.adFreeVideos)) changed = true;
+      }
+      prunedCount += pruneCompiledRules(record, PLAYER_PRUNE_RULES).prunedCount;
+    }
+    if (shorts) prunedCount += pruneCompiledRules(record, SHORTS_PRUNE_RULES).prunedCount;
+  }
+  return { changed: changed || prunedCount > 0, prunedCount };
+}
+
 export function pruneYouTubeDynamicObject(
   payload: unknown,
   options: RewriteOptions,
@@ -208,33 +217,16 @@ export function pruneYouTubeDynamicObject(
     return { prunedCount: 0 };
   }
 
-  let videoPruned = 0;
-  let shortsPruned = 0;
+  const videoPruned = options.video ? pruneVideo(payload, options).prunedCount : 0;
   let feedPruned = 0;
-
-  if (options.video && !options.allowsAds?.(payload)) {
-    keepRefusedVideos(payload);
-    removeForcedMute(payload, options.adFreeVideos);
-    videoPruned = pruneYouTubePlayerPayload(payload).prunedCount;
-    shortsPruned = pruneYouTubeShortsPayload(payload).prunedCount;
-  }
 
   if (options.banners && ((url && isYouTubeFeedApiUrl(url, base)) || hasFeedMarker(payload))) {
     feedPruned = pruneYouTubeFeedPayload(payload).prunedCount;
   }
 
-  const total = videoPruned + shortsPruned + feedPruned;
+  const total = videoPruned + feedPruned;
   if (total === 0) return { prunedCount: 0 };
-
-  if (videoPruned > 0 || shortsPruned > 0) {
-    return {
-      prunedCount: total,
-      source: 'video',
-      quality: shortsPruned > 0 && videoPruned === 0 ? 'Shorts' : 'Video',
-    };
-  }
-
-  return { prunedCount: total, source: 'banners' };
+  return { prunedCount: total, source: videoPruned ? 'video' : 'banners' };
 }
 
 // Cleans player and Shorts responses before the page reads them. Feeds are not handled here:
@@ -252,24 +244,17 @@ export function rewriteYouTubeJsonText(
   const wantShorts = (kind === 'shorts' || kind === 'api') && SHORTS_MARKER_RE.test(rawText);
   if (!wantPlayer && !wantShorts) return undefined;
 
-  const prefixMatch = XSSI_PREFIX.exec(rawText);
-  const prefix = prefixMatch ? prefixMatch[0] : '';
-  const bodyText = prefix ? rawText.slice(prefix.length) : rawText;
+  const prefix = XSSI_PREFIX.exec(rawText)?.[0] ?? '';
 
   let parsed: unknown;
   try {
-    parsed = nativeJsonParse(bodyText);
+    parsed = nativeJsonParse(rawText.slice(prefix.length));
   } catch {
     return undefined;
   }
 
-  let prunedCount = 0;
-  const allowed = wantPlayer && Boolean(options.allowsAds?.(parsed));
-  const keptRefused = wantPlayer && !allowed && keepRefusedVideos(parsed);
-  const unmuted = wantPlayer && removeForcedMute(parsed, options.adFreeVideos);
-  if (wantPlayer && !allowed) prunedCount += pruneYouTubePlayerPayload(parsed).prunedCount;
-  if (wantShorts) prunedCount += pruneYouTubeShortsPayload(parsed).prunedCount;
-  if (prunedCount === 0 && !keptRefused && !unmuted) return undefined;
+  const { changed, prunedCount } = pruneVideo(parsed, options, wantPlayer, wantShorts);
+  if (!changed) return undefined;
 
   return { text: prefix + JSON.stringify(parsed), prunedCount };
 }
@@ -308,43 +293,31 @@ export function isAntiAdblockPlayabilityError(playerResponse: unknown): boolean 
   }
 }
 
-function playerResponses(payload: unknown): Record<string, unknown>[] {
-  return (Array.isArray(payload) ? payload : [payload]).flatMap((entry) => {
-    const record = asRecord(entry);
-    const nested = asRecord(record?.playerResponse);
-    return [record, nested].filter((response) => response !== undefined);
-  });
-}
-
 // YouTube tells the player to start muted when a video is requested without ads.
-function removeForcedMute(payload: unknown, adFreeVideos?: ReadonlySet<string>): boolean {
-  let changed = false;
-  for (const response of playerResponses(payload)) {
-    const videoId = asRecord(response.videoDetails)?.videoId;
-    const audio = asRecord(asRecord(response.playerConfig)?.audioConfig);
-    if (typeof videoId !== 'string' || !adFreeVideos?.has(videoId) || !audio?.muteOnStart) continue;
-    delete audio.muteOnStart;
-    changed = true;
-  }
-  return changed;
+function removeForcedMute(
+  response: Record<string, unknown>,
+  adFreeVideos?: ReadonlySet<string>,
+): boolean {
+  const videoId = asRecord(response.videoDetails)?.videoId;
+  const audio = asRecord(asRecord(response.playerConfig)?.audioConfig);
+  if (typeof videoId !== 'string' || !adFreeVideos?.has(videoId) || !audio?.muteOnStart)
+    return false;
+  delete audio.muteOnStart;
+  return true;
 }
 
 // A playlist skips a video YouTube refused after 5 seconds, even when the player recovers it
 // first. This is YouTube's own switch for staying on the video.
-export function keepRefusedVideos(payload: unknown): boolean {
-  let changed = false;
-  for (const response of playerResponses(payload)) {
-    const status = asRecord(response.playabilityStatus);
-    if (!status || !isAntiAdblockPlayabilityError(response)) continue;
-    const skip = asRecord(status.skip);
-    status.skip = {
-      ...skip,
-      playabilityErrorSkipConfig: {
-        ...asRecord(skip?.playabilityErrorSkipConfig),
-        skipOnPlayabilityError: false,
-      },
-    };
-    changed = true;
-  }
-  return changed;
+function keepRefusedVideo(response: Record<string, unknown>): boolean {
+  const status = asRecord(response.playabilityStatus);
+  if (!status || !isAntiAdblockPlayabilityError(response)) return false;
+  const skip = asRecord(status.skip);
+  status.skip = {
+    ...skip,
+    playabilityErrorSkipConfig: {
+      ...asRecord(skip?.playabilityErrorSkipConfig),
+      skipOnPlayabilityError: false,
+    },
+  };
+  return true;
 }

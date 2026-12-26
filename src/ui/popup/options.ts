@@ -1,3 +1,4 @@
+import { isYouTubeCreatorId } from '../../platforms/YouTube/channel.ts';
 import type { PlatformId } from '../../shared/platforms.ts';
 import type { Settings } from '../../shared/settings.ts';
 import type { AdKind } from '../../shared/types.ts';
@@ -168,7 +169,7 @@ export function isPlatformBlocking(settings: Settings, id: PlatformId): boolean 
   );
 }
 
-function allowList(settings: Settings, id: PlatformId): string[] | undefined {
+export function allowList(settings: Settings, id: PlatformId): string[] | undefined {
   if (id === 'twitch') return settings.whitelist;
   if (id === 'kick') return settings.kick.whitelist;
   if (id === 'youtube') return settings.youtube.whitelist;
@@ -181,8 +182,9 @@ export function allowListKey(
   channel: string | undefined,
   creatorId: string | undefined,
 ): string | undefined {
-  if (id === 'peacock') return undefined;
-  return id === 'youtube' ? creatorId : channel;
+  if (!channel || id === 'peacock') return undefined;
+  if (id === 'youtube') return isYouTubeCreatorId(creatorId) ? creatorId : undefined;
+  return channel;
 }
 
 export function isChannelAllowed(

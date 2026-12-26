@@ -1,8 +1,7 @@
 import { useEffect, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { channelFromUrl, platformFromUrl } from '../../platforms/urls.ts';
 import { api } from '../../shared/api.ts';
-import type { PlatformId } from '../../shared/platforms.ts';
+import { isRecord } from '../../shared/record.ts';
 import {
   BLOCKED_BY_PLATFORM_KEY,
   parsePlatformTotals,
@@ -11,19 +10,46 @@ import {
   type PlatformTotals,
   type Settings,
 } from '../../shared/settings.ts';
-import { STATUS_PORT, type TabStatus } from '../../shared/types.ts';
+import { readAdCounts, STATUS_PORT, type TabStatus } from '../../shared/types.ts';
 import { nextPauseChange } from './pause.ts';
+import { sameTarget, targetForTab, type PopupTarget } from './power.ts';
 import { findReloadTarget, type ReloadTarget } from './reload.ts';
 
-export interface ActiveTab {
-  id: number;
-  platform: PlatformId;
-  channel: string | undefined;
-  status?: TabStatus | undefined;
+function readStatus(value: unknown): TabStatus | null {
+  if (!isRecord(value)) return null;
+  const { state, blocked, adPlaying, creatorId, displayName, avatar } = value;
+  if (
+    (state !== 'off' &&
+      state !== 'ready' &&
+      state !== 'blocking' &&
+      state !== 'whitelisted' &&
+      state !== 'subscribed' &&
+      state !== 'paused') ||
+    typeof blocked !== 'number' ||
+    !Number.isSafeInteger(blocked) ||
+    blocked < 0 ||
+    typeof adPlaying !== 'boolean'
+  ) {
+    return null;
+  }
+  return {
+    state,
+    blocked,
+    adPlaying,
+    kinds: readAdCounts(value.kinds),
+    creatorId: typeof creatorId === 'string' ? creatorId : undefined,
+    displayName: typeof displayName === 'string' ? displayName : undefined,
+    avatar: typeof avatar === 'string' ? avatar : undefined,
+  };
+}
+
+async function isCurrent(target: PopupTarget): Promise<boolean> {
+  const [active] = await api.tabs.query({ active: true, currentWindow: true });
+  return sameTarget(target, targetForTab(active));
 }
 
 function useActiveTab(settings?: Settings) {
-  const [tab, setTab] = useState<ActiveTab>();
+  const [target, setTarget] = useState<PopupTarget>();
   const [totals, setTotals] = useState<PlatformTotals>();
 
   useEffect(() => {
@@ -47,15 +73,16 @@ function useActiveTab(settings?: Settings) {
     let outdated = false;
     let activeId: number | undefined;
     let page: chrome.runtime.Port | undefined;
-    let pageId: number | undefined;
+
+    function disconnect() {
+      page?.disconnect();
+      page = undefined;
+    }
 
     // The page answers on this port when it shows something else, such as another name.
     function listenTo(tabId: number) {
-      if (page && pageId === tabId) return;
-      page?.disconnect();
       const port = api.tabs.connect(tabId, { name: STATUS_PORT, frameId: 0 });
       page = port;
-      pageId = tabId;
       port.onMessage.addListener(refresh);
       port.onDisconnect.addListener(() => {
         // Reading the error marks it as expected: pages opened before the extension never answer.
@@ -66,23 +93,22 @@ function useActiveTab(settings?: Settings) {
 
     async function load() {
       const [active] = await api.tabs.query({ active: true, currentWindow: true });
-      const id = active?.id;
-      const url = active?.url ?? '';
-      const platform = platformFromUrl(url);
-      if (closed) return;
-      activeId = id;
-      if (id === undefined || !platform) {
-        setTab(undefined);
+      if (closed || outdated) return;
+      const tab = targetForTab(active);
+      const switched = activeId !== active?.id;
+      activeId = active?.id;
+      if (!tab || tab === 'all') {
+        disconnect();
+        setTarget(tab);
         return;
       }
-      // Status can wait on a profile lookup, so reserve the tab's row before it resolves.
-      setTab((previous) => previous ?? { id, platform, channel: undefined });
-      listenTo(id);
-      const status: TabStatus | undefined = await api.runtime.sendMessage({
-        type: 'status',
-        tabId: id,
-      });
-      if (!closed) setTab({ id, platform, channel: channelFromUrl(platform, url), status });
+      if (switched) disconnect();
+      setTarget((previous) => (sameTarget(previous, tab) ? previous : tab));
+      if (!page) listenTo(tab.id);
+      const status = await api.runtime
+        .sendMessage({ type: 'status', tabId: tab.id })
+        .then(readStatus, () => null);
+      if (!closed && !outdated) setTarget({ ...tab, status });
     }
 
     // Changes during a load count for one more load after it.
@@ -93,35 +119,43 @@ function useActiveTab(settings?: Settings) {
       while (outdated && !closed) {
         outdated = false;
         await load().catch(() => {
-          if (!closed) setTab(undefined);
+          if (!closed && !outdated) setTarget(null);
         });
       }
       loading = false;
     }
 
     const onReport = (message: unknown, sender: chrome.runtime.MessageSender) => {
-      if (sender.id !== api.runtime.id || sender.tab?.id !== activeId) return;
-      if ((message as { type?: unknown } | null)?.type === 'badge') void refresh();
+      if (activeId === undefined || sender.id !== api.runtime.id || sender.tab?.id !== activeId)
+        return;
+      if (isRecord(message) && message.type === 'badge') void refresh();
+    };
+    const navigate = (activation?: chrome.tabs.OnActivatedInfo) => {
+      if (activation) activeId = activation.tabId;
+      setTarget(undefined);
+      disconnect();
+      void refresh();
     };
     const onUpdated = (tabId: number, { url, status }: chrome.tabs.OnUpdatedInfo) => {
-      if (tabId === activeId && (url || status === 'complete')) void refresh();
+      if (activeId !== undefined && tabId !== activeId) return;
+      if (url || status === 'loading') navigate();
+      else if (status === 'complete') void refresh();
     };
-    const onActivated = () => void refresh();
 
     api.runtime.onMessage.addListener(onReport);
     api.tabs.onUpdated.addListener(onUpdated);
-    api.tabs.onActivated.addListener(onActivated);
+    api.tabs.onActivated.addListener(navigate);
     void refresh();
     return () => {
       closed = true;
-      page?.disconnect();
+      disconnect();
       api.runtime.onMessage.removeListener(onReport);
       api.tabs.onUpdated.removeListener(onUpdated);
-      api.tabs.onActivated.removeListener(onActivated);
+      api.tabs.onActivated.removeListener(navigate);
     };
   }, [settings]);
 
-  return { tab, totals };
+  return { target, totals };
 }
 
 /** Renders again whenever the time left of a pause reads differently. */
@@ -137,46 +171,65 @@ function usePauseClock(settings?: Settings) {
 
 export function usePopupState() {
   const [opened, setOpened] = useState<Settings>();
-  const [settings, setSettings] = useState<Settings>();
+  const [saved, setSaved] = useState<Settings>();
+  const settings = saved ?? opened;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [changed, setChanged] = useState<ReloadTarget>();
-  const { tab, totals } = useActiveTab(settings);
+  const { target, totals } = useActiveTab(settings);
+  const tab = target && target !== 'all' ? target : undefined;
+  const id = tab?.id;
+  const url = tab?.url;
+  const creatorId = tab?.status?.creatorId;
   usePauseClock(settings);
 
   useEffect(() => {
-    readSettings().then(
-      (stored) => {
-        setOpened(stored);
-        setSettings(stored);
-      },
-      () => setError('Could not load settings.'),
-    );
+    readSettings().then(setOpened, () => setError('Could not load settings.'));
   }, []);
 
   // Most changes reach open pages at once, so only ask for a reload where one is needed.
   useEffect(() => {
-    if (!opened || !settings || opened === settings) return;
-    let outdated = false;
-    findReloadTarget(opened, settings, tab).then(
-      (target) => {
-        if (!outdated) setChanged(target);
-      },
-      () => {},
-    );
-    return () => {
-      outdated = true;
+    if (!opened || !saved) return;
+    let revision = 0;
+    let notice: ReloadTarget | undefined;
+    const check = async () => {
+      const current = ++revision;
+      setChanged(undefined);
+      const next = await findReloadTarget(opened, saved, { id, url, creatorId }).catch(
+        () => undefined,
+      );
+      if (current !== revision) return;
+      notice = next;
+      setChanged(next);
     };
-  }, [opened, settings, tab]);
+    const recheck = (tabId: number) => {
+      if (notice?.pages.has(tabId)) void check();
+    };
+    const updated = (tabId: number, info: chrome.tabs.OnUpdatedInfo) => {
+      if (info.status === 'complete' || info.url) recheck(tabId);
+    };
+    void check();
+    api.tabs.onUpdated.addListener(updated);
+    api.tabs.onRemoved.addListener(recheck);
+    return () => {
+      revision++;
+      api.tabs.onUpdated.removeListener(updated);
+      api.tabs.onRemoved.removeListener(recheck);
+    };
+  }, [opened, saved, id, url, creatorId]);
 
-  async function save(next: Settings) {
+  async function save(next: Settings, source?: 'power') {
     if (busy) return;
     const focused = document.activeElement;
     setBusy(true);
     setError('');
     try {
+      if (source === 'power' && !(await isCurrent(target))) {
+        setError('The active tab changed. Try again.');
+        return;
+      }
       if ((await api.runtime.sendMessage(next)) !== true) throw new Error('Save failed');
-      setSettings(next);
+      setSaved(next);
     } catch {
       setError('Could not save settings. Try again.');
     } finally {
@@ -191,6 +244,7 @@ export function usePopupState() {
   async function reload() {
     if (!tab) return;
     try {
+      if (!(await isCurrent(tab))) return;
       await api.tabs.reload(tab.id);
       window.close();
     } catch {
@@ -200,12 +254,12 @@ export function usePopupState() {
 
   return {
     settings,
-    tab,
+    target,
     totals,
     busy,
     error,
-    changed,
+    changed: changed?.platform,
     save,
-    reload,
+    reload: tab && changed?.pages.get(tab.id) === tab.url ? reload : undefined,
   };
 }

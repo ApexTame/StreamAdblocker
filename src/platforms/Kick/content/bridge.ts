@@ -1,5 +1,5 @@
 import { extractKickChannelProfile, fetchKickChannel } from '../../../api/Kick/channel.ts';
-import { setBounded } from '../../../shared/bounded.ts';
+import { createChannelProfiles, type ChannelProfile } from '../../../shared/channelProfiles.ts';
 import {
   createSettingsWatcher,
   createTabTracker,
@@ -7,70 +7,36 @@ import {
   serveStatus,
   watchNavigation,
 } from '../../../shared/bridge.ts';
+import { asRecord } from '../../../shared/record.ts';
 import { isActivity } from '../../../shared/types.ts';
 import { kickChannelFromUrl, normalizeKickChannelSlug, resolveKickAvatarUrl } from '../channel.ts';
-
-interface KickCachedProfile {
-  avatar?: string;
-  displayName?: string;
-}
 
 const tracker = createTabTracker(
   () => kickChannelFromUrl(location.href),
   ({ blocked, state }, delta) => reportTabBadge({ blocked, delta, state }),
 );
-const channelProfiles = new Map<string, KickCachedProfile>();
-const profileRequests = new Map<string, Promise<KickCachedProfile | undefined>>();
-
-function cacheProfile(channel: string, profile: KickCachedProfile): KickCachedProfile {
-  const prev = channelProfiles.get(channel);
-  const avatar = profile.avatar ?? prev?.avatar;
-  const displayName = profile.displayName ?? prev?.displayName;
-  const merged: KickCachedProfile = {
-    ...(avatar ? { avatar } : {}),
-    ...(displayName ? { displayName } : {}),
-  };
-  if (merged.avatar || merged.displayName) {
-    setBounded(channelProfiles, channel, merged, 64, tracker.current().channel);
-  }
-  return merged;
-}
-
-function fetchProfile(channel: string): Promise<KickCachedProfile | undefined> {
-  const cached = channelProfiles.get(channel);
-  if (cached?.avatar && cached.displayName) return Promise.resolve(cached);
-
-  const pending = profileRequests.get(channel);
-  if (pending) return pending;
-
-  const request = fetchKickChannel(
-    channel,
-    AbortSignal.timeout(3_500),
-    undefined,
-    fetch,
-    location.origin,
-  )
-    .then((data) => {
-      const extracted = extractKickChannelProfile(data, channel);
-      if (!extracted) return undefined;
-      return cacheProfile(channel, extracted);
-    })
-    .catch(() => undefined)
-    .finally(() => {
-      profileRequests.delete(channel);
-    });
-
-  profileRequests.set(channel, request);
-  return request;
-}
+const profiles = createChannelProfiles({
+  current: () => tracker.current().channel,
+  async load(channel) {
+    const data = await fetchKickChannel(
+      channel,
+      AbortSignal.timeout(3_500),
+      undefined,
+      fetch,
+      location.origin,
+    );
+    const profile = extractKickChannelProfile(data, channel);
+    return profile?.channel === channel ? profile : undefined;
+  },
+  limit: 64,
+  retryMs: 30_000,
+});
 
 tracker.report();
 
 function syncChannel(): string | undefined {
   const channel = tracker.sync();
-  if (channel && !channelProfiles.get(channel)?.avatar) {
-    void fetchProfile(channel);
-  }
+  void profiles.refresh();
   return channel;
 }
 
@@ -107,30 +73,22 @@ window.addEventListener('message', (event) => {
     return;
   }
 
-  const incomingProfile = event.data.kickAdblockerProfile as
-    { channel?: unknown; avatar?: unknown; displayName?: unknown } | undefined;
-  if (
-    incomingProfile &&
-    typeof incomingProfile === 'object' &&
-    typeof incomingProfile.channel === 'string'
-  ) {
+  const incomingProfile = asRecord(event.data.kickAdblockerProfile);
+  if (typeof incomingProfile?.channel === 'string') {
     const channel = normalizeKickChannelSlug(incomingProfile.channel);
     if (channel) {
       const avatar = resolveKickAvatarUrl(incomingProfile.avatar);
       const rawName =
         typeof incomingProfile.displayName === 'string' ? incomingProfile.displayName.trim() : '';
       const displayName = rawName.length > 0 && rawName.length <= 100 ? rawName : undefined;
-      cacheProfile(channel, {
-        ...(avatar ? { avatar } : {}),
-        ...(displayName ? { displayName } : {}),
-      });
+      profiles.merge(channel, avatar, displayName);
     }
     return;
   }
 
-  const adEvent = event.data.kickAdblockerAdBlocked as { kind?: unknown } | undefined;
+  const adEvent = asRecord(event.data.kickAdblockerAdBlocked);
   if (adEvent && (adEvent.kind === 'endStream' || adEvent.kind === 'banners')) {
-    syncChannel();
+    if (adEvent.channel !== (syncChannel() ?? '')) return;
     tracker.count(adEvent.kind);
     return;
   }
@@ -142,10 +100,10 @@ window.addEventListener('message', (event) => {
   tracker.record(activity);
 });
 
-function readKickChannelProfile(channel?: string): KickCachedProfile {
+function readKickChannelProfile(channel?: string): ChannelProfile {
   if (!channel) return {};
 
-  const cached = channelProfiles.get(channel);
+  const cached = profiles.get(channel);
   let avatar = cached?.avatar;
   let displayName = cached?.displayName;
 
@@ -212,17 +170,7 @@ function readKickChannelProfile(channel?: string): KickCachedProfile {
     }
   }
 
-  const profile: KickCachedProfile = {
-    ...(avatar ? { avatar } : {}),
-    ...(displayName ? { displayName } : {}),
-  };
-  if (
-    (profile.avatar && profile.avatar !== cached?.avatar) ||
-    (profile.displayName && profile.displayName !== cached?.displayName)
-  ) {
-    cacheProfile(channel, profile);
-  }
-  return profile;
+  return profiles.merge(channel, avatar, displayName);
 }
 
 serveStatus(
@@ -231,8 +179,5 @@ serveStatus(
     return { ...tracker.current(), adPlaying: false, ...readKickChannelProfile(channel) };
   },
   settingsWatcher.hooked,
-  () => {
-    const { channel } = tracker.current();
-    return channel && !channelProfiles.get(channel)?.avatar ? fetchProfile(channel) : undefined;
-  },
+  profiles.refresh,
 );

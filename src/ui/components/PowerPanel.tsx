@@ -2,10 +2,9 @@ import { useState } from 'react';
 import { Icon } from '../elements/Icon.tsx';
 import { PlatformIcon } from '../elements/PlatformIcon.tsx';
 import type { TabSummary } from '../popup/tabSummary.ts';
-import type { ActiveTab } from '../popup/usePopupState.ts';
+import type { ActiveTab } from '../popup/power.ts';
 
 interface PowerPanelProps {
-  /** Missing on every other site, where the button is for all platforms. */
   tab?: ActiveTab | undefined;
   on: boolean;
   paused: boolean;
@@ -17,6 +16,7 @@ interface PowerPanelProps {
 export function PowerPanel({ tab, on, paused, summary, busy, onToggle }: PowerPanelProps) {
   const subscribed = tab?.status?.state === 'subscribed';
   const heading = paused ? 'Blocking is paused' : on ? 'Blocking is on' : 'Blocking is off';
+  const action = on ? 'Stop blocking' : paused ? 'Resume blocking' : 'Start blocking';
   return (
     <section className="ta-power" aria-label="Current tab">
       {subscribed ? (
@@ -27,16 +27,16 @@ export function PowerPanel({ tab, on, paused, summary, busy, onToggle }: PowerPa
         <button
           type="button"
           className="ta-power-button"
-          aria-pressed={on}
-          aria-label={tab ? 'Block ads here' : 'Block ads on all platforms'}
-          title={on ? 'Stop blocking' : paused ? 'Resume blocking' : 'Start blocking'}
+          aria-pressed={onToggle ? on : undefined}
+          aria-label={tab || !onToggle ? 'Block ads here' : 'Block ads on all platforms'}
+          title={onToggle ? action : summary.text}
           disabled={busy || !onToggle}
           onClick={onToggle}
         >
           <Icon name="power" size={46} />
         </button>
       )}
-      <h2>{subscribed ? 'You’re subscribed' : heading}</h2>
+      <h2>{subscribed ? 'You’re subscribed' : onToggle ? heading : 'Current tab'}</h2>
       <p className="ta-power-line" data-tone={summary.tone} role="status">
         {tab && <TabPicture tab={tab} />}
         <span className="ta-truncate" title={summary.text}>

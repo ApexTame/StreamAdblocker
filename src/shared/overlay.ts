@@ -38,7 +38,7 @@ function mountOverlay(player: HTMLElement) {
   return {
     attached: (target?: HTMLElement) => target === player && host.parentElement === player,
     connected: () => host.isConnected && player.isConnected,
-    update({ start, end }: { start: number; end: number | undefined }) {
+    update({ start, end }: OverlayTiming) {
       const now = performance.now();
       const seconds = end === undefined ? (now - start) / 1000 : Math.ceil((end - now) / 1000);
       const text = formatTime(seconds);
@@ -72,15 +72,14 @@ function findActivePlayer(): HTMLElement | undefined {
   return selected;
 }
 
-export interface AdShield {
+interface AdShield {
   report(activity: Activity): void;
   setEnabled(value: boolean): void;
   clear(): void;
 }
 
 interface AdShieldOptions {
-  currentId?: () => string | undefined;
-  fallbackId?: string;
+  currentId: () => string | undefined;
   ttlMs?: number;
 }
 
@@ -89,13 +88,32 @@ const OVERLAY_TICK_MS = 1_000;
 // break) moves a running countdown.
 const COUNTDOWN_DRIFT_MS = 8_000;
 
-export function createAdShield({
-  currentId,
-  fallbackId,
-  ttlMs = 6_000,
-}: AdShieldOptions = {}): AdShield {
+interface OverlayTiming {
+  id: string;
+  start: number;
+  end: number | undefined;
+  expires: number;
+}
+
+export function nextOverlayTiming(
+  current: OverlayTiming | undefined,
+  { id, remainingSec }: Activity,
+  now: number,
+  ttlMs: number,
+): OverlayTiming {
+  // Hidden or disabled notices don't tick, so a past break can still be in memory.
+  const previous = current?.id === id && now < current.expires ? current : undefined;
+  let end = previous?.end;
+  if (remainingSec !== undefined) {
+    const next = now + remainingSec * 1_000;
+    if (end === undefined || Math.abs(next - end) > COUNTDOWN_DRIFT_MS) end = next;
+  }
+  return { id, start: previous?.start ?? now, end, expires: now + ttlMs };
+}
+
+export function createAdShield({ currentId, ttlMs = 6_000 }: AdShieldOptions): AdShield {
   let enabled = false;
-  let activity: { id: string; start: number; end: number | undefined; expires: number } | undefined;
+  let activity: OverlayTiming | undefined;
   let overlay: ReturnType<typeof mountOverlay> | undefined;
   let timer: number | undefined;
 
@@ -120,15 +138,8 @@ export function createAdShield({
     activity = undefined;
   }
 
-  function matchesRoute(id: string): boolean {
-    if (!currentId) return true;
-    const current = currentId();
-    if (!current) return Boolean(fallbackId && id === fallbackId);
-    return id === fallbackId || current === id;
-  }
-
   function sync(relocate = false) {
-    if (!activity || performance.now() > activity.expires || !matchesRoute(activity.id)) {
+    if (!activity || performance.now() >= activity.expires || currentId() !== activity.id) {
       clear();
       return;
     }
@@ -181,24 +192,12 @@ export function createAdShield({
       }
     },
     report(event: Activity) {
-      if (!matchesRoute(event.id)) return;
+      if (currentId() !== event.id) return;
       if (event.state !== 'blocking') {
         if (activity?.id === event.id) clear();
         return;
       }
-      const now = performance.now();
-      const previous = activity?.id === event.id ? activity : undefined;
-      let end = previous?.end;
-      if (event.remainingSec !== undefined) {
-        const next = now + event.remainingSec * 1_000;
-        if (end === undefined || Math.abs(next - end) > COUNTDOWN_DRIFT_MS) end = next;
-      }
-      activity = {
-        id: event.id,
-        start: previous?.start ?? now,
-        end,
-        expires: now + ttlMs,
-      };
+      activity = nextOverlayTiming(activity, event, performance.now(), ttlMs);
       if (enabled) {
         startTicking();
         sync(false);

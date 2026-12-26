@@ -16,27 +16,46 @@ import {
 } from './settings.ts';
 import { isAdKind, STATUS_PORT, type Activity, type AdCounts, type AdKind } from './types.ts';
 
-export interface BadgeReport {
+interface BadgeReport {
   blocked: number;
   delta: number;
   state: 'ready' | 'blocking' | 'subscribed';
   subscribed?: boolean;
   creatorId?: string | undefined;
-  /** Whether this tab may load ad requests, because its creator is allowed. */
-  allowRequests?: boolean;
 }
 
-function sendToBackground(message: object): void {
+async function sendToBackground(message: object): Promise<unknown> {
   try {
-    void api.runtime.sendMessage(message).catch(() => {});
+    return await api.runtime.sendMessage(message);
   } catch {
     // Ignore when extension context reloads.
   }
 }
 
 export function reportTabBadge(report: BadgeReport): void {
-  // The badge only counts the top frame, so embedded frames must not wake the background.
-  if (window === window.top) sendToBackground({ type: 'badge', ...report });
+  if (window === window.top) void sendToBackground({ type: 'badge', ...report });
+}
+
+let requestsAllowed: boolean | undefined;
+
+function revokeAllowance(): void {
+  requestsAllowed = undefined;
+  void sendToBackground({ type: 'channelRequests', allowed: false, leaving: true });
+}
+
+// A channel exception belongs to the current document, even if it enters the back/forward cache.
+export function allowChannelRequests(allowed: boolean): void {
+  if (requestsAllowed === allowed) return;
+  requestsAllowed = allowed;
+  if (allowed) window.addEventListener('pagehide', revokeAllowance, { once: true });
+  else window.removeEventListener('pagehide', revokeAllowance);
+  const message = { type: 'channelRequests', allowed };
+  void sendToBackground(message).then(async (ok) => {
+    if (ok === true || requestsAllowed !== allowed) return;
+    if ((await sendToBackground(message)) !== true && requestsAllowed === allowed) {
+      requestsAllowed = undefined;
+    }
+  });
 }
 
 export function watchNavigation(onNavigate: () => void, onRestore: () => void): void {
@@ -49,7 +68,7 @@ export function watchNavigation(onNavigate: () => void, onRestore: () => void): 
   window.navigation?.addEventListener('currententrychange', onNavigate);
 }
 
-export interface TabStats {
+interface TabStats {
   channel: string | undefined;
   state: 'ready' | 'blocking';
   blocked: number;
@@ -132,18 +151,20 @@ export function createSettingsWatcher(
   let pausedUntil = readPauseHint();
   let paused = false;
   let hooked = false;
-  // The browser adds the styles by itself to pages that load while they are on.
-  let hasStyles: boolean | undefined;
+  // Styles are registered at load or requested once per document. A failure permits a retry.
+  let stylesRequested: boolean | undefined;
   let resumeTimer: number | undefined;
 
   function applyBannerStyles(): void {
     const wanted = latest && usesBannerStyles(latest, platform);
     allowBanners(paused || wanted === false);
     if (wanted === undefined) return;
-    hasStyles ??= wanted;
-    if (!wanted || hasStyles) return;
-    hasStyles = true;
-    sendToBackground({ type: 'styles' });
+    stylesRequested ??= wanted;
+    if (!wanted || stylesRequested) return;
+    stylesRequested = true;
+    void sendToBackground({ type: 'styles' }).then((inserted) => {
+      stylesRequested = inserted === true;
+    });
   }
 
   function applyPause(pushSettings = false): void {

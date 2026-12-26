@@ -3,48 +3,97 @@ import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright-core';
 
-// Moves through many channels and videos in one page, as a long session does, and checks that
-// nothing the extension holds adds up: workers, players, listeners, timers, and observers.
 const directory = resolve(process.env.EXTENSION_DIR || 'dist/chrome-mv3');
 const WARMUP_ROUNDS = 4;
 const ROUNDS = 24;
-// Longer than every delayed cleanup, such as the 10 seconds a worker's Blob URL stays valid.
-const SETTLE_MS = 11_000;
+const POPUP_VISITS = 10;
+const PAUSE_CYCLES = 5;
+// Allow the 10 s Blob revokes and Twitch's 12 s notice (plus one tick) to finish.
+const SETTLE_MS = 13_500;
 
 const cdn = 'https://test.playlist.ttvnw.net/';
 const media = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:44\n#EXTINF:2,';
-const adPlaylist = `${media}Amazon|ad\n${cdn}commercial.ts`;
-const masterPlaylist = `#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=1280x720\n${cdn}native.m3u8`;
-const workerCode = 'onmessage = async ({ data }) => postMessage(await (await fetch(data)).text());';
-const pageHtml = '<title>Test</title><main></main>';
+const workerCode = `
+  onmessage = async ({ data: { master, track } }) => {
+    if (master) await fetch(master);
+    postMessage(await (await fetch(track)).text());
+  };
+`;
 
-const responses = [
-  [
-    /^https:\/\/(?:www\.(?:twitch\.tv|youtube\.com|peacocktv\.com)|kick\.com)\/(?!api|youtubei)/,
-    pageHtml,
-    'text/html',
-  ],
-  [/^https:\/\/example\.org\//, pageHtml, 'text/html'],
-  [/amazon-ivs-(?:wasm)?worker/, workerCode, 'text/javascript'],
-  [/^https:\/\/usher\.ttvnw\.net\//, masterPlaylist, 'text/plain'],
-  [/^https:\/\/test\.playlist\.ttvnw\.net\/.*\.m3u8/, adPlaylist, 'text/plain'],
-  [/^https:\/\/(?:gql\.twitch\.tv|kick\.com\/api)\//, '{}', 'application/json'],
-  [/\/youtubei\/v1\/player/, '{"adPlacements":[{}],"videoDetails":{}}', 'application/json'],
-];
+async function serveFixture(route) {
+  const url = new URL(route.request().url());
+  const headers = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' };
+  const serve = (body, contentType = 'text/plain') => route.fulfill({ body, contentType, headers });
+  const json = (data) => serve(JSON.stringify(data), 'application/json');
+  if (route.request().resourceType() === 'document') {
+    return serve('<title>Test</title><main></main>', 'text/html');
+  }
+  if (/amazon-ivs-(?:wasm)?worker/.test(url.pathname)) return serve(workerCode, 'text/javascript');
+  const id = url.searchParams.get('id');
+  if (url.hostname === 'gql.twitch.tv') {
+    return json({ data: { streamPlaybackAccessToken: { value: 'test', signature: 'backup' } } });
+  }
+  if (url.hostname === 'usher.ttvnw.net') {
+    const channel = url.pathname.split('/').at(-1).replace('.m3u8', '');
+    const source = url.searchParams.get('sig') === 'backup' ? 'backup' : 'native';
+    return serve(
+      `#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=1280x720,CODECS="avc1.1,mp4a.40.2"\n${cdn}${source}.m3u8?id=${channel}`,
+    );
+  }
+  if (url.origin + '/' === cdn) {
+    return serve(
+      url.pathname === '/backup.m3u8'
+        ? `${media}live\n${cdn}${id}.ts`
+        : `${media}Amazon|ad\n${cdn}commercial.ts`,
+    );
+  }
+  if (url.hostname === 'kick.com' && url.pathname.startsWith('/api/v2/channels/')) {
+    return json({
+      id: 10,
+      user_id: 20,
+      slug: url.pathname.split('/').at(-1),
+      user: { profile_pic: 'https://files.kick.com/images/user/20/profile_image/test.webp' },
+    });
+  }
+  if (url.hostname === 'stream.kick.com') {
+    return serve(
+      [
+        '#EXTM3U',
+        '#EXT-X-MEDIA-SEQUENCE:0',
+        '#EXTINF:5,',
+        'https://pubads.g.doubleclick.net/ad/preroll.ts',
+        '#EXTINF:4,',
+        `https://stream.kick.com/${id}.ts`,
+        '#EXT-X-ENDLIST',
+      ].join('\n'),
+    );
+  }
+  if (url.pathname === '/youtubei/v1/player') {
+    return json({ adPlacements: [{}], videoDetails: { videoId: id } });
+  }
+  if (url.pathname === '/video/playouts/vod') {
+    return json({
+      asset: { id },
+      adInstructions: { dai_PreRollEnabled: 'true', dai_MidRollEnabled: 'true' },
+    });
+  }
+  return route.abort();
+}
 
-// Runs before the extension, so its page scripts go through these counters too.
-function countResources() {
-  const live = { timeouts: new Set(), intervals: new Set(), observers: new Set() };
-  for (const [name, clear, ids, repeats] of [
-    ['setTimeout', 'clearTimeout', live.timeouts, false],
-    ['setInterval', 'clearInterval', live.intervals, true],
+function instrumentPage(site) {
+  if (window !== window.top) return;
+  const timeouts = new Set();
+  const intervals = new Set();
+  for (const [name, clear, ids] of [
+    ['setTimeout', 'clearTimeout', timeouts],
+    ['setInterval', 'clearInterval', intervals],
   ]) {
     const nativeSet = globalThis[name];
     const nativeClear = globalThis[clear];
     globalThis[name] = (callback, ...rest) => {
       const id = nativeSet(
         (...args) => {
-          if (!repeats) ids.delete(id);
+          if (ids === timeouts) ids.delete(id);
           callback(...args);
         },
         ...rest,
@@ -53,149 +102,231 @@ function countResources() {
       return id;
     };
     globalThis[clear] = (id) => {
-      ids.delete(id);
+      timeouts.delete(id);
+      intervals.delete(id);
       nativeClear(id);
     };
   }
-  const { observe, disconnect } = MutationObserver.prototype;
-  MutationObserver.prototype.observe = function (...args) {
-    live.observers.add(this);
-    return observe.apply(this, args);
+  globalThis.readResources = () => ({ timeouts: timeouts.size, intervals: intervals.size });
+
+  addEventListener('message', ({ data, source, origin }) => {
+    if (source !== window || origin !== location.origin) return;
+    const settings = data?.[site + 'AdblockerSettings'];
+    if (settings) globalThis.sitePaused = settings.paused;
+  });
+  globalThis.readPlaylist = async (player, track, master) => {
+    // Twitch sends activity over a separate port. Wait for both messages before terminating.
+    const playlist = Promise.withResolvers();
+    const report = Promise.withResolvers();
+    const onActivity = ({ data, source, origin }) => {
+      if (source !== window || origin !== location.origin) return;
+      const activity = data?.[site + 'AdblockerActivity'];
+      if (
+        activity?.id === location.pathname.slice(1) &&
+        activity.state === 'blocking' &&
+        activity.source === (master ? 'backup' : 'vod')
+      )
+        report.resolve();
+    };
+    const fail = (reason) => {
+      const error = new Error(site + ' worker ' + reason);
+      playlist.reject(error);
+      report.reject(error);
+    };
+    const timer = setTimeout(() => fail('timed out'), 5000);
+    try {
+      addEventListener('message', onActivity);
+      player.onmessage = ({ data }) => playlist.resolve(data);
+      player.onerror = () => fail('failed');
+      player.postMessage({ track, master });
+      const [text] = await Promise.all([playlist.promise, report.promise]);
+      return text;
+    } finally {
+      clearTimeout(timer);
+      removeEventListener('message', onActivity);
+      player.terminate();
+    }
   };
-  MutationObserver.prototype.disconnect = function () {
-    live.observers.delete(this);
-    return disconnect.call(this);
-  };
-  globalThis.readResources = () =>
-    Object.fromEntries(Object.entries(live).map(([name, { size }]) => [name, size]));
 }
 
-// One stop on a tour through a site. Each runs in the page and cleans up like the site does.
+async function checkYouTubeSkip() {
+  const player = document.getElementById('movie_player');
+  const video = player.querySelector('video');
+  const skip = document.createElement('button');
+  skip.className = 'ytp-skip-ad-button';
+  let timer;
+  try {
+    await new Promise((done, fail) => {
+      timer = setTimeout(() => fail(new Error('YouTube skip timed out')), 5000);
+      skip.onclick = done;
+      player.append(skip);
+      player.classList.add('ad-showing');
+    });
+  } finally {
+    clearTimeout(timer);
+    player.classList.remove('ad-showing');
+    skip.remove();
+  }
+  await new Promise((done) => setTimeout(done, 0));
+  if (globalThis.audioWrites || video.muted !== video.defaultMuted || video.volume !== 0.37) {
+    throw new Error('YouTube changed viewer audio');
+  }
+}
+
 const tours = {
   twitch: {
     start: 'https://www.twitch.tv/start',
-    async visit(round) {
-      const main = document.querySelector('main');
-      history.pushState({}, '', `/channel${round}`);
-      main.innerHTML = '<div class="video-player"><video></video></div>';
-      const master = `https://usher.ttvnw.net/api/v2/channel/hls/channel${round}.m3u8?token=a&sig=b`;
+    kind: 'video',
+    async visit(id) {
+      history.pushState({}, '', '/' + id);
+      document.querySelector('main').innerHTML = '<div class="video-player"><video></video></div>';
+      const master = `https://usher.ttvnw.net/api/v2/channel/hls/${id}.m3u8?token=a&sig=b`;
       const js =
         'importScripts("https://static.twitchcdn.net/assets/amazon-ivs-wasmworker.min.js");';
       const url = URL.createObjectURL(new Blob([js], { type: 'application/javascript' }));
       const player = new Worker(url);
       URL.revokeObjectURL(url);
-      await new Promise((done, fail) => {
-        player.onmessage = done;
-        player.onerror = () => fail(new Error('The player worker failed'));
-        player.postMessage(master);
-      });
-      player.terminate();
-      await fetch('https://edge.ads.twitch.tv/v1/ad');
+      const text = await globalThis.readPlaylist(
+        player,
+        'https://test.playlist.ttvnw.net/native.m3u8?id=' + id,
+        master,
+      );
       document.querySelector('video').dispatchEvent(new Event('playing'));
+      return text;
     },
+    expected: (id) => `${media}live\n${cdn}${id}.ts`,
   },
   kick: {
     start: 'https://kick.com/start',
-    async visit(round) {
-      const main = document.querySelector('main');
-      history.pushState({}, '', `/channel${round}`);
-      main.innerHTML = '<video></video>';
+    kind: 'vod',
+    async visit(id) {
+      history.pushState({}, '', '/' + id);
+      document.querySelector('main').innerHTML = '<video></video>';
       const props = { config: { position: 'preroll', contentType: 'live' }, enabled: true };
       const node = { child: null, sibling: null, alternate: null, stateNode: null };
       const ad = {
         ...node,
-        type: () => null,
+        type: (props) => props.enabled,
         memoizedProps: { ...props, contentVolume: 1, controlLabels: {} },
         memoizedState: null,
       };
       const root = { ...node, child: ad, type: null, memoizedProps: null };
       document['__reactContainer$test'] = { stateNode: { current: root } };
       const player = new Worker('https://player.live-video.net/amazon-ivs-worker.js');
-      await new Promise((done) => setTimeout(done, 300));
-      player.terminate();
+      return globalThis.readPlaylist(
+        player,
+        'https://stream.kick.com/ivs/v1/10/media/hls/1080p.m3u8?id=' + id,
+      );
     },
+    expected: (id) =>
+      `#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:4,\nhttps://stream.kick.com/${id}.ts\n#EXT-X-ENDLIST`,
   },
   youtube: {
     start: 'https://www.youtube.com/watch?v=startVideo1',
-    async visit(round) {
+    kind: 'video',
+    async visit(id) {
       const main = document.querySelector('main');
-      const id = `video${String(round).padStart(6, '0')}`;
-      history.pushState({}, '', `/watch?v=${id}`);
+      history.pushState({}, '', '/watch?v=' + id);
       main.innerHTML =
         '<ytd-watch-flexy><div id="movie_player"><video></video></div></ytd-watch-flexy>';
       const player = document.getElementById('movie_player');
-      const details = { videoId: id, author: 'Demo', channelId: 'UC' + 'a'.repeat(22) };
+      const video = player.querySelector('video');
+      video.defaultMuted = Number(id.at(-1)) % 2 === 1;
+      video.muted = video.defaultMuted;
+      video.volume = 0.37;
+      globalThis.audioWrites ??= 0;
+      for (const name of ['muted', 'volume']) {
+        const descriptor = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, name);
+        Object.defineProperty(video, name, {
+          ...descriptor,
+          set(value) {
+            globalThis.audioWrites++;
+            descriptor.set.call(this, value);
+          },
+        });
+      }
+      const details = { videoId: id, channelId: 'UC' + 'a'.repeat(22) };
       player.getPlayerResponse = () => ({ videoDetails: details });
       document.dispatchEvent(new Event('yt-navigate-finish'));
-      const frame = document.createElement('iframe');
-      main.append(frame);
+      main.append(document.createElement('iframe'));
       JSON.parse(JSON.stringify({ videoDetails: details, adPlacements: [{}] }));
-      await (await fetch('/youtubei/v1/player')).json();
-      player.classList.add('ad-showing');
-      await new Promise((done) => setTimeout(done, 60));
-      player.classList.remove('ad-showing');
+      return (await fetch('/youtubei/v1/player?id=' + id)).text();
     },
+    expected: (id) => JSON.stringify({ videoDetails: { videoId: id } }),
   },
   peacock: {
     start: 'https://www.peacocktv.com/watch/home',
-    async visit(round) {
-      history.pushState({}, '', `/watch/asset/tv/show/${1000 + round}`);
+    kind: 'vod',
+    async visit(id) {
+      history.pushState({}, '', `/watch/asset/tv/${id}/1000`);
       document.querySelector('main').innerHTML = '<video></video>';
-      await new Promise((done) => setTimeout(done, 20));
+      return (await fetch('https://play.ovp.peacocktv.com/video/playouts/vod?id=' + id)).text();
     },
+    expected: (id) =>
+      JSON.stringify({
+        asset: { id },
+        adInstructions: { dai_PreRollEnabled: 'false', dai_MidRollEnabled: 'false' },
+      }),
   },
 };
 
 const context = await chromium.launchPersistentContext('', {
   headless: true,
   executablePath: process.env.CHROMIUM_PATH || chromium.executablePath(),
-  // Playwright keeps pages out of memory by default, but browsers do not.
   ignoreDefaultArgs: ['--disable-back-forward-cache'],
   args: ['--disable-extensions-except=' + directory, '--load-extension=' + directory],
 });
+context.setDefaultTimeout(5000);
+await context.route('https://**/*', serveFixture);
 
-await context.route('https://**/*', (route) => {
-  const match = responses.find(([pattern]) => pattern.test(route.request().url()));
-  if (!match) return route.abort();
-  const [, body, contentType] = match;
-  return route.fulfill({ body, contentType, headers: { 'access-control-allow-origin': '*' } });
-});
-
-/** Counts what is still reachable in the page after a garbage collection, in both worlds. */
 async function createCounter(page) {
   const cdp = await context.newCDPSession(page);
-  const contexts = [];
-  cdp.on('Runtime.executionContextCreated', ({ context: created }) => contexts.push(created));
-  cdp.on('Runtime.executionContextsCleared', () => contexts.splice(0));
+  const contexts = new Map();
+  cdp.on('Runtime.executionContextCreated', ({ context }) => contexts.set(context.id, context));
+  cdp.on('Runtime.executionContextDestroyed', ({ executionContextId }) =>
+    contexts.delete(executionContextId),
+  );
+  cdp.on('Runtime.executionContextsCleared', () => contexts.clear());
   await cdp.send('Runtime.enable');
   await cdp.send('Performance.enable');
 
   const countObjects = async (name, contextId) => {
-    const { result } = await cdp.send('Runtime.evaluate', {
-      expression: `${name}.prototype`,
-      ...(contextId ? { contextId } : {}),
-    });
-    const { objects } = await cdp.send('Runtime.queryObjects', {
-      prototypeObjectId: result.objectId,
-    });
-    const { result: length } = await cdp.send('Runtime.callFunctionOn', {
-      objectId: objects.objectId,
-      functionDeclaration: 'function () { return this.length; }',
-    });
-    await cdp.send('Runtime.releaseObject', { objectId: objects.objectId });
-    return length.value;
+    const objectGroup = 'leak-counter';
+    try {
+      const { result } = await cdp.send('Runtime.evaluate', {
+        expression: name + '.prototype',
+        contextId,
+        objectGroup,
+      });
+      const { objects } = await cdp.send('Runtime.queryObjects', {
+        prototypeObjectId: result.objectId,
+        objectGroup,
+      });
+      const { result: length } = await cdp.send('Runtime.callFunctionOn', {
+        objectId: objects.objectId,
+        functionDeclaration: 'function () { return this.length; }',
+        returnByValue: true,
+      });
+      return length.value;
+    } finally {
+      await cdp.send('Runtime.releaseObjectGroup', { objectGroup });
+    }
   };
 
   return async () => {
     await cdp.send('HeapProfiler.collectGarbage');
     const { metrics } = await cdp.send('Performance.getMetrics');
-    const extensionWorld = contexts.find(({ name }) => name === 'Stream Adblocker');
+    const { frameTree } = await cdp.send('Page.getFrameTree');
+    const extensionWorld = [...contexts.values()].find(
+      ({ name, auxData }) => name === 'Stream Adblocker' && auxData?.frameId === frameTree.frame.id,
+    );
     assert.ok(extensionWorld, 'the bridge does not run in this page');
+    assert.equal(page.workers().length, 0, 'a player worker is still running');
     return {
       ...(await page.evaluate(() => globalThis.readResources())),
-      runningWorkers: page.workers().length,
       workers: await countObjects('Worker'),
       videos: await countObjects('HTMLVideoElement'),
+      observers: await countObjects('MutationObserver'),
       bridgeObservers: await countObjects('MutationObserver', extensionWorld.id),
       listeners: metrics.find(({ name }) => name === 'JSEventListeners').value,
     };
@@ -212,102 +343,191 @@ function checkGrowth(label, before, after) {
   }
 }
 
-try {
-  const worker = context.serviceWorkers()[0] ?? (await context.waitForEvent('serviceworker'));
-  for (let i = 0; i < 50; i++) {
-    const scripts = await worker.evaluate(() => chrome.scripting.getRegisteredContentScripts());
-    if (scripts.length === 10) break;
-    await delay(100);
-  }
-  const popup = await context.newPage();
-  await popup.goto(worker.url().replace('background.js', 'index.html'));
+async function waitUntil(label, check) {
+  const end = Date.now() + 5000;
+  do {
+    if (await check()) return;
+    await delay(40);
+  } while (Date.now() < end);
+  assert.fail(label);
+}
 
-  const pauseAll = (until) =>
-    popup.evaluate(async (end) => {
-      const stored = await chrome.storage.local.get({
-        stream: true,
-        display: true,
-        indicator: true,
-        whitelist: [],
-      });
-      const pausedUntil = { twitch: end, kick: end, peacock: end, youtube: end };
-      return chrome.runtime.sendMessage({ ...stored, indicator: true, pausedUntil });
-    }, until);
-  assert.equal(await pauseAll(0), true);
-
-  const open = await Promise.all(
-    Object.entries(tours).map(async ([site, { start, visit }]) => {
-      const page = await context.newPage();
-      await page.addInitScript(countResources);
-      const count = await createCounter(page);
-      await page.goto(start);
-      const tabId = await worker.evaluate(
-        async (url) => (await chrome.tabs.query({ url }))[0].id,
-        start,
-      );
-      const tour = async (from, rounds) => {
-        for (let round = from; round < from + rounds; round++) await page.evaluate(visit, round);
-        await delay(SETTLE_MS);
-      };
-
-      await tour(0, WARMUP_ROUNDS);
-      const before = await count();
-      await tour(WARMUP_ROUNDS, ROUNDS);
-      checkGrowth(`${site} navigation`, before, await count());
-
-      // An open popup watches the page, and closing it ends that.
-      for (let i = 0; i < 10; i++) {
-        await popup.evaluate(async (id) => {
-          const port = chrome.tabs.connect(id, { name: 'status', frameId: 0 });
-          await chrome.tabs.sendMessage(id, { type: 'counters' }, { frameId: 0 });
-          port.disconnect();
-        }, tabId);
-      }
-      await delay(500);
-      checkGrowth(`${site} popup`, before, await count());
-
-      // The tour only means something if the extension worked through it.
-      const { blocked } = await worker.evaluate(
-        (id) => chrome.tabs.sendMessage(id, { type: 'counters' }, { frameId: 0 }),
-        tabId,
-      );
-      if (site === 'twitch' || site === 'youtube')
-        assert.ok(blocked > 0, `${site} blocked nothing`);
-      return { site, page, count, before };
-    }),
+async function openSite(worker, site) {
+  const { start, visit, expected, kind } = tours[site];
+  const page = await context.newPage();
+  await page.addInitScript(instrumentPage, site);
+  const count = await createCounter(page);
+  await page.goto(start);
+  const tabId = await worker.evaluate(
+    async (url) => (await chrome.tabs.query({ url }))[0].id,
+    start,
   );
-
-  // Switching blocking off and on again must not stack anything up either.
-  for (let i = 0; i < 10; i++) {
-    assert.equal(await pauseAll(i % 2 ? 0 : Date.now() + 60_000), true);
-    await delay(150);
+  const counters = () =>
+    worker.evaluate(
+      (id) => chrome.tabs.sendMessage(id, { type: 'counters' }, { frameId: 0 }),
+      tabId,
+    );
+  const waitPaused = (paused) =>
+    waitUntil(site + ' pause state not applied', () =>
+      page.evaluate((state) => globalThis.sitePaused === state, paused),
+    );
+  await waitPaused(false);
+  let round = 0;
+  async function tour(rounds) {
+    for (let i = 0; i < rounds; i++) {
+      const id = 'asset' + String(round++).padStart(6, '0');
+      assert.equal(await page.evaluate(visit, id), expected(id), site + ' playback rewrite');
+      if (site === 'youtube') await page.evaluate(checkYouTubeSkip);
+      if (site === 'kick') {
+        await waitUntil('Kick preroll renderer still enabled', () =>
+          page.evaluate(() => {
+            const ad = document['__reactContainer$test'].stateNode.current.child;
+            return ad.type(ad.memoizedProps) === false;
+          }),
+        );
+      }
+      await waitUntil(site + ' missing current playback report', async () => {
+        const stats = await counters();
+        return stats.channel === id && stats.blocked > 0 && stats.kinds[kind] > 0;
+      });
+    }
   }
-  await delay(SETTLE_MS);
-  for (const { site, count, before } of open) {
-    checkGrowth(`${site} pause`, before, await count());
-  }
+  return { site, page, tabId, counters, count, tour, waitPaused };
+}
 
-  // A page the browser kept in memory goes on blocking when the viewer returns to it.
-  const { page } = open.find(({ site }) => site === 'youtube');
+async function visitPopups(url, { site, page, tabId }) {
+  for (let i = 0; i < POPUP_VISITS; i++) {
+    const popup = await context.newPage();
+    try {
+      // Keep the player active while the real popup document loads in a background tab.
+      await page.bringToFront();
+      await popup.addInitScript((id) => {
+        const connect = chrome.tabs.connect.bind(chrome.tabs);
+        chrome.tabs.connect = (target, options) => {
+          const port = connect(target, options);
+          if (target === id && options?.name === 'status' && options.frameId === 0) {
+            globalThis.connected = true;
+            port.onMessage.addListener((message) => {
+              if (message === true) globalThis.notified = true;
+            });
+          }
+          return port;
+        };
+      }, tabId);
+      await popup.goto(url);
+      const line = popup.locator('.ta-power-line');
+      await line.filter({ hasText: /Blocking an ad now|[1-9]\d* ads? blocked on/ }).waitFor();
+      assert.equal(await popup.evaluate(() => globalThis.connected), true, site + ' status port');
+      if (i !== POPUP_VISITS - 1) continue;
+
+      // DOM-only changes must reach the mounted popup without navigation or a new badge.
+      const expected = await page.evaluate((platform) => {
+        if (platform === 'twitch') {
+          document
+            .querySelector('.video-player')
+            .insertAdjacentHTML(
+              'beforeend',
+              '<span data-a-target="video-ad-countdown">0:10</span>',
+            );
+          return 'Ad playing';
+        }
+        if (platform === 'kick') {
+          const heading = document.createElement('h1');
+          heading.textContent = location.pathname.slice(1).toUpperCase();
+          document.querySelector('main').append(heading);
+          return heading.textContent;
+        }
+        document.title = 'Updated title';
+        return document.title;
+      }, site);
+      await popup.waitForFunction(() => globalThis.notified, undefined, { polling: 50 });
+      await line.filter({ hasText: new RegExp(expected + '$') }).waitFor();
+    } finally {
+      await popup.close();
+    }
+  }
+}
+
+async function pauseAll(popup, until) {
+  const saved = await popup.evaluate(async (end) => {
+    const stored = await chrome.storage.local.get({ stream: true, display: true, whitelist: [] });
+    const pausedUntil = { twitch: end, kick: end, peacock: end, youtube: end };
+    return chrome.runtime.sendMessage({ ...stored, indicator: true, pausedUntil });
+  }, until);
+  assert.equal(saved, true);
+}
+
+async function checkRestore({ page, counters }) {
+  const before = await counters();
   await page.evaluate(() => {
-    addEventListener('pageshow', ({ persisted }) => (globalThis.restored = persisted));
+    addEventListener('pageshow', ({ persisted }) => (globalThis.restored = persisted), {
+      once: true,
+    });
   });
   await page.goto('https://example.org/');
   await page.goBack({ waitUntil: 'commit' });
-  await page.waitForFunction(() => globalThis.restored !== undefined, undefined, {
-    timeout: 5_000,
-  });
+  await page.waitForFunction(() => globalThis.restored !== undefined);
   assert.equal(await page.evaluate(() => globalThis.restored), true);
-  await page.evaluate(() => {
-    document.querySelector('video').muted = false;
-    document.getElementById('movie_player').classList.add('ad-showing');
+  await page.evaluate(checkYouTubeSkip);
+  await waitUntil('no YouTube skip report after BFCache restore', async () => {
+    const after = await counters();
+    return after.channel === before.channel && after.kinds.video > before.kinds.video;
   });
-  await page.waitForFunction(() => document.querySelector('video').muted, undefined, {
-    timeout: 5_000,
+}
+
+try {
+  const worker = context.serviceWorkers()[0] ?? (await context.waitForEvent('serviceworker'));
+  await waitUntil('content scripts missing', () =>
+    worker.evaluate(
+      async () => (await chrome.scripting.getRegisteredContentScripts()).length === 10,
+    ),
+  );
+  const url = worker.url().replace('background.js', 'index.html');
+  const setup = await context.newPage();
+  await setup.goto(url);
+  await pauseAll(setup, 0);
+  await setup.close();
+
+  const open = await Promise.all(Object.keys(tours).map((site) => openSite(worker, site)));
+  const all = (task) => Promise.all(open.map(task));
+  const measure = async (phase, workload, settle = SETTLE_MS) => {
+    const before = await all(({ count }) => count());
+    await workload();
+    await delay(settle);
+    await all(async ({ site, count }, index) => {
+      checkGrowth(site + ' ' + phase, before[index], await count());
+    });
+  };
+
+  await all(({ tour }) => tour(WARMUP_ROUNDS));
+  await delay(SETTLE_MS);
+  await measure('navigation', () => all(({ tour }) => tour(ROUNDS)));
+  await measure(
+    'popup',
+    async () => {
+      for (const tab of open) await visitPopups(url, tab);
+    },
+    1500,
+  );
+  await measure('pause', async () => {
+    const popup = await context.newPage();
+    try {
+      await popup.goto(url);
+      for (let i = 0; i < PAUSE_CYCLES; i++) {
+        await pauseAll(popup, Date.now() + 60_000);
+        await all(({ waitPaused }) => waitPaused(true));
+        await pauseAll(popup, 0);
+        await all(({ waitPaused }) => waitPaused(false));
+        await all(({ tour }) => tour(1));
+      }
+    } finally {
+      await popup.close();
+    }
   });
+  await checkRestore(open.find(({ site }) => site === 'youtube'));
 
   console.log(
-    `Leaks passed. ${ROUNDS} navigations, 10 popup visits, 10 pauses, and a page restored from memory checked.`,
+    `Leaks passed. ${ROUNDS} navigations, ${POPUP_VISITS} popup visits and ${PAUSE_CYCLES} pause/resume cycles per site, plus YouTube BFCache restore.`,
   );
 } finally {
   await context.close();

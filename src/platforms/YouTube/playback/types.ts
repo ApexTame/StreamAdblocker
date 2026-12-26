@@ -5,7 +5,6 @@ export interface YouTubeRuntimeConfig {
 
 export interface YouTubeBlockEvent {
   source: 'video' | 'banners';
-  quality?: string;
 }
 
 // 'plain' sends player requests untouched, in case YouTube stops accepting the no-ads request.

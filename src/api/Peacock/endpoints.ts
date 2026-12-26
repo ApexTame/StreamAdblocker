@@ -16,8 +16,7 @@ export function isPeacockBrowserConfigUrl(raw: string): boolean {
   const url = parseUrl(raw);
   if (!url || url.protocol !== 'https:') return false;
   return (
-    (url.hostname === 'pconfig-prd.cdn.peacocktv.com' ||
-      url.hostname.endsWith('.cdn.peacocktv.com')) &&
+    url.hostname.endsWith('.cdn.peacocktv.com') &&
     url.pathname.endsWith('/peacock/browser/browser-config.json')
   );
 }
@@ -25,9 +24,7 @@ export function isPeacockBrowserConfigUrl(raw: string): boolean {
 export function classifyPeacockPlayoutUrl(raw: string): PeacockPlayoutKind | undefined {
   const url = parseUrl(raw);
   if (!url || url.protocol !== 'https:') return undefined;
-  if (url.hostname !== 'play.ovp.peacocktv.com' && !url.hostname.endsWith('.ovp.peacocktv.com')) {
-    return undefined;
-  }
+  if (!url.hostname.endsWith('.ovp.peacocktv.com')) return undefined;
   const path = url.pathname.toLowerCase();
   // Never interfere with non-monetized hover/background preview trailers.
   if (path.includes('/play-preview/')) return undefined;
@@ -48,7 +45,6 @@ export function classifyPeacockAdUrl(raw: string): PeacockAdEndpointKind | undef
     return 'vam';
   }
   if (
-    host === 'mt.ssai.peacocktv.com' ||
     host.endsWith('.ssai.peacocktv.com') ||
     (host.endsWith('.cdn.peacocktv.com') && path.startsWith('/dai/'))
   ) {

@@ -19,6 +19,10 @@ const RESERVED_PATHS = new Set([
   'wallet',
 ]);
 
+export function isChannelName(value: unknown): value is string {
+  return typeof value === 'string' && /^\w{1,25}$/.test(value);
+}
+
 export function isTwitchUrl(value: string): boolean {
   return /^https:\/\/(?:[\w-]+\.)*twitch\.tv\//.test(value);
 }
@@ -34,7 +38,7 @@ export function channelFromUrl(value: string): string | undefined {
       : first === 'popout' || first === 'moderator'
         ? second
         : first;
-  if (name && /^\w{1,25}$/.test(name) && !RESERVED_PATHS.has(name)) return name;
+  if (isChannelName(name) && !RESERVED_PATHS.has(name)) return name;
 }
 
 export function isTrustedAvatarUrl(value: string): boolean {

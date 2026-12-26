@@ -1,10 +1,14 @@
-type JsonRecord = Record<string, unknown>;
+import { asRecord, isRecord } from '../../shared/record.ts';
 
-function isRecord(value: unknown): value is JsonRecord {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+function parsePayload(text: string): Record<string, unknown> | undefined {
+  try {
+    return asRecord(JSON.parse(text));
+  } catch {
+    return undefined;
+  }
 }
 
-function disableAdInsertionNode(target: JsonRecord): boolean {
+function disableAdInsertionNode(target: Record<string, unknown>): boolean {
   let modified = false;
   if (isRecord(target.addons) && isRecord(target.addons.adInsertion)) {
     const adInsertion = target.addons.adInsertion;
@@ -25,13 +29,8 @@ function disableAdInsertionNode(target: JsonRecord): boolean {
 }
 
 export function rewritePeacockBrowserConfig(text: string): { text: string; modified: boolean } {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return { text, modified: false };
-  }
-  if (!isRecord(parsed)) return { text, modified: false };
+  const parsed = parsePayload(text);
+  if (!parsed) return { text, modified: false };
 
   let modified = false;
   for (const key of ['default', 'VOD', 'Live', 'SingleLiveEvent', 'Clip', 'FER', 'Advert']) {
@@ -55,36 +54,19 @@ export function rewritePeacockBrowserConfig(text: string): { text: string; modif
   return modified ? { text: JSON.stringify(parsed), modified: true } : { text, modified: false };
 }
 
-export function rewritePeacockPlayout(
-  text: string,
-  options: { blockAds: boolean },
-): { text: string; blocked: boolean } {
-  if (!options.blockAds) return { text, blocked: false };
+export function rewritePeacockPlayout(text: string): { text: string; blocked: boolean } {
+  const parsed = parsePayload(text);
+  if (!parsed) return { text, blocked: false };
 
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return { text, blocked: false };
-  }
-  if (!isRecord(parsed)) return { text, blocked: false };
-
-  const adInstructions = isRecord(parsed.adInstructions) ? parsed.adInstructions : undefined;
-  const thirdParties = isRecord(parsed.thirdParties) ? parsed.thirdParties : undefined;
-  const hasFreewheel = Boolean(thirdParties && isRecord(thirdParties.FREEWHEEL));
-
-  const prerollEnabled = adInstructions?.dai_PreRollEnabled === 'true';
+  const adInstructions = asRecord(parsed.adInstructions);
   // CVSDK playoutResponseAdapter defaults vamMidrollEnabled to true unless explicitly "false".
-  const midrollEnabled =
-    adInstructions !== undefined ? adInstructions.dai_MidRollEnabled !== 'false' : hasFreewheel;
+  const needsRewrite = adInstructions
+    ? adInstructions.dai_PreRollEnabled === 'true' || adInstructions.dai_MidRollEnabled !== 'false'
+    : isRecord(asRecord(parsed.thirdParties)?.FREEWHEEL);
+  if (!needsRewrite) return { text, blocked: false };
 
-  if (!prerollEnabled && !midrollEnabled && !hasFreewheel) {
-    return { text, blocked: false };
-  }
-
-  // Disable DAI pre-roll & mid-roll flags so CVSDK keeps the clean origin CDN stream directly.
   parsed.adInstructions = {
-    ...(adInstructions ?? {}),
+    ...adInstructions,
     dai_MidRollEnabled: 'false',
     dai_PreRollEnabled: 'false',
   };

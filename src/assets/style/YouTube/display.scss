@@ -1,4 +1,3 @@
-// The page carries this attribute while blocking is paused in its tab.
 :root:not([data-ta-paused]) {
   // Hide YouTube feed, masthead, companion, and player-overlay ad slots without hiding
   // #player-ads directly (YouTube probes #player-ads computed style for adblock detection).
@@ -33,14 +32,14 @@
   // The attribute comes before :has() so normal playback never pays for :has() invalidation.
   ytd-watch-flexy[player-unavailable]:has(
       #error-screen a[href*='support.google.com/youtube/answer/3037019']
-    )
+    ):not(:has(#error-screen :is(yt-player-captcha-view-model, [class*='captcha'])))
     :is(#player-container-outer, #cinematics-container, #ytd-player > #container) {
     visibility: visible !important;
   }
 
   yt-playability-error-supported-renderers#error-screen:has(
       a[href*='support.google.com/youtube/answer/3037019']
-    ) {
+    ):not(:has(yt-player-captcha-view-model, [class*='captcha'])) {
     display: none !important;
   }
 }

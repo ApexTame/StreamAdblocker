@@ -5,8 +5,10 @@ import {
   serveStatus,
   watchNavigation,
 } from '../../../shared/bridge.ts';
+import { isRecord } from '../../../shared/record.ts';
 import { isActivity } from '../../../shared/types.ts';
 import { isTrustedPeacockAvatarUrl, peacockAssetFromUrl } from '../channel.ts';
+import type { PeacockRuntimeConfig } from '../playback/types.ts';
 
 const tracker = createTabTracker(
   () => peacockAssetFromUrl(location.href),
@@ -14,21 +16,15 @@ const tracker = createTabTracker(
 );
 tracker.report();
 
+let policy: (PeacockRuntimeConfig & { paused: boolean }) | undefined;
+
 const settingsWatcher = createSettingsWatcher(
   'peacock',
   (settings, paused) => {
     tracker.sync();
     const active = settings.platforms.peacock;
-    window.postMessage(
-      {
-        peacockAdblockerSettings: {
-          paused,
-          vod: active && settings.peacock.vod,
-          live: active && settings.peacock.live,
-        },
-      },
-      location.origin,
-    );
+    policy = { paused, vod: active && settings.peacock.vod, live: active && settings.peacock.live };
+    window.postMessage({ peacockAdblockerSettings: policy }, location.origin);
   },
   tracker.report,
 );
@@ -36,7 +32,7 @@ const settingsWatcher = createSettingsWatcher(
 watchNavigation(tracker.sync, tracker.report);
 
 window.addEventListener('message', (event) => {
-  if (event.source !== window || event.origin !== location.origin || !event.data) return;
+  if (event.source !== window || event.origin !== location.origin || !isRecord(event.data)) return;
 
   if (event.data.peacockAdblockerGetSettings === true) {
     settingsWatcher.pushCached();
@@ -44,8 +40,16 @@ window.addEventListener('message', (event) => {
   }
 
   const activity = event.data.peacockAdblockerActivity;
-  if (!isActivity(activity)) return;
-  tracker.sync();
+  if (
+    !isActivity(activity) ||
+    activity.state !== 'blocking' ||
+    (activity.source !== 'vod' && activity.source !== 'live') ||
+    event.data.path !== location.pathname ||
+    (policy && (policy.paused || !policy[activity.source]))
+  ) {
+    return;
+  }
+  if (activity.id !== (tracker.sync() ?? 'peacock')) return;
   tracker.record(activity);
 });
 

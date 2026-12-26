@@ -11,7 +11,6 @@ export interface ReactFiber<Props extends object = Record<string, unknown>> {
   memoizedState: ReactHook | null;
   type: unknown;
   stateNode?: unknown;
-  return: ReactFiber | null;
   sibling: ReactFiber | null;
   alternate: ReactFiber<Props> | null;
 }
@@ -23,7 +22,7 @@ interface Match<Data> {
   data: Data;
 }
 
-type FiberFilter = 'all' | 'function' | 'class';
+type FiberFilter = 'all' | 'class';
 
 interface WatchOptions<Props extends object, Data> {
   document: Document;
@@ -212,7 +211,6 @@ export function watchReactComponents<Props extends object, Data>({
       const props = fiber.memoizedProps;
       const matchesFilter =
         (filter === 'all' ||
-          (filter === 'function' && typeOf === 'function') ||
           (filter === 'class' &&
             typeOf === 'function' &&
             fiber.stateNode !== null &&

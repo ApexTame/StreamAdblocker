@@ -1,4 +1,3 @@
-// The page carries this attribute while blocking is paused in its tab.
 :root:not([data-ta-paused]) {
   // The player and chat can both live inside shared layout wrappers.
   [data-test-selector='display-ad'],

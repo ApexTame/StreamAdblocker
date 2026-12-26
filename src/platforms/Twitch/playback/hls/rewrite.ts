@@ -18,6 +18,13 @@ function resolveTrustedUri(value: string, base: string): string {
   return url.href;
 }
 
+function resolveUriAttributes(line: string, base: string): string {
+  return line.replace(
+    /\bURI="([^"]+)"/g,
+    (_, uri: string) => `URI="${resolveTrustedUri(uri, base)}"`,
+  );
+}
+
 // A new playback session can start at media sequence zero even hours into a stream,
 // and Twitch bumps #EXT-X-DISCONTINUITY-SEQUENCE on the native playlist after each ad break.
 // Keep both sequence timelines continuous across native <-> backup transitions.
@@ -119,9 +126,7 @@ export function resolveMedia(body: string, base: string): string | undefined {
       continue;
     }
 
-    output.push(
-      line.replace(/\bURI="([^"]+)"/g, (_, uri: string) => `URI="${resolveTrustedUri(uri, base)}"`),
-    );
+    output.push(resolveUriAttributes(line, base));
   }
 
   if (segments && !awaitingSegment) {
@@ -146,7 +151,12 @@ export function archiveWindow(
   newestNumber: number | null = null,
   windowSize = 2,
 ): { text: string; base: number; newest: number } | undefined {
-  if (!body.startsWith('#EXTM3U') || body.includes('#EXT-X-STREAM-INF:') || !isCleanBackup(body)) {
+  if (
+    !body.startsWith('#EXTM3U') ||
+    body.includes('#EXT-X-STREAM-INF:') ||
+    body.includes('#EXT-X-GAP') ||
+    !isCleanBackup(body)
+  ) {
     return;
   }
 
@@ -163,7 +173,7 @@ export function archiveWindow(
     if (!line || line === '#EXT-X-ENDLIST') continue;
 
     if (!line.startsWith('#')) {
-      if (!URL.canParse(line, base)) return;
+      if (!duration || !URL.canParse(line, base)) return;
       const resolved = new URL(line, base);
       if (!isMediaHost(resolved)) return;
 
@@ -175,11 +185,17 @@ export function archiveWindow(
       continue;
     }
 
+    let rewritten = raw;
+    if (line.includes('URI=')) {
+      try {
+        rewritten = resolveUriAttributes(raw, base);
+      } catch {
+        return;
+      }
+    }
     if (line.startsWith('#EXT-X-MAP:')) {
-      currentMap = line.replace(
-        /\bURI="([^"]+)"/g,
-        (_, uri: string) => `URI="${resolveTrustedUri(uri, base)}"`,
-      );
+      if (!/\bURI="[^"]+"/.test(line)) return;
+      currentMap = rewritten;
       started = true;
       continue;
     }
@@ -189,17 +205,19 @@ export function archiveWindow(
     }
 
     if (line.startsWith('#EXTINF:')) {
-      duration = parseFloat(line.slice('#EXTINF:'.length)) || 0;
+      if (duration) return;
+      duration = parseFloat(line.slice('#EXTINF:'.length));
+      if (!Number.isFinite(duration) || duration <= 0) return;
     }
 
     if (ARCHIVE_SEGMENT_TAGS.some((tag) => line.startsWith(tag))) {
       started = true;
     }
 
-    (started ? pending : header).push(raw);
+    (started ? pending : header).push(rewritten);
   }
 
-  if (!segments.length) return;
+  if (!segments.length || duration) return;
 
   const last = segments.length - 1;
   let first = Math.max(0, segments.length - windowSize);

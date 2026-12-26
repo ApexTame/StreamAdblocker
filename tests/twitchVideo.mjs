@@ -4,11 +4,20 @@ export function observeTwitchVideo() {
   if (globalThis !== globalThis.top || location.hostname !== 'www.twitch.tv') return;
 
   const phases = [];
-  let video;
-  let dropped = 0;
-  let player;
+  const droppedByVideo = new WeakMap();
+  let previous;
+  let previousTime;
   function start(name) {
-    const phase = { name, heights: [], waits: 0, dropped: 0, latency: null, at: performance.now() };
+    previous = undefined;
+    const phase = {
+      name,
+      heights: [],
+      playedHeight: null,
+      waits: 0,
+      dropped: 0,
+      latency: null,
+      at: performance.now(),
+    };
     phases.push(phase);
     return phase;
   }
@@ -23,32 +32,39 @@ export function observeTwitchVideo() {
         const instance = fiber.memoizedProps?.mediaPlayerInstance;
         if (typeof instance?.getLiveLatency === 'function') return instance;
       }
-      break;
     }
   }
 
-  // The extension's quality label describes the playlist. Only the video tells us what played.
-  function sample() {
-    const current = [...document.querySelectorAll('video')]
-      .filter((item) => !item.paused && item.clientWidth > 0 && item.videoHeight)
-      .sort((a, b) => b.clientWidth - a.clientWidth)[0];
-    if (!current) return;
-    if (video !== current) {
-      video = current;
-      dropped = 0;
-      player = findPlayer(video);
+  function currentVideo() {
+    let widest;
+    for (const video of document.querySelectorAll('video')) {
+      if (video.paused || video.ended || !video.videoHeight) continue;
+      if (video.clientWidth > (widest?.clientWidth ?? 0)) widest = video;
     }
-    if (phase.heights.at(-1) !== video.videoHeight) phase.heights.push(video.videoHeight);
+    return widest;
+  }
+  globalThis.currentTwitchVideo = currentVideo;
+
+  function sample() {
+    const video = currentVideo();
+    // A boundary snapshot can still show the last frame of the preceding phase.
+    if (video && phase.heights.at(-1) !== video.videoHeight) {
+      phase.heights.push(video.videoHeight);
+    } else if (video && video === previous && !video.seeking && video.currentTime > previousTime) {
+      phase.playedHeight = video.videoHeight;
+    }
+    previous = video;
+    if (!video) return;
+    previousTime = video.currentTime;
     const frames = video.getVideoPlaybackQuality().droppedVideoFrames;
-    phase.dropped += Math.max(0, frames - dropped);
-    dropped = frames;
-    if (player) {
-      try {
-        const latency = player.getLiveLatency();
-        if (Number.isFinite(latency) && latency > 0) phase.latency = latency;
-      } catch {
-        player = undefined;
-      }
+    const baseline = droppedByVideo.get(video) ?? 0;
+    phase.dropped += frames < baseline ? frames : frames - baseline;
+    droppedByVideo.set(video, frames);
+    try {
+      const latency = findPlayer(video)?.getLiveLatency();
+      if (Number.isFinite(latency) && latency > 0) phase.latency = latency;
+    } catch {
+      // IVS may be between player instances during a switch.
     }
   }
 
@@ -64,13 +80,14 @@ export function observeTwitchVideo() {
     phase = start(blocking ? 'during' : 'after');
     sample();
   });
-  for (const type of ['playing', 'resize']) {
+  for (const type of ['playing', 'resize', 'timeupdate']) {
     document.addEventListener(type, sample, true);
   }
   document.addEventListener(
     'waiting',
     (event) => {
-      if (event.target === video && !video.seeking) phase.waits++;
+      const video = currentVideo();
+      if (video && event.target === video && !video.seeking) phase.waits++;
     },
     true,
   );

@@ -7,17 +7,11 @@ interface HermesObserverOptions {
   onActivity: (activity: Activity) => void;
 }
 
-export interface HermesObserver {
-  clear: (emitIdle?: boolean) => void;
-  clearIfChannel: (channel: string, emitIdle?: boolean) => void;
-  syncRoute: () => void;
-}
-
 export function installHermesObserver({
   getChannel,
   shouldTrack,
   onActivity,
-}: HermesObserverOptions): HermesObserver {
+}: HermesObserverOptions): () => void {
   let active: { channel: string; heartbeat: number; endTimer: number } | undefined;
 
   function clear(emitIdle = false): void {
@@ -30,7 +24,7 @@ export function installHermesObserver({
   }
 
   function start(channel: string, durationSec: number): void {
-    clear(false);
+    clear();
     const endsAt = performance.now() + durationSec * 1_000;
     const pulse = () => {
       if (getChannel() !== channel || !shouldTrack(channel)) {
@@ -69,13 +63,5 @@ export function installHermesObserver({
     },
   });
 
-  return {
-    clear,
-    clearIfChannel(channel: string, emitIdle = true) {
-      if (active?.channel === channel) clear(emitIdle);
-    },
-    syncRoute() {
-      if (active && getChannel() !== active.channel) clear(true);
-    },
-  };
+  return clear;
 }

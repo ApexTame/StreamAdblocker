@@ -7,15 +7,23 @@ const YOUTUBE_HOSTS = new Set([
   'www.youtube-nocookie.com',
 ]);
 
-export function isYouTubeUrl(value: string): boolean {
-  if (!URL.canParse(value)) return false;
+export function isYouTubeHost(hostname: string): boolean {
+  return YOUTUBE_HOSTS.has(hostname);
+}
+
+function parseYouTubeUrl(value: string): URL | undefined {
+  if (!URL.canParse(value)) return undefined;
   const url = new URL(value);
-  return url.protocol === 'https:' && YOUTUBE_HOSTS.has(url.hostname.toLowerCase());
+  return url.protocol === 'https:' && isYouTubeHost(url.hostname) ? url : undefined;
+}
+
+export function isYouTubeUrl(value: string): boolean {
+  return parseYouTubeUrl(value) !== undefined;
 }
 
 export function youtubeIdFromUrl(value: string): string | undefined {
-  if (!isYouTubeUrl(value)) return undefined;
-  const url = new URL(value);
+  const url = parseYouTubeUrl(value);
+  if (!url) return undefined;
   const path = url.pathname;
 
   if (path === '/watch' || path === '/watch/') {
@@ -43,12 +51,10 @@ export function isTrustedYouTubeAvatarUrl(value: string): boolean {
   if (!URL.canParse(value)) return false;
   const url = new URL(value);
   if (url.protocol !== 'https:') return false;
-  const host = url.hostname.toLowerCase();
+  const host = url.hostname;
   return (
-    host === 'yt3.ggpht.com' ||
     host.endsWith('.ggpht.com') ||
     host === 'yt3.googleusercontent.com' ||
-    host === 'i.ytimg.com' ||
     host.endsWith('.ytimg.com')
   );
 }

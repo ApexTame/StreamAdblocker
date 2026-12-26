@@ -1,34 +1,25 @@
 const ASSET_SLUGS = new Set(['tv', 'movies', 'sports', 'news', 'channels']);
 
+function parsePeacockUrl(value: string): URL | undefined {
+  if (!URL.canParse(value)) return undefined;
+  const url = new URL(value);
+  if (url.protocol !== 'https:') return undefined;
+  return url.hostname === 'peacocktv.com' || url.hostname.endsWith('.peacocktv.com')
+    ? url
+    : undefined;
+}
+
 export function isPeacockUrl(value: string): boolean {
-  try {
-    const url = new URL(value);
-    return (
-      url.protocol === 'https:' &&
-      (url.hostname === 'peacocktv.com' || url.hostname.endsWith('.peacocktv.com'))
-    );
-  } catch {
-    return false;
-  }
+  return parsePeacockUrl(value) !== undefined;
 }
 
 export function isTrustedPeacockAvatarUrl(value: string): boolean {
-  try {
-    const url = new URL(value);
-    return url.protocol === 'https:' && url.hostname === 'imageservice.disco.peacocktv.com';
-  } catch {
-    return false;
-  }
+  return parsePeacockUrl(value)?.hostname === 'imageservice.disco.peacocktv.com';
 }
 
 export function peacockAssetFromUrl(value: string): string | undefined {
-  let url: URL;
-  try {
-    url = new URL(value);
-  } catch {
-    return undefined;
-  }
-  if (!isPeacockUrl(value)) return undefined;
+  const url = parsePeacockUrl(value);
+  if (!url) return undefined;
 
   const parts = url.pathname
     .split('/')

@@ -26,13 +26,9 @@ jobs:
       - run: npm ci
       - run: npx playwright-core install --with-deps chromium
       - run: npm run check
-      - run: npm run package
-      - name: Test Chromium and Firefox
-        run: |
-          node tests/firefox.mjs &
-          node tests/extension.mjs
-          wait $!
-      - run: node tests/leaks.mjs
+      - run: node scripts/package.ts
+      - name: Test Chromium, Firefox and resource cleanup
+        run: node --test --test-concurrency=2 tests/leaks.mjs tests/firefox.mjs tests/extension.mjs
       - if: github.ref_type == 'tag'
         uses: actions/upload-artifact@v7
         with:

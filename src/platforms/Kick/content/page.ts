@@ -1,8 +1,9 @@
 import { createAdShield } from '../../../shared/overlay.ts';
 import { savePageCache } from '../../../shared/pageCache.ts';
 import { readPauseHint } from '../../../shared/pause.ts';
+import { asRecord } from '../../../shared/record.ts';
 import type { Activity } from '../../../shared/types.ts';
-import { getKickRoute, kickChannelFromUrl } from '../channel.ts';
+import { getKickRoute, kickChannelFromUrl, normalizeKickChannelSlug } from '../channel.ts';
 import { installKickPlaybackInterceptor } from '../playback/playbackInterceptor.ts';
 import {
   DISABLED_KICK_PREFERENCES,
@@ -33,21 +34,24 @@ function defaultKickPreferences(): KickPreferences {
   };
 }
 
+function normalizePreferences(value: Record<string, unknown>): KickPreferences {
+  return {
+    live: value.live === true,
+    vod: value.vod === true,
+    endStream: value.endStream === true,
+    banners: value.banners === true,
+    indicator: value.indicator === true,
+    whitelist: Array.isArray(value.whitelist)
+      ? value.whitelist.filter((item): item is string => typeof item === 'string')
+      : [],
+  };
+}
+
 function readCachedPreferences(): KickPreferences {
   try {
     const raw = window.localStorage.getItem(CACHE_KEY);
-    if (!raw) return defaultKickPreferences();
-    const parsed = JSON.parse(raw) as Partial<KickPreferences>;
-    return {
-      live: parsed.live === true,
-      vod: parsed.vod === true,
-      endStream: parsed.endStream === true,
-      banners: parsed.banners === true,
-      indicator: parsed.indicator === true,
-      whitelist: Array.isArray(parsed.whitelist)
-        ? parsed.whitelist.filter((item): item is string => typeof item === 'string')
-        : [],
-    };
+    const parsed = raw && asRecord(JSON.parse(raw));
+    return parsed ? normalizePreferences(parsed) : defaultKickPreferences();
   } catch {
     return defaultKickPreferences();
   }
@@ -104,27 +108,24 @@ function reportActivity(activity: Activity): void {
 }
 
 function reportBlocked(kind: KickAdKind, channel: string): void {
-  const id = channel || kickChannelFromUrl(location.href) || 'kick';
   if (kind === 'live' || kind === 'vod') {
     reportActivity({
-      id,
+      id: channel || kickChannelFromUrl(location.href) || 'kick',
       state: 'blocking',
       source: kind,
-      quality: kind === 'live' ? 'Live' : 'VOD',
     });
   } else {
-    window.postMessage({ kickAdblockerAdBlocked: { kind, channel: id } }, location.origin);
+    window.postMessage({ kickAdblockerAdBlocked: { kind, channel } }, location.origin);
   }
 }
 
 function buildWorkerSettings(): KickWorkerSettings {
   const route = getKickRoute(location.pathname, location.search, location.hostname);
-  const channel = route.channelSlug.toLowerCase();
+  const channel = normalizeKickChannelSlug(route.channelSlug) ?? '';
+  const current = policy(channel);
   return {
-    blockLiveAds: preferences.live,
-    blockVodAds: preferences.vod,
-    liveChannel: route.kind === 'channel' ? channel : '',
-    whitelist: [...preferences.whitelist],
+    blockLiveAds: route.kind === 'channel' && !!channel && current.live,
+    blockVodAds: current.vod,
     channel,
   };
 }
@@ -152,6 +153,7 @@ function flushKickBlobRevokes(): void {
 class KickPlayerWorker extends NativeWorker {
   private active = false;
   private lastConfiguration = '';
+  private lastPath = location.pathname;
 
   constructor(source: string | URL, options?: WorkerOptions) {
     const entry = new URL(String(source), location.href).href;
@@ -184,11 +186,13 @@ class KickPlayerWorker extends NativeWorker {
     if (!this.active) return;
     const next = buildWorkerSettings();
     const serialized = JSON.stringify(next);
-    if (this.lastConfiguration === serialized) return;
+    const routeChanged = this.lastPath !== location.pathname;
+    if (!routeChanged && this.lastConfiguration === serialized) return;
 
     this.lastConfiguration = serialized;
+    this.lastPath = location.pathname;
     try {
-      this.postMessage({ name: KICK_WORKER_PROTOCOL, settings: next });
+      this.postMessage({ name: KICK_WORKER_PROTOCOL, settings: next, routeChanged });
     } catch {
       this.terminate();
     }
@@ -254,9 +258,7 @@ function syncPageWatchers(): void {
 installKickPlaybackInterceptor(window, {
   policy,
   signal: () => cancellation.signal,
-  onSegments: (kind, channel, segments) => {
-    if (segments.length > 0) reportBlocked(kind, channel);
-  },
+  onVodBlocked: (channel) => reportBlocked('vod', channel),
   onProfile: (profile) => {
     window.postMessage({ kickAdblockerProfile: profile }, location.origin);
   },
@@ -278,20 +280,9 @@ window.addEventListener('pagehide', (event) => {
 
 window.addEventListener('message', (event) => {
   if (event.source !== window || event.origin !== location.origin || !event.data) return;
-  const incoming = event.data.kickAdblockerSettings as
-    (Partial<KickPreferences> & { paused?: unknown }) | undefined;
-  if (!incoming || typeof incoming !== 'object') return;
-
-  const saved: KickPreferences = {
-    live: incoming.live === true,
-    vod: incoming.vod === true,
-    endStream: incoming.endStream === true,
-    banners: incoming.banners === true,
-    indicator: incoming.indicator === true,
-    whitelist: Array.isArray(incoming.whitelist)
-      ? incoming.whitelist.filter((item): item is string => typeof item === 'string')
-      : [],
-  };
+  const incoming = asRecord(event.data.kickAdblockerSettings);
+  if (!incoming) return;
+  const saved = normalizePreferences(incoming);
 
   // Other tabs read the same cache, so it never holds a pause.
   savePageCache(CACHE_KEY, saved);

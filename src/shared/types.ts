@@ -1,16 +1,10 @@
-export type BlockSource =
-  | 'backup'
-  | 'archive'
-  | 'blank'
-  | 'csai'
-  | 'embed'
-  | 'live'
-  | 'vod'
-  | 'endStream'
-  | 'banners'
-  | 'video';
+import { isRecord } from './record.ts';
 
 const AD_KINDS = ['video', 'live', 'vod', 'endStream', 'banners'] as const;
+const BLOCK_SOURCES = ['backup', 'archive', 'blank', 'csai', 'embed', ...AD_KINDS] as const;
+const sources = new Set<string>(BLOCK_SOURCES);
+
+export type BlockSource = (typeof BLOCK_SOURCES)[number];
 
 /** What a switch in the popup blocks. */
 export type AdKind = (typeof AD_KINDS)[number];
@@ -28,7 +22,7 @@ export interface Activity {
   remainingSec?: number;
 }
 
-export interface AdBlockedEvent {
+interface AdBlockedEvent {
   kind: 'csai';
   id?: string;
 }
@@ -48,19 +42,6 @@ export interface TabStatus {
   displayName?: string | undefined;
 }
 
-const sources = new Set<string>([
-  'backup',
-  'archive',
-  'blank',
-  'csai',
-  'embed',
-  'live',
-  'vod',
-  'endStream',
-  'banners',
-  'video',
-]);
-
 export function isAdKind(value: unknown): value is AdKind {
   return AD_KINDS.some((kind) => kind === value);
 }
@@ -74,38 +55,25 @@ export function readAdCounts(value: unknown): AdCounts {
   );
 }
 
+function isActivityId(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-zA-Z0-9_-]{1,100}$/.test(value);
+}
+
 export function isActivity(value: unknown): value is Activity {
-  if (typeof value !== 'object' || value === null) return false;
-  if (
-    !('id' in value) ||
-    typeof value.id !== 'string' ||
-    !/^[a-zA-Z0-9_-]{1,100}$/.test(value.id)
-  ) {
-    return false;
-  }
-  if (!('state' in value) || (value.state !== 'blocking' && value.state !== 'idle')) {
-    return false;
-  }
-  if ('source' in value && value.source !== undefined) {
-    if (typeof value.source !== 'string' || !sources.has(value.source)) return false;
-  }
-  if ('quality' in value && value.quality !== undefined) {
-    if (typeof value.quality !== 'string' || !/^[A-Za-z0-9]{1,12}$/.test(value.quality)) {
-      return false;
-    }
-  }
-  if ('remainingSec' in value && value.remainingSec !== undefined) {
-    if (!Number.isFinite(value.remainingSec) || Number(value.remainingSec) < 0) return false;
-  }
-  return true;
+  if (!isRecord(value) || !isActivityId(value.id)) return false;
+  const { state, source, quality, remainingSec } = value;
+  return (
+    (state === 'blocking' || state === 'idle') &&
+    (source === undefined || (typeof source === 'string' && sources.has(source))) &&
+    (quality === undefined ||
+      (typeof quality === 'string' && /^[A-Za-z0-9]{1,12}$/.test(quality))) &&
+    (remainingSec === undefined ||
+      (typeof remainingSec === 'number' && Number.isFinite(remainingSec) && remainingSec >= 0))
+  );
 }
 
 export function isAdBlockedEvent(value: unknown): value is AdBlockedEvent {
-  if (typeof value !== 'object' || value === null || !('kind' in value)) return false;
-  if ((value as { kind: unknown }).kind !== 'csai') return false;
-  if ('id' in value && (value as { id: unknown }).id !== undefined) {
-    const id = (value as { id: unknown }).id;
-    if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(id)) return false;
-  }
-  return true;
+  return (
+    isRecord(value) && value.kind === 'csai' && (value.id === undefined || isActivityId(value.id))
+  );
 }

@@ -1,21 +1,7 @@
-const YOUTUBE_API_HOSTS = new Set([
-  'youtube.com',
-  'www.youtube.com',
-  'm.youtube.com',
-  'music.youtube.com',
-  'youtube-nocookie.com',
-  'www.youtube-nocookie.com',
-]);
+import { isYouTubeHost } from '../../platforms/YouTube/channel.ts';
 
 const AD_HOSTS = new Set([
   'doubleclick.net',
-  'googleads.g.doubleclick.net',
-  'ad.doubleclick.net',
-  'static.doubleclick.net',
-  'pubads.g.doubleclick.net',
-  'securepubads.g.doubleclick.net',
-  'pagead2.googlesyndication.com',
-  'tpc.googlesyndication.com',
   'googlesyndication.com',
   'googletagservices.com',
   'googleadservices.com',
@@ -27,20 +13,20 @@ const AD_HOSTS = new Set([
 const RELEVANT_URL_RE =
   /youtubei\/|\/watch|\/playlist|\/pagead\/|\/api\/stats\/ads|\/ptracking|\/get_midroll_info|initplayback|doubleclick|googlesyndication|googletagservices|googleadservices|adservice\.google|imasdk\.googleapis/i;
 
-export type YouTubeRequestKind = 'ad' | 'player' | 'shorts' | 'feed' | 'watch' | 'api' | 'none';
+export type YouTubeRequestKind =
+  'ad' | 'videoAd' | 'player' | 'shorts' | 'feed' | 'watch' | 'api' | 'none';
 
 function parseUrl(raw: string, base = 'https://www.youtube.com/'): URL | undefined {
   if (!RELEVANT_URL_RE.test(raw) || !URL.canParse(raw, base)) return undefined;
   return new URL(raw, base);
 }
 
-function isAdDomain(hostname: string): boolean {
-  const lower = hostname.toLowerCase();
-  if (AD_HOSTS.has(lower)) return true;
+function isAdDomain(host: string): boolean {
   return (
-    lower.endsWith('.doubleclick.net') ||
-    lower.endsWith('.googlesyndication.com') ||
-    lower.endsWith('.googleadservices.com')
+    AD_HOSTS.has(host) ||
+    host.endsWith('.doubleclick.net') ||
+    host.endsWith('.googlesyndication.com') ||
+    host.endsWith('.googleadservices.com')
   );
 }
 
@@ -58,16 +44,16 @@ export function classifyYouTubeRequest(raw: string, base?: string): YouTubeReque
     path === '/initplayback' &&
     url.searchParams.has('oad')
   ) {
-    return 'ad';
+    return 'videoAd';
   }
 
-  if (!YOUTUBE_API_HOSTS.has(host)) return 'none';
+  if (!isYouTubeHost(host)) return 'none';
+  if (path.startsWith('/get_midroll_info')) return 'videoAd';
 
   if (
     path.startsWith('/pagead/') ||
     path.startsWith('/api/stats/ads') ||
-    path.startsWith('/ptracking') ||
-    path.startsWith('/get_midroll_info')
+    path.startsWith('/ptracking')
   ) {
     return 'ad';
   }

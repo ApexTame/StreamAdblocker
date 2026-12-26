@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 
 // Drives Firefox over its built-in WebDriver BiDi server, because Playwright cannot load
 // extensions there.
@@ -16,6 +17,7 @@ const FIREFOX_PATHS = [
 ];
 const EXTENSION_UUID = '5d8f0c1e-6f0b-4b8e-9a51-2f1c7a3e4b60';
 const CREATOR_ID = 'UC' + 'a'.repeat(22);
+const baseSettings = { stream: true, display: true, indicator: false, whitelist: [] };
 
 const directory = resolve('dist/firefox-mv3');
 const manifest = JSON.parse(readFileSync(join(directory, 'manifest.json'), 'utf8'));
@@ -41,66 +43,151 @@ writeFileSync(
 const twitchPage =
   '<div data-test-selector="sda-container" id="ad-slot">Banner</div>' +
   '<div class="video-player"><video></video></div>';
+const cleanPlayer = {
+  videoDetails: { videoId: 'dQw4w9WgXcQ', author: 'Demo', channelId: CREATOR_ID },
+  streamingData: {},
+};
+const adPlayer = { ...cleanPlayer, adPlacements: [{ id: 1 }] };
+const otherPlayer = {
+  videoDetails: { videoId: 'otherVideo1', author: 'Other', channelId: 'UC' + 'b'.repeat(22) },
+  streamingData: {},
+};
 const youtubePage = `<title>Demo Video - YouTube</title><script>
-  var ytInitialPlayerResponse = {
-    videoDetails: { videoId: 'dQw4w9WgXcQ', author: 'Demo', channelId: '${CREATOR_ID}' },
-    adPlacements: [{ id: 1 }],
-  };
+  var ytInitialPlayerResponse = ${JSON.stringify(adPlayer)};
 </script><div id="movie_player"><video></video></div>
 <ytd-ad-slot-renderer id="ad-slot">Sponsored</ytd-ad-slot-renderer>`;
-const playerResponse = JSON.stringify({
-  videoDetails: { videoId: 'dQw4w9WgXcQ', author: 'Demo', channelId: CREATOR_ID },
-  adPlacements: [{ id: 1 }],
-  streamingData: {},
-});
-const responses = [
-  [/^https:\/\/www\.youtube\.com\/watch/, 'text/html', youtubePage],
-  [/^https:\/\/www\.youtube\.com\/youtubei\/v1\/player/, 'application/json', playerResponse],
-  [/^https:\/\/www\.twitch\.tv\/demo/, 'text/html', twitchPage],
-  [/^https:\/\/kick\.com\/demo/, 'text/html', '<video id="video-player"></video>'],
-  [/^https:\/\/www\.peacocktv\.com\//, 'text/html', '<video></video>'],
-];
+const kickMaster = 'https://test.us-west-2.playback.live-video.net/api/video/v1/demo.m3u8';
+const peacockAsset = { endpoints: [{ url: 'https://cdn.peacocktv.com/demo/master.mpd' }] };
+const youtubeUrl = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
+const twitchUrl = 'https://www.twitch.tv/demo';
+const kickUrl = 'https://kick.com/demo';
+const peacockUrl = 'https://www.peacocktv.com/watch';
+const json = (data) => ['application/json', JSON.stringify(data)];
+const responses = {
+  [youtubeUrl]: ['text/html', youtubePage],
+  'https://www.youtube.com/youtubei/v1/player?key=demo': json(adPlayer),
+  'https://www.youtube.com/youtubei/v1/player?key=other': json({
+    ...otherPlayer,
+    adPlacements: [{ id: 2 }],
+  }),
+  'https://www.youtube.com/cached-player': json(adPlayer),
+  'https://www.youtube.com/pagead/adview': ['text/plain', 'youtube-ad-delivered'],
+  [twitchUrl]: ['text/html', twitchPage],
+  'https://edge.ads.twitch.tv/v1/ad': ['text/plain', 'twitch-ad-delivered'],
+  [kickUrl]: ['text/html', '<video id="video-player"></video>'],
+  'https://kick.com/api/v2/channels/demo': json({
+    id: 10,
+    user_id: 20,
+    slug: 'demo',
+    livestream: {},
+    playback_url: kickMaster,
+  }),
+  [kickMaster]: [
+    'application/vnd.apple.mpegurl',
+    '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6000000\n1080p.m3u8',
+  ],
+  'https://web.kick.com/api/v1/stream/10/playback': json({
+    video_session: { video_series: 'demo', video_stream_status: 'live', auto_ads_enabled: true },
+    playback_url: {
+      live: 'https://web.kick.com/ads.m3u8',
+      imasdk: 'https://imasdk.googleapis.com/sdk.js',
+    },
+  }),
+  [peacockUrl]: ['text/html', '<video></video>'],
+  'https://play.ovp.peacocktv.com/video/playouts/vod': json({
+    asset: peacockAsset,
+    adInstructions: { dai_PreRollEnabled: 'true', dai_MidRollEnabled: 'true' },
+  }),
+};
 
-function connect(url) {
+async function withTimeout(promise, ms, operation) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${operation} timed out after ${ms}ms`)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function connect(url) {
   const socket = new WebSocket(url);
+  const opened = Promise.withResolvers();
   const pending = new Map();
   let lastId = 0;
-  const send = (method, params = {}) =>
-    new Promise((resolveCommand, rejectCommand) => {
-      lastId += 1;
-      pending.set(lastId, [resolveCommand, (message) => rejectCommand(new Error(message))]);
-      socket.send(JSON.stringify({ id: lastId, method, params }));
-    });
+  let failure;
 
+  function close(error = new Error('Firefox BiDi connection closed')) {
+    if (failure) return;
+    failure = error;
+    opened.reject(error);
+    for (const command of pending.values()) command.reject(error);
+    pending.clear();
+    socket.close();
+  }
+
+  async function send(method, params = {}) {
+    if (failure) throw failure;
+    if (socket.readyState !== WebSocket.OPEN) throw new Error(`Cannot send ${method} to Firefox`);
+    const id = ++lastId;
+    const command = Promise.withResolvers();
+    pending.set(id, command);
+    try {
+      socket.send(JSON.stringify({ id, method, params }));
+      return await withTimeout(command.promise, 15_000, method);
+    } finally {
+      pending.delete(id);
+    }
+  }
+
+  socket.addEventListener('open', () => opened.resolve());
+  socket.addEventListener('error', () => close(new Error('Firefox BiDi connection failed')));
+  socket.addEventListener('close', () => close());
   socket.addEventListener('message', ({ data }) => {
-    const message = JSON.parse(data);
-    if (message.type === 'event') {
-      if (message.method === 'network.beforeRequestSent' && message.params.isBlocked) {
-        const { request, url: requestUrl } = message.params.request;
-        const match = responses.find(([pattern]) => pattern.test(requestUrl));
-        void send('network.provideResponse', {
-          request,
-          statusCode: match ? 200 : 404,
-          headers: [
-            ['content-type', match?.[1] ?? 'text/plain'],
-            ['access-control-allow-origin', '*'],
-          ].map(([name, value]) => ({ name, value: { type: 'string', value } })),
-          body: { type: 'string', value: match?.[2] ?? '' },
-          // A navigation can cancel the request before it is answered.
-        }).catch(() => {});
-      }
+    if (failure) return;
+    let message;
+    try {
+      message = JSON.parse(data);
+    } catch (error) {
+      close(error);
       return;
     }
-    const [resolveCommand, rejectCommand] = pending.get(message.id) ?? [];
-    pending.delete(message.id);
-    if (message.type === 'error') rejectCommand?.(`${message.error}: ${message.message}`);
-    else resolveCommand?.(message.result);
+    if (message.type === 'event') {
+      if (message.method !== 'network.beforeRequestSent' || !message.params.isBlocked) return;
+      const { request, url } = message.params.request;
+      const [contentType, body] = responses[url] ?? [];
+      void send('network.provideResponse', {
+        request,
+        statusCode: contentType ? 200 : 404,
+        headers: [
+          ['content-type', contentType ?? 'text/plain'],
+          ['access-control-allow-origin', '*'],
+          ['cache-control', 'no-store'],
+        ].map(([name, value]) => ({ name, value: { type: 'string', value } })),
+        body: { type: 'string', value: body ?? '' },
+      }).catch((error) => {
+        // A navigation can cancel the request before it is answered.
+        if (!error.message.startsWith('no such request:')) close(error);
+      });
+      return;
+    }
+    const command = pending.get(message.id);
+    if (message.type === 'error')
+      command?.reject(new Error(`${message.error}: ${message.message}`));
+    else command?.resolve(message.result);
   });
 
-  return new Promise((resolveOpen, rejectOpen) => {
-    socket.addEventListener('open', () => resolveOpen({ send, close: () => socket.close() }));
-    socket.addEventListener('error', () => rejectOpen(new Error('Cannot reach Firefox')));
-  });
+  try {
+    await withTimeout(opened.promise, 10_000, 'Firefox BiDi connection');
+    return { send, close };
+  } catch (error) {
+    close(error);
+    throw error;
+  }
 }
 
 const firefox = spawn(
@@ -121,20 +208,61 @@ const firefox = spawn(
   },
 );
 let session;
+const started = Promise.withResolvers();
+firefox.on('error', started.reject);
+const exited = new Promise((done) => {
+  firefox.once('close', () => {
+    started.reject(new Error('Firefox closed early'));
+    session?.close();
+    done();
+  });
+});
+
+async function firefoxAddress() {
+  let output = '';
+  const onData = (chunk) => {
+    output += chunk;
+    const match = /WebDriver BiDi listening on (ws:\/\/\S+)\s/.exec(output);
+    if (match) started.resolve(match[1]);
+  };
+  firefox.stderr.on('data', onData);
+  try {
+    return await withTimeout(started.promise, 30_000, 'Firefox startup');
+  } finally {
+    firefox.stderr.off('data', onData);
+  }
+}
+
+async function stopFirefox() {
+  const running = () => firefox.pid && firefox.exitCode === null && firefox.signalCode === null;
+  if (session && running()) {
+    // Firefox can close the socket before acknowledging browser.close.
+    void session.send('browser.close').catch(() => {});
+    await withTimeout(exited, 5_000, 'Firefox shutdown').catch(() => {});
+  }
+  session?.close();
+  if (running()) {
+    // On Windows the launcher owns a separate browser process.
+    if (process.platform === 'win32') {
+      const result = spawnSync('taskkill', ['/PID', String(firefox.pid), '/T', '/F'], {
+        timeout: 5_000,
+        windowsHide: true,
+      });
+      if (result.status !== 0) firefox.kill('SIGKILL');
+    } else {
+      firefox.kill('SIGKILL');
+    }
+  }
+  try {
+    await withTimeout(exited, 5_000, 'Firefox process exit');
+  } finally {
+    firefox.stderr.destroy();
+    firefox.unref();
+  }
+}
 
 try {
-  const address = await new Promise((resolveAddress, rejectAddress) => {
-    let output = '';
-    const timer = setTimeout(() => rejectAddress(new Error('Firefox did not start')), 30_000);
-    firefox.once('exit', () => rejectAddress(new Error('Firefox closed early')));
-    firefox.stderr.on('data', (chunk) => {
-      output += chunk;
-      const match = /WebDriver BiDi listening on (ws:\/\/\S+)/.exec(output);
-      if (!match) return;
-      clearTimeout(timer);
-      resolveAddress(match[1]);
-    });
-  });
+  const address = await firefoxAddress();
   session = await connect(`${address}/session`);
   const { send } = session;
   const { capabilities } = await send('session.new', { capabilities: {} });
@@ -160,12 +288,13 @@ try {
     return result.value === undefined ? undefined : JSON.parse(result.value);
   };
   const waitFor = async (read, expected) => {
+    const deadline = performance.now() + 5_000;
     let actual;
-    for (let i = 0; i < 50; i++) {
-      actual = await read().catch(() => undefined);
-      if (JSON.stringify(actual) === JSON.stringify(expected)) return;
+    do {
+      actual = await read();
+      if (isDeepStrictEqual(actual, expected)) return;
       await delay(100);
-    }
+    } while (performance.now() < deadline);
     assert.deepEqual(actual, expected);
   };
 
@@ -188,7 +317,6 @@ try {
   }, true);
   const inPopup = (fn, ...args) => evaluate(popup, fn, ...args);
 
-  // The popup renders, and every content script is registered for its site.
   await waitFor(() => inPopup(async () => document.querySelectorAll('.ta-tabs button').length), 4);
   await waitFor(
     () =>
@@ -210,138 +338,154 @@ try {
   );
   assert.deepEqual(
     (await inPopup(async () => browser.declarativeNetRequest.getEnabledRulesets())).sort(),
-    ['display', 'youtube_display'],
+    ['display', 'youtube_display', 'youtube_video'],
   );
 
   const status = (tabId) =>
     inPopup(async (id) => browser.runtime.sendMessage({ type: 'status', tabId: id }), tabId);
   const findTab = (url) =>
-    inPopup(async (pattern) => (await browser.tabs.query({ url: pattern }))[0].id, url);
+    inPopup(async (url) => (await browser.tabs.query({ url }))[0].id, new URL('/*', url).href);
+  const readSlot = (context) =>
+    evaluate(context, async () => getComputedStyle(document.getElementById('ad-slot')).display);
 
   const isHooked = (tabId) =>
     inPopup(async (id) => browser.tabs.sendMessage(id, { type: 'hooked' }, { frameId: 0 }), tabId);
 
-  // Every site gets its page hooks and answers the popup.
-  for (const [url, pattern] of [
-    ['https://www.twitch.tv/demo', 'https://www.twitch.tv/*'],
-    ['https://kick.com/demo', 'https://kick.com/*'],
-    ['https://www.peacocktv.com/watch', 'https://www.peacocktv.com/*'],
-  ]) {
+  const fetchText = (context, url) =>
+    evaluate(
+      context,
+      async (address) => {
+        const response = await fetch(address);
+        if (!response.ok) throw new Error(`Fixture returned ${response.status}`);
+        return response.text();
+      },
+      url,
+    );
+  for (const url of [twitchUrl, kickUrl, peacockUrl]) {
     const context = await openTab(url);
-    const tabId = await findTab(pattern);
+    const tabId = await findTab(url);
     await waitFor(async () => (await status(tabId))?.state, 'ready');
     await waitFor(() => isHooked(tabId), true);
-    if (url.includes('twitch')) {
-      assert.deepEqual(
-        await evaluate(context, async () => ({
-          slot: getComputedStyle(document.getElementById('ad-slot')).display,
-          fetch: window.fetch.toString().includes('[native code]'),
-        })),
-        { slot: 'none', fetch: false },
-      );
+    if (url === twitchUrl) {
+      assert.equal(await readSlot(context), 'none');
+      assert.equal(await fetchText(context, 'https://edge.ads.twitch.tv/v1/ad'), '');
+    } else if (url === kickUrl) {
+      const playback = await fetchText(context, 'https://web.kick.com/api/v1/stream/10/playback');
+      assert.deepEqual(JSON.parse(playback), {
+        video_session: {
+          video_series: 'demo',
+          video_stream_status: 'live',
+          auto_ads_enabled: false,
+        },
+        playback_url: { live: kickMaster, imasdk: '' },
+      });
+    } else {
+      const playout = await fetchText(context, 'https://play.ovp.peacocktv.com/video/playouts/vod');
+      assert.deepEqual(JSON.parse(playout), {
+        asset: peacockAsset,
+        adInstructions: { dai_PreRollEnabled: 'false', dai_MidRollEnabled: 'false' },
+      });
     }
     await send('browsingContext.close', { context });
   }
 
-  // YouTube ads are removed, and the toolbar badge counts them.
-  const youtube = await openTab('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
-  const youtubeTab = await findTab('https://www.youtube.com/*');
-  const readAds = () =>
-    evaluate(youtube, async () => ({
-      inline: 'adPlacements' in window.ytInitialPlayerResponse,
-      fetched:
-        'adPlacements' in
-        (await (await fetch('https://www.youtube.com/youtubei/v1/player?key=demo')).json()),
-      slot: getComputedStyle(document.getElementById('ad-slot')).display !== 'none',
-    }));
-  const blocked = { inline: false, fetched: false, slot: false };
+  const youtube = await openTab(youtubeUrl);
+  const youtubeTab = await findTab(youtubeUrl);
+  const readAds = async () => {
+    const { inline, raw, original, parsed, slot } = await evaluate(youtube, async () => {
+      const player = await fetch('/youtubei/v1/player?key=demo');
+      // An unclassified endpoint reaches Response.json without going through the fetch rewrite.
+      const cached = await fetch('/cached-player');
+      return {
+        inline: window.ytInitialPlayerResponse,
+        raw: await player.text(),
+        original: await cached.clone().text(),
+        parsed: await cached.json(),
+        slot: getComputedStyle(document.getElementById('ad-slot')).display !== 'none',
+      };
+    });
+    assert.deepEqual(JSON.parse(original), adPlayer);
+    return { inline, fetched: JSON.parse(raw), parsed, slot };
+  };
+  const blocked = { inline: cleanPlayer, fetched: cleanPlayer, parsed: cleanPlayer, slot: false };
+  const paused = { inline: adPlayer, fetched: adPlayer, parsed: adPlayer, slot: true };
+  const readAdRequest = () => fetchText(youtube, '/pagead/adview');
   assert.deepEqual(await readAds(), blocked);
+  assert.equal(await readAdRequest(), '');
   await waitFor(
     () => inPopup(async (tabId) => browser.action.getBadgeText({ tabId }), youtubeTab),
     '1',
   );
 
-  // Pausing brings the ads back, and resuming removes them again.
-  const setPause = (until) =>
-    inPopup(async (youtube) => {
-      const stored = await browser.storage.local.get({
-        stream: true,
-        display: true,
-        indicator: false,
-        whitelist: [],
-      });
-      return browser.runtime.sendMessage({ ...stored, pausedUntil: { youtube } });
-    }, until);
-  assert.equal(await setPause(Date.now() + 60_000), true);
-  await waitFor(async () => (await status(youtubeTab))?.state, 'paused');
-  await waitFor(readAds, { inline: false, fetched: true, slot: true });
-  await send('browsingContext.reload', { context: youtube, wait: 'complete' });
-  await waitFor(readAds, { inline: true, fetched: true, slot: true });
-  assert.equal(await setPause(Date.now() + 1_000), true);
-  await waitFor(readAds, { inline: true, fetched: false, slot: false });
-
-  const requestAllowedTabs = () =>
+  const saveSettings = async (overrides = {}) => {
+    const saved = await inPopup(async (settings) => browser.runtime.sendMessage(settings), {
+      ...baseSettings,
+      ...overrides,
+    });
+    assert.equal(saved, true);
+  };
+  const setPause = (youtube) => saveSettings({ pausedUntil: { youtube } });
+  const sessionRules = () =>
     inPopup(async () =>
-      (await browser.declarativeNetRequest.getSessionRules()).flatMap(
-        (rule) => rule.condition.tabIds,
+      (await browser.declarativeNetRequest.getSessionRules()).map(
+        ({ action, condition, priority }) => ({
+          action: action.type,
+          priority,
+          initiatorDomains: condition.initiatorDomains?.sort(),
+          tabIds: condition.tabIds ?? null,
+        }),
       ),
     );
-  assert.deepEqual(await requestAllowedTabs(), []);
+  const siteAllow = {
+    action: 'allow',
+    priority: 2,
+    initiatorDomains: ['youtube-nocookie.com', 'youtube.com'],
+    tabIds: null,
+  };
+  assert.deepEqual(await sessionRules(), []);
+  await setPause(Date.now() + 60_000);
+  await waitFor(async () => (await status(youtubeTab))?.state, 'paused');
+  await waitFor(sessionRules, [siteAllow]);
+  await waitFor(readAds, { ...paused, inline: cleanPlayer });
+  assert.equal(await readAdRequest(), 'youtube-ad-delivered');
+  await send('browsingContext.reload', { context: youtube, wait: 'complete' });
+  await waitFor(readAds, paused);
+  await waitFor(sessionRules, [siteAllow]);
+  const resumeAt = Date.now() + 1_000;
+  await setPause(resumeAt);
+  await waitFor(sessionRules, []);
+  assert.ok(Date.now() >= resumeAt, 'YouTube request allowance ended before the pause expired');
+  await waitFor(readAds, { ...blocked, inline: adPlayer });
+  assert.equal(await readAdRequest(), '');
 
-  // An allowed creator keeps their video ads.
-  const saved = await inPopup(async (creatorId) => {
-    const stored = await browser.storage.local.get({
-      platforms: { twitch: true, kick: true, peacock: true, youtube: true },
-      stream: true,
-      display: true,
-      indicator: false,
-      whitelist: [],
-    });
-    return browser.runtime.sendMessage({
-      ...stored,
-      youtube: { video: true, banners: true, whitelist: [creatorId] },
-    });
-  }, CREATOR_ID);
-  assert.equal(saved, true);
-  await waitFor(async () => (await readAds()).fetched, true);
+  await saveSettings({ youtube: { whitelist: [CREATOR_ID] } });
   await waitFor(async () => (await status(youtubeTab))?.state, 'whitelisted');
-  await waitFor(requestAllowedTabs, [youtubeTab]);
+  await waitFor(sessionRules, [{ ...siteAllow, tabIds: [youtubeTab] }]);
+  await waitFor(readAds, { ...paused, slot: false });
+  assert.equal(await readAdRequest(), 'youtube-ad-delivered');
+  assert.deepEqual(
+    JSON.parse(await fetchText(youtube, '/youtubei/v1/player?key=other')),
+    otherPlayer,
+  );
 
-  // Banner styles come and go in open pages, also in one that was opened without them.
-  const saveDisplay = (display) =>
-    inPopup(
-      async (value) =>
-        browser.runtime.sendMessage({
-          stream: true,
-          display: value,
-          indicator: false,
-          whitelist: [],
-        }),
-      display,
-    );
-  assert.equal(await saveDisplay(false), true);
-  const twitch = await openTab('https://www.twitch.tv/demo');
-  const readSlot = () =>
-    evaluate(twitch, async () => getComputedStyle(document.getElementById('ad-slot')).display);
-  await waitFor(readSlot, 'block');
-  for (const [display, expected] of [
-    [true, 'none'],
-    [false, 'block'],
-    [true, 'none'],
-  ]) {
-    assert.equal(await saveDisplay(display), true);
-    await waitFor(readSlot, expected);
+  await saveSettings();
+  await waitFor(sessionRules, []);
+  await waitFor(readAds, { ...blocked, inline: adPlayer });
+  assert.equal(await readAdRequest(), '');
+
+  await saveSettings({ display: false });
+  const twitch = await openTab(twitchUrl);
+  await waitFor(() => readSlot(twitch), 'block');
+  for (const display of [true, false, true]) {
+    await saveSettings({ display });
+    await waitFor(() => readSlot(twitch), display ? 'none' : 'block');
   }
 
   console.log(
     `Firefox ${capabilities.browserVersion} passed. Popup, content scripts, request rules, badge, pause, live banner switch, and YouTube allow list checked.`,
   );
 } finally {
-  const exited = new Promise((done) => firefox.once('exit', done));
-  if (session) await Promise.race([session.send('browser.close').catch(() => {}), delay(5_000)]);
-  else firefox.kill();
-  if (firefox.exitCode === null) await Promise.race([exited, delay(5_000)]);
-  session?.close();
+  await stopFirefox();
   // Windows can hold profile files for a moment after Firefox exits.
   try {
     rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });

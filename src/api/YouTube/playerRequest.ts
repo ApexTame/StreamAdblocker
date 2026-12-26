@@ -1,13 +1,9 @@
+import { asRecord } from '../../shared/record.ts';
+
 // Protobuf field 15 set to 1 inside the player request's base64 `params`. YouTube then returns
 // the same video without ads. Stripping ads from a normal response instead makes its video
 // server withhold playback for about as long as the ads would have run.
 const NO_ADS_FIELD = '\x78\x01';
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
 
 // Hover previews open with fields 12 and 25. They never have ads and must stay muted.
 const PREVIEW_FIELDS = '\x60\x01\xc8\x01\x01';

@@ -1,3 +1,4 @@
+import { setBounded } from '../../shared/bounded.ts';
 import { fetchKickChannel } from './channel.ts';
 
 export interface LiveAdSource {
@@ -5,7 +6,7 @@ export interface LiveAdSource {
   playlist: string;
 }
 
-function isTrustedLivePlaylistUrl(url: URL): boolean {
+export function isTrustedLivePlaylistUrl(url: URL): boolean {
   return (
     url.protocol === 'https:' &&
     /(?:^|\.)live-video\.net$/u.test(url.hostname) &&
@@ -27,58 +28,80 @@ function absolutizePlaylist(body: string, base: URL): string {
     .join('\n');
 }
 
-export function createLiveAdSource(
+export async function fetchMaster(
+  url: URL,
+  request: typeof fetch,
+  signal: AbortSignal,
+): Promise<LiveAdSource | undefined> {
+  try {
+    const response = await request(url.href, { signal, cache: 'no-store' });
+    const base = new URL(response.url || url.href);
+    if (!response.ok || !isTrustedLivePlaylistUrl(base)) return undefined;
+
+    const body = await response.text();
+    if (signal.aborted || !isCleanMaster(body)) return undefined;
+    return { address: base.href, playlist: absolutizePlaylist(body, base) };
+  } catch {
+    return undefined;
+  }
+}
+
+export function isCleanMaster(body: string): boolean {
+  return (
+    /^#EXTM3U(?:\r?\n|$)/u.test(body) &&
+    body.includes('#EXT-X-STREAM-INF:') &&
+    !/#EXT-X-CUE-OUT|stitched-ad/iu.test(body)
+  );
+}
+
+export function createLiveChannelLookup(
   request: typeof fetch,
   loadChannel: typeof fetchKickChannel = fetchKickChannel,
 ) {
-  const cachedAddresses = new Map<string, { url: string; expiresAt: number }>();
+  const cachedAddresses = new Map<string, { url: URL; expiresAt: number }>();
 
-  return async (channel: string, signal: AbortSignal): Promise<LiveAdSource | undefined> => {
+  return async <T>(
+    channel: string,
+    signal: AbortSignal,
+    resolve: (url: URL, deadline: AbortSignal) => T | undefined | Promise<T | undefined>,
+  ): Promise<T | undefined> => {
     if (signal.aborted || !/^[a-z0-9_-]{1,100}$/u.test(channel)) return undefined;
 
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(4_500)]);
-
     try {
       const cached = cachedAddresses.get(channel);
-      let sourceUrl = cached && cached.expiresAt > Date.now() ? cached.url : undefined;
-
-      if (!sourceUrl) {
-        const channelData = await loadChannel(channel, deadline, 'no-store', request);
-        if (!channelData.livestream || typeof channelData.playback_url !== 'string') {
-          return undefined;
-        }
-        sourceUrl = channelData.playback_url;
+      if (cached && cached.expiresAt > Date.now()) {
+        const result = await resolve(cached.url, deadline);
+        if (deadline.aborted) return undefined;
+        if (result) return result;
+        if (cachedAddresses.get(channel) === cached) cachedAddresses.delete(channel);
       }
 
-      const parsedUrl = new URL(sourceUrl);
-      if (!isTrustedLivePlaylistUrl(parsedUrl)) return undefined;
-
-      const response = await request(parsedUrl.href, { signal: deadline, cache: 'no-store' });
-      const resolvedBase = new URL(response.url || parsedUrl.href);
-      if (!response.ok || !isTrustedLivePlaylistUrl(resolvedBase)) return undefined;
-
-      const body = await response.text();
-      const isCleanMaster =
-        !deadline.aborted &&
-        /^#EXTM3U(?:\r?\n|$)/u.test(body) &&
-        body.includes('#EXT-X-STREAM-INF:') &&
-        !/#EXT-X-CUE-OUT|stitched-ad/iu.test(body);
-
-      if (!isCleanMaster) return undefined;
-
-      cachedAddresses.set(channel, { url: resolvedBase.href, expiresAt: Date.now() + 30_000 });
-      if (cachedAddresses.size > 8) {
-        const oldestKey = cachedAddresses.keys().next().value;
-        if (oldestKey !== undefined) cachedAddresses.delete(oldestKey);
+      const data = await loadChannel(channel, deadline, 'no-store', request);
+      if (
+        deadline.aborted ||
+        data.slug.toLowerCase() !== channel ||
+        !data.livestream ||
+        typeof data.playback_url !== 'string'
+      ) {
+        return undefined;
       }
+      const url = new URL(data.playback_url);
+      if (!isTrustedLivePlaylistUrl(url)) return undefined;
 
-      // Never cache playlist bodies: IVS requires fresh SERVER-TIME values for live latency measurement.
-      return {
-        address: resolvedBase.href,
-        playlist: absolutizePlaylist(body, resolvedBase),
-      };
+      const result = await resolve(url, deadline);
+      if (deadline.aborted || !result) return undefined;
+      // IVS needs fresh SERVER-TIME values, so cache only the address.
+      setBounded(cachedAddresses, channel, { url, expiresAt: Date.now() + 30_000 }, 8);
+      return result;
     } catch {
       return undefined;
     }
   };
+}
+
+export function createLiveAdSource(request: typeof fetch, loadChannel = fetchKickChannel) {
+  const lookup = createLiveChannelLookup(request, loadChannel);
+  return (channel: string, signal: AbortSignal): Promise<LiveAdSource | undefined> =>
+    lookup(channel, signal, (url, deadline) => fetchMaster(url, request, deadline));
 }

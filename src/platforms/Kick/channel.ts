@@ -97,10 +97,7 @@ export function isTrustedKickAvatarUrl(value: string): boolean {
   if (!URL.canParse(value)) return false;
   const url = new URL(value);
   return (
-    url.protocol === 'https:' &&
-    (url.hostname === 'files.kick.com' ||
-      url.hostname === 'kick.com' ||
-      url.hostname.endsWith('.kick.com'))
+    url.protocol === 'https:' && (url.hostname === 'kick.com' || url.hostname.endsWith('.kick.com'))
   );
 }
 

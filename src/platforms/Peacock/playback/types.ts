@@ -1,5 +1,4 @@
 import type { PeacockPlayoutKind } from '../../../api/Peacock/endpoints.ts';
-import type { BlockSource } from '../../../shared/types.ts';
 
 export interface PeacockRuntimeConfig {
   vod: boolean;
@@ -7,15 +6,13 @@ export interface PeacockRuntimeConfig {
 }
 
 export interface PeacockBlockEvent {
-  source: Extract<BlockSource, 'vod' | 'live'>;
-  quality?: string;
+  source: PeacockPlayoutKind;
 }
 
-export function shouldBlockPeacockKind(
-  config: PeacockRuntimeConfig,
-  kind: PeacockPlayoutKind,
-): boolean {
-  return kind === 'live' ? config.live : config.vod;
+export interface PeacockHookContext {
+  getConfig: () => PeacockRuntimeConfig;
+  onBlocked: (event: PeacockBlockEvent) => void;
+  session?: { href: string; kind: PeacockPlayoutKind };
 }
 
 export function playoutKindFromSessionType(type: unknown): PeacockPlayoutKind | undefined {

@@ -16,7 +16,7 @@ export function createManifest(target: BrowserTarget) {
     description:
       'Blocks pre-rolls, mid-rolls, VOD, banner, and overlay ads on Twitch, Kick, Peacock, and YouTube — no proxies.',
     version: packageJson.version,
-    permissions: ['scripting', 'storage', 'declarativeNetRequest'],
+    permissions: ['scripting', 'storage', 'declarativeNetRequest', 'alarms', 'activeTab'],
     host_permissions: [
       'https://*.twitch.tv/*',
       'https://*.kick.com/*',
@@ -28,6 +28,7 @@ export function createManifest(target: BrowserTarget) {
       rule_resources: [
         { id: 'display', enabled: true, path: 'rules/twitch.json' },
         { id: 'youtube_display', enabled: true, path: 'rules/youtube.json' },
+        { id: 'youtube_video', enabled: true, path: 'rules/youtube-video.json' },
       ],
     },
     icons,

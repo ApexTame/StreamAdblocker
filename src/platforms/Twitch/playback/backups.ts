@@ -4,10 +4,11 @@ import {
   fetchAccessToken,
   fetchLiveArchiveId,
   fetchVodAccessToken,
+  hasSessionHeaders,
   type GqlHeaders,
   type GqlTransport,
 } from '../../../api/Twitch/gql.ts';
-import { closestVariant, isCleanBackup, isMediaHost, variants, type Variant } from './hls.ts';
+import { closestVariant, isCleanBackup, resolveMedia, variants, type Variant } from './hls.ts';
 
 export interface BackupCandidate {
   id: string;
@@ -17,8 +18,7 @@ export interface BackupCandidate {
   anonymous?: boolean;
 }
 
-// Ordered strictly HD-first with anonymous embed/console/mobile sessions ahead of authenticated
-// ones (since Twitch ties ad state to Authorization/session), before low-res fallbacks.
+// Twitch can tie ad state to the authenticated session.
 const BACKUP_CANDIDATES: readonly BackupCandidate[] = [
   { id: 'embed@web:anon', playerType: 'embed', platform: 'web', anonymous: true, hd: true },
   { id: 'site@ps4:anon', playerType: 'site', platform: 'ps4', anonymous: true, hd: true },
@@ -57,6 +57,11 @@ interface BackupFetchOptions {
   forceFresh?: boolean;
 }
 
+interface MasterLoad {
+  signal: AbortSignal | null | undefined;
+  task: Promise<Variant[] | undefined>;
+}
+
 export interface BackupResult {
   candidateId: string;
   variant: Variant;
@@ -76,7 +81,7 @@ export interface BackupPool {
   fetchArchivePlaylist(
     target: Variant,
     signal?: AbortSignal | null,
-  ): Promise<{ url: string; body: string; variant: Variant } | undefined>;
+  ): Promise<{ url: string; body: string } | undefined>;
 }
 
 export interface BackupPoolOptions {
@@ -84,6 +89,8 @@ export interface BackupPoolOptions {
   channel: string;
   masterUrl?: string | undefined;
   getHeaders: () => GqlHeaders;
+  hasSession?: (() => boolean) | undefined;
+  prewarmSignal?: AbortSignal;
   gqlTransport?: GqlTransport | undefined;
   candidates?: readonly BackupCandidate[] | undefined;
 }
@@ -94,21 +101,11 @@ export function isHdQuality(variant: Variant, target: Variant): boolean {
 }
 
 function parseMediaVariants(body: string, url: string): Variant[] {
-  return variants(body, url).filter((item) => {
-    const host = new URL(item.url);
-    return host.hostname !== 'usher.ttvnw.net' && isMediaHost(host);
-  });
+  return variants(body, url).filter((item) => new URL(item.url).hostname !== 'usher.ttvnw.net');
 }
 
-function pickVariant(list: Variant[], target: Variant): Variant | undefined {
-  return closestVariant(list, target);
-}
-
-function pickBestResult(results: Array<BackupResult | undefined>, target: Variant) {
-  const valid = results.filter((item): item is BackupResult => item !== undefined);
-  if (valid.length <= 1) return valid[0];
-
-  return valid.sort((a, b) => {
+function pickBestResult(results: BackupResult[], target: Variant) {
+  return results.sort((a, b) => {
     const aHd = Number(isHdQuality(a.variant, target));
     const bHd = Number(isHdQuality(b.variant, target));
     if (bHd !== aHd) return bHd - aHd;
@@ -121,9 +118,7 @@ function pickBestResult(results: Array<BackupResult | undefined>, target: Varian
   })[0];
 }
 
-// Resolves a parallel probe wave as soon as a full-target HD candidate wins (aborting slower
-// sibling fetches), or gives remaining probes a brief grace window when a smaller HD variant
-// finishes first so ad-break failover doesn't wait on the slowest candidate in the wave.
+// Give slower HD probes a brief chance to beat a smaller rendition.
 async function raceCandidateWave(
   batch: readonly BackupCandidate[],
   target: Variant,
@@ -138,7 +133,7 @@ async function raceCandidateWave(
     : waveController.signal;
 
   return new Promise<BackupResult | undefined>((resolve) => {
-    const results: Array<BackupResult | undefined> = [];
+    const results: BackupResult[] = [];
     let settled = false;
     let remaining = batch.length;
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -146,12 +141,14 @@ async function raceCandidateWave(
     const finish = (winner: BackupResult | undefined) => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener('abort', onAbort);
       if (graceTimer !== undefined) clearTimeout(graceTimer);
       waveController.abort();
       resolve(winner);
     };
 
     const onAbort = () => finish(undefined);
+    const complete = () => finish(pickBestResult(results, target));
     signal?.addEventListener('abort', onAbort, { once: true });
 
     for (const candidate of batch) {
@@ -166,42 +163,35 @@ async function raceCandidateWave(
             const meetsTarget =
               isHdQuality(res.variant, target) &&
               (!target.height || res.variant.height >= target.height);
-            if (meetsTarget) {
-              signal?.removeEventListener('abort', onAbort);
-              finish(pickBestResult(results, target));
-              return;
-            }
+            if (meetsTarget) return complete();
             if (graceTimer === undefined && remaining > 0) {
-              graceTimer = setTimeout(() => {
-                signal?.removeEventListener('abort', onAbort);
-                finish(pickBestResult(results, target));
-              }, BETTER_HD_GRACE_MS);
+              graceTimer = setTimeout(complete, BETTER_HD_GRACE_MS);
             }
           }
 
-          if (remaining === 0) {
-            signal?.removeEventListener('abort', onAbort);
-            finish(pickBestResult(results, target));
-          }
+          if (remaining === 0) complete();
         });
     }
   });
 }
+
 export function createBackupPool({
   request,
   channel,
   masterUrl: initialMaster,
   getHeaders,
+  hasSession = () => hasSessionHeaders(getHeaders()),
+  prewarmSignal,
   gqlTransport,
   candidates = BACKUP_CANDIDATES,
 }: BackupPoolOptions): BackupPool {
   let masterUrl = initialMaster;
   let pinned: string | undefined;
   let archiveCache: { variants: Variant[]; fetchedAt: number } | { missUntil: number } | undefined;
-  let inflightArchive: Promise<Variant[] | undefined> | undefined;
+  let inflightArchive: MasterLoad | undefined;
 
   const masters = new Map<string, { variants: Variant[]; fetchedAt: number }>();
-  const inflightMasters = new Map<string, Promise<Variant[] | undefined>>();
+  const inflightMasters = new Map<string, MasterLoad>();
   const cooldowns = new Map<string, number>();
 
   async function fetchText(url: string, signal?: AbortSignal | null): Promise<string | undefined> {
@@ -223,26 +213,27 @@ export function createBackupPool({
     signal?: AbortSignal | null,
     forceFresh = false,
   ): Promise<Variant[] | undefined> {
+    if (signal?.aborted) return;
     if (!forceFresh) {
+      const running = inflightMasters.get(candidate.id);
+      if (running && !running.signal?.aborted) return running.task;
       const cached = masters.get(candidate.id);
-      if (cached && Date.now() - cached.fetchedAt < MASTER_TTL_MS && cached.variants.length) {
+      if (cached && Date.now() - cached.fetchedAt < MASTER_TTL_MS) {
         return cached.variants;
       }
-
-      const running = inflightMasters.get(candidate.id);
-      if (running) return running;
     }
 
-    const task = (async () => {
+    const ownsLoad = () => inflightMasters.get(candidate.id)?.task === task;
+    const task: MasterLoad['task'] = (async () => {
       const access = await fetchAccessToken(request, channel, candidate, getHeaders(), {
         transport: gqlTransport,
         signal,
       });
-      if (!access || signal?.aborted) return;
+      if (!access || signal?.aborted || !ownsLoad()) return;
 
       const url = buildUsherUrl(channel, access, masterUrl);
       const body = await fetchText(url, signal);
-      if (!body?.startsWith('#EXTM3U')) return;
+      if (!body?.startsWith('#EXTM3U') || signal?.aborted || !ownsLoad()) return;
 
       const parsed = parseMediaVariants(body, url);
       if (!parsed.length) return;
@@ -250,10 +241,10 @@ export function createBackupPool({
       masters.set(candidate.id, { variants: parsed, fetchedAt: Date.now() });
       return parsed;
     })().finally(() => {
-      inflightMasters.delete(candidate.id);
+      if (ownsLoad()) inflightMasters.delete(candidate.id);
     });
 
-    inflightMasters.set(candidate.id, task);
+    inflightMasters.set(candidate.id, { signal, task });
     return task;
   }
 
@@ -268,40 +259,28 @@ export function createBackupPool({
     const list = await loadMaster(candidate, signal, options.forceFresh);
     if (!list || signal?.aborted) return;
 
-    const match = pickVariant(list, target);
+    const match = closestVariant(list, target);
     if (!match) return;
     if (options.tier === 'hd' && !isHdQuality(match, target)) return;
 
     const body = await fetchText(match.url, signal);
-    if (!body?.startsWith('#EXTM3U') || body.includes('#EXT-X-ENDLIST')) {
-      masters.delete(candidate.id);
-      if (hadCached && !signal?.aborted) {
-        return tryCandidate(candidate, target, signal, { ...options, forceFresh: true });
+    if (signal?.aborted || masters.get(candidate.id)?.variants !== list) return;
+    if (body && !body.includes('#EXT-X-ENDLIST')) {
+      try {
+        const clean = resolveMedia(body, match.url);
+        if (clean) return { candidateId: candidate.id, variant: match, body: clean };
+      } catch {
+        // Untrusted segment, map or prefetch URIs disqualify only this candidate.
       }
-      return;
     }
 
-    if (!isCleanBackup(body)) {
-      masters.delete(candidate.id);
-      // Twitch ties mid-roll ad state to the cached Usher play_session_id; retry once with
-      // a fresh anonymous/backup session before cooling down so HD live stays clean.
-      if (hadCached && candidate.hd && !signal?.aborted) {
-        return tryCandidate(candidate, target, signal, { ...options, forceFresh: true });
-      }
-      cooldowns.set(candidate.id, Date.now() + COOLDOWN_MS);
-      return;
+    masters.delete(candidate.id);
+    const dirty = body && !isCleanBackup(body);
+    // Twitch can tie mid-roll ads to the cached Usher play_session_id.
+    if (hadCached && (!dirty || candidate.hd)) {
+      return tryCandidate(candidate, target, signal, { ...options, forceFresh: true });
     }
-
-    if (candidate.hd && isHdQuality(match, target)) {
-      pinned = candidate.id;
-    }
-
-    return { candidateId: candidate.id, variant: match, body };
-  }
-
-  function recordArchiveMiss(): undefined {
-    archiveCache = { missUntil: Date.now() + ARCHIVE_MISS_TTL_MS };
-    return undefined;
+    if (dirty) cooldowns.set(candidate.id, Date.now() + COOLDOWN_MS);
   }
 
   async function loadArchiveMaster(signal?: AbortSignal | null): Promise<Variant[] | undefined> {
@@ -316,53 +295,45 @@ export function createBackupPool({
       }
     }
 
-    if (inflightArchive) return inflightArchive;
+    if (signal?.aborted) return;
+    if (inflightArchive && !inflightArchive.signal?.aborted) return inflightArchive.task;
 
     const task = (async () => {
       const headers = getHeaders();
       const gqlOpts = { transport: gqlTransport, signal };
 
       const vodId = await fetchLiveArchiveId(request, channel, headers, gqlOpts);
-      if (!vodId || signal?.aborted) return recordArchiveMiss();
+      if (vodId === null) archiveCache = { missUntil: Date.now() + ARCHIVE_MISS_TTL_MS };
+      if (!vodId || signal?.aborted) return;
 
       const access = await fetchVodAccessToken(request, vodId, headers, gqlOpts);
-      if (!access || signal?.aborted) return recordArchiveMiss();
+      if (!access || signal?.aborted) return;
 
       const url = buildVodUsherUrl(vodId, access, masterUrl);
       const body = await fetchText(url, signal);
-      if (!body?.startsWith('#EXTM3U')) return recordArchiveMiss();
+      if (!body?.startsWith('#EXTM3U') || signal?.aborted) return;
 
-      const parsed = variants(body, url);
-      if (!parsed.length) return recordArchiveMiss();
+      const parsed = parseMediaVariants(body, url);
+      if (!parsed.length) return;
 
       archiveCache = { variants: parsed, fetchedAt: Date.now() };
       return parsed;
     })().finally(() => {
-      inflightArchive = undefined;
+      if (inflightArchive?.task === task) inflightArchive = undefined;
     });
 
-    inflightArchive = task;
+    inflightArchive = { signal, task };
     return task;
-  }
-
-  function hasSessionHeaders(): boolean {
-    const headers = getHeaders();
-    return Boolean(
-      headers.Authorization ||
-      headers['X-Device-Id'] ||
-      headers['Device-ID'] ||
-      headers['Client-Session-Id'],
-    );
   }
 
   function orderedCandidates(tier: BackupTier = 'all', ignoreCooldown = false): BackupCandidate[] {
     const now = Date.now();
-    const hasSession = hasSessionHeaders();
+    const session = hasSession();
 
     const eligible = candidates.filter((candidate) => {
       if (tier === 'hd' && !candidate.hd) return false;
       if (tier === 'fallback' && candidate.hd) return false;
-      if (candidate.anonymous && !hasSession) return false;
+      if (candidate.anonymous && !session) return false;
 
       if (!ignoreCooldown) {
         const until = cooldowns.get(candidate.id);
@@ -373,47 +344,22 @@ export function createBackupPool({
       return true;
     });
 
-    if (!pinned) return eligible;
-
-    const pinnedItem = eligible.find((candidate) => candidate.id === pinned);
-    if (!pinnedItem) return eligible;
-
-    return [pinnedItem, ...eligible.filter((candidate) => candidate.id !== pinned)];
+    const pinnedIndex = eligible.findIndex((candidate) => candidate.id === pinned);
+    if (pinnedIndex > 0) eligible.unshift(...eligible.splice(pinnedIndex, 1));
+    // Keep both session types in the warm set and the first HD wave.
+    if (session && tier === 'hd') {
+      const opposite = eligible.findIndex((item) => !!item.anonymous !== !!eligible[0]?.anonymous);
+      if (opposite > 2) eligible.splice(2, 0, ...eligible.splice(opposite, 1));
+    }
+    return eligible;
   }
 
   function prewarmHd(): void {
-    const hasSession = hasSessionHeaders();
-    const hdCandidates = candidates.filter(
-      (candidate) => candidate.hd && (!candidate.anonymous || hasSession),
-    );
-
-    const warmList: BackupCandidate[] = [];
-    for (const candidate of hdCandidates) {
-      if (warmList.length >= 3) break;
-      warmList.push(candidate);
-    }
-
-    // Ensure at least one opposing auth/anon session is warm alongside the primary HD pair.
-    const opposite = hdCandidates.find(
-      (candidate) =>
-        !warmList.includes(candidate) && candidate.anonymous !== warmList[0]?.anonymous,
-    );
-    if (opposite && warmList.length < 3) {
-      warmList.push(opposite);
-    }
-
-    for (const candidate of warmList) {
-      if (!masters.has(candidate.id)) {
-        void loadMaster(candidate).catch(() => {});
-      }
-    }
-
-    // Prewarm a low-latency (fast_bread=true) live bridge so failover never stalls if all HD endpoints carry ads.
-    const bridge = candidates.find(
-      (candidate) => !candidate.hd && (!candidate.anonymous || hasSession),
-    );
-    if (bridge && !masters.has(bridge.id)) {
-      void loadMaster(bridge).catch(() => {});
+    const warm = orderedCandidates('hd').slice(0, 3);
+    const bridge = orderedCandidates('fallback')[0];
+    if (bridge) warm.push(bridge);
+    for (const candidate of warm) {
+      void loadMaster(candidate, prewarmSignal).catch(() => {});
     }
   }
 
@@ -423,20 +369,17 @@ export function createBackupPool({
     },
 
     registerPbpMaster(body: string, url: string) {
-      if (!body.startsWith('#EXTM3U')) return;
-
-      // Only adopt Twitch's own PBP master if it uses low-latency fast_bread; otherwise keep our
-      // own fast_bread=true PBP fetch so live failover retains ~3-4s latency and prefetches.
+      // Twitch may request a delayed PBP master just before a mid-roll.
       const lowLatency =
         URL.canParse(url) && new URL(url).searchParams.get('fast_bread') === 'true';
       if (lowLatency) {
         const parsed = parseMediaVariants(body, url);
         if (parsed.length) {
+          inflightMasters.delete('picture-by-picture@web');
           masters.set('picture-by-picture@web', { variants: parsed, fetchedAt: Date.now() });
         }
       }
 
-      // Twitch triggers picture-by-picture right before a midroll: prewarm HD backups & low-latency bridge.
       prewarmHd();
     },
 
@@ -444,6 +387,7 @@ export function createBackupPool({
 
     invalidateCandidate(candidateId: string, cooldown = false) {
       masters.delete(candidateId);
+      inflightMasters.delete(candidateId);
       if (pinned === candidateId) pinned = undefined;
       if (cooldown) cooldowns.set(candidateId, Date.now() + COOLDOWN_MS);
     },
@@ -457,15 +401,13 @@ export function createBackupPool({
       const list = orderedCandidates(tier, options.forceFresh);
       if (!list.length) return;
 
-      // Try a previously proven pinned candidate alone first; otherwise probe the first wave in parallel.
       let startOffset = 0;
       if (pinned && list[0]?.id === pinned) {
-        const first = await tryCandidate(list[0], target, signal, options);
+        const first = await tryCandidate(list[0], target, signal, options).catch(() => undefined);
         if (first || signal?.aborted) return first;
         startOffset = 1;
       }
 
-      // Probe remaining candidates in parallel waves, resolving early once full-target HD wins.
       for (let offset = startOffset; offset < list.length; offset += PROBE_WAVE_SIZE) {
         if (signal?.aborted) return;
 
@@ -473,7 +415,15 @@ export function createBackupPool({
         const winner = await raceCandidateWave(batch, target, signal, (candidate, waveSignal) =>
           tryCandidate(candidate, target, waveSignal, options),
         );
-        if (winner) return winner;
+        if (winner) {
+          if (
+            isHdQuality(winner.variant, target) &&
+            batch.some((item) => item.hd && item.id === winner.candidateId)
+          ) {
+            pinned = winner.candidateId;
+          }
+          return winner;
+        }
       }
     },
 
@@ -481,16 +431,18 @@ export function createBackupPool({
       const list = await loadArchiveMaster(signal);
       if (!list || signal?.aborted) return;
 
-      const match = pickVariant(list, target);
+      const match = closestVariant(list, target);
       if (!match) return;
 
       const body = await fetchText(match.url, signal);
+      if (signal?.aborted) return;
       if (!body?.startsWith('#EXTM3U')) {
-        archiveCache = undefined;
+        if (archiveCache && 'variants' in archiveCache && archiveCache.variants === list)
+          archiveCache = undefined;
         return;
       }
 
-      return { url: match.url, body, variant: match };
+      return { url: match.url, body };
     },
   };
 }

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import mark from '../../../assets/icons/mark.svg?inline';
 import { formatStatCount } from '../../../shared/format.ts';
 import { getPlatformInfo, PLATFORMS, type PlatformId } from '../../../shared/platforms.ts';
 import type { PlatformTotals, Settings } from '../../../shared/settings.ts';
@@ -9,35 +9,32 @@ import { PlatformTabs } from '../../components/PlatformTabs.tsx';
 import { PowerPanel } from '../../components/PowerPanel.tsx';
 import { ReloadNotice } from '../../components/ReloadNotice.tsx';
 import { ThemeButton } from '../../components/ThemeButton.tsx';
-import { BrandMark } from '../../elements/BrandMark.tsx';
 import { isPlatformBlocking, platformOptions, setPlatformEnabled } from '../options.ts';
 import { readPause, setPause } from '../pause.ts';
-import { isBlockingHere, setBlockingHere } from '../power.ts';
+import { canTogglePower, isBlockingHere, setBlockingHere, type PopupTarget } from '../power.ts';
 import { summarizeTab } from '../tabSummary.ts';
-import type { ReloadTarget } from '../reload.ts';
-import type { ActiveTab } from '../usePopupState.ts';
 
 interface HomeViewProps {
   settings: Settings;
   totals: PlatformTotals;
-  tab?: ActiveTab | undefined;
-  changed?: ReloadTarget | undefined;
+  target: PopupTarget;
+  picked: PlatformId | undefined;
+  onSelect: (id: PlatformId) => void;
+  changed: PlatformId | 'all' | undefined;
   busy: boolean;
   error: string;
   returning: boolean;
-  onSave: (next: Settings) => void;
+  onSave: (next: Settings, source?: 'power') => void;
   onOpenChangelog: () => void;
-  onReload: () => void;
-}
-
-function describeTarget(target: ReloadTarget): string {
-  return target === 'all' ? 'open pages' : getPlatformInfo(target).name;
+  onReload: (() => void) | undefined;
 }
 
 export function HomeView({
   settings,
   totals,
-  tab,
+  target,
+  picked,
+  onSelect,
   changed,
   busy,
   error,
@@ -46,26 +43,26 @@ export function HomeView({
   onOpenChangelog,
   onReload,
 }: HomeViewProps) {
-  const [picked, setPicked] = useState<PlatformId>();
+  const tab = target && target !== 'all' ? target : undefined;
   const selected = picked ?? tab?.platform ?? 'twitch';
+  const optionsBusy = busy || (target === undefined && !picked);
   const total = PLATFORMS.reduce((sum, { id }) => sum + totals[id], 0);
 
-  const on = isBlockingHere(settings, tab);
+  const canToggle = canTogglePower(target);
+  const on = isBlockingHere(settings, target);
   const pausedUntil = tab ? readPause(settings, tab.platform) : 0;
   const paused = on && pausedUntil > 0;
-  const active = on && !paused;
-  // Until the tab answers, the button could not tell a channel from its platform.
-  const canToggle = !tab || tab.status !== undefined;
+  const active = canToggle && on && !paused;
 
   function togglePower() {
-    const next = paused ? settings : setBlockingHere(settings, !on, tab);
-    onSave(tab ? setPause(next, tab.platform, 0) : next);
+    const next = paused ? settings : setBlockingHere(settings, !on, target);
+    onSave(tab ? setPause(next, tab.platform, 0) : next, 'power');
   }
 
   return (
     <main className="ta-popup">
       <header className="ta-header">
-        <BrandMark />
+        <img src={mark} alt="" width={26} height={26} />
         <h1>Stream Adblocker</h1>
         <span className="ta-total">{total > 0 && `${formatStatCount(total)} blocked`}</span>
         <ThemeButton />
@@ -75,15 +72,15 @@ export function HomeView({
         tab={tab}
         on={active}
         paused={paused}
-        summary={summarizeTab(tab, on, pausedUntil)}
+        summary={summarizeTab(target, on, pausedUntil)}
         busy={busy}
         onToggle={canToggle ? togglePower : undefined}
       />
 
       <PlatformTabs
-        isOn={(id) => settings.platforms[id] && readPause(settings, id) === 0}
+        isOn={(id) => isPlatformBlocking(settings, id) && readPause(settings, id) === 0}
         selected={selected}
-        onSelect={setPicked}
+        onSelect={onSelect}
       />
 
       <PlatformOptions
@@ -92,7 +89,7 @@ export function HomeView({
         blocked={totals[selected]}
         counts={active && tab?.platform === selected ? tab.status?.kinds : undefined}
         options={platformOptions(settings, selected)}
-        busy={busy}
+        busy={optionsBusy}
         onToggle={(enabled) => onSave(setPlatformEnabled(settings, selected, enabled))}
         onToggleOption={(option, checked) => onSave(option.set(checked))}
       >
@@ -101,7 +98,7 @@ export function HomeView({
           name={getPlatformInfo(selected).name}
           until={readPause(settings, selected)}
           available={isPlatformBlocking(settings, selected)}
-          busy={busy}
+          busy={optionsBusy}
           onPause={(until) => onSave(setPause(settings, selected, until))}
         />
       </PlatformOptions>
@@ -109,9 +106,8 @@ export function HomeView({
       {/* One takes the place of the other, because both do not fit into the browser's 600px. */}
       {changed || error ? (
         <ReloadNotice
-          target={changed && describeTarget(changed)}
+          target={changed === 'all' ? 'open pages' : changed && getPlatformInfo(changed).name}
           error={error}
-          canReload={Boolean(tab && tab.platform === changed)}
           busy={busy}
           onReload={onReload}
         />

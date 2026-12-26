@@ -1,3 +1,5 @@
+import { isRecord } from '../../shared/record.ts';
+
 // Declarative path-based object pruner for YouTube JSON payloads.
 // Path grammar supports dot-separated keys plus:
 //   - "[]"  traverse every element of an array
@@ -24,10 +26,6 @@ export interface ObjectPruneResult {
 
 const MAX_DEPTH = 24;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
 function splitPath(path: string): string[] {
   return path.split('.').filter((segment) => segment.length > 0);
 }
@@ -47,9 +45,8 @@ function hasPathSegments(
   segments: readonly string[],
   index: number,
   matchValue?: (value: unknown) => boolean,
-  depth = 0,
 ): boolean {
-  if (depth > MAX_DEPTH || node === null || node === undefined) return false;
+  if (index > MAX_DEPTH || node === null || node === undefined) return false;
   if (index >= segments.length) return matchValue ? matchValue(node) : true;
 
   const segment = segments[index];
@@ -57,9 +54,7 @@ function hasPathSegments(
 
   const children = childValues(node, segment);
   if (children) {
-    return children.some((child) =>
-      hasPathSegments(child, segments, index + 1, matchValue, depth + 1),
-    );
+    return children.some((child) => hasPathSegments(child, segments, index + 1, matchValue));
   }
 
   if (!isRecord(node) || !(segment in node)) return false;
@@ -67,7 +62,7 @@ function hasPathSegments(
   if (index === segments.length - 1) {
     return matchValue ? matchValue(next) : next !== undefined;
   }
-  return hasPathSegments(next, segments, index + 1, matchValue, depth + 1);
+  return hasPathSegments(next, segments, index + 1, matchValue);
 }
 
 function pruneSegments(
@@ -75,9 +70,8 @@ function pruneSegments(
   segments: readonly string[],
   index: number,
   matchValue?: (value: unknown) => boolean,
-  depth = 0,
 ): number {
-  if (depth > MAX_DEPTH || node === null || typeof node !== 'object') return 0;
+  if (index > MAX_DEPTH || node === null || typeof node !== 'object') return 0;
   const segment = segments[index];
   if (!segment) return 0;
   const isLeaf = index === segments.length - 1;
@@ -92,7 +86,7 @@ function pruneSegments(
         ? matchValue
           ? matchValue(item)
           : item !== undefined
-        : hasPathSegments(item, segments, index + 1, matchValue, depth + 1);
+        : hasPathSegments(item, segments, index + 1, matchValue);
       if (matched) {
         removed += 1;
         continue;
@@ -108,7 +102,7 @@ function pruneSegments(
     if (isLeaf) return 0;
     let removed = 0;
     for (const child of children) {
-      removed += pruneSegments(child, segments, index + 1, matchValue, depth + 1);
+      removed += pruneSegments(child, segments, index + 1, matchValue);
     }
     return removed;
   }
@@ -124,7 +118,7 @@ function pruneSegments(
     return count;
   }
 
-  return pruneSegments(node[segment], segments, index + 1, matchValue, depth + 1);
+  return pruneSegments(node[segment], segments, index + 1, matchValue);
 }
 
 export function compilePruneRules(rules: readonly PruneRule[]): readonly CompiledPruneRule[] {

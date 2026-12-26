@@ -1,0 +1,22 @@
+[
+  {
+    "id": 105,
+    "action": { "type": "block" },
+    "condition": {
+      "initiatorDomains": ["youtube.com", "youtube-nocookie.com"],
+      "urlFilter": "||youtube.com/get_midroll_info",
+      "excludedResourceTypes": ["main_frame"]
+    }
+  },
+  {
+    "id": 106,
+    "action": { "type": "block" },
+    "condition": {
+      "initiatorDomains": ["youtube.com", "youtube-nocookie.com"],
+      "requestDomains": ["googlevideo.com"],
+      "regexFilter": "^https?://[^/?#]+/initplayback\\?([^#]*&)?oad(=|&|$)",
+      "isUrlFilterCaseSensitive": true,
+      "resourceTypes": ["xmlhttprequest"]
+    }
+  }
+]

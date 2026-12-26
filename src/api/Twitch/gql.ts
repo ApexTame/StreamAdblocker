@@ -1,3 +1,5 @@
+import { isRecord } from '../../shared/record.ts';
+
 export const GQL_URL = 'https://gql.twitch.tv/gql';
 const CLIENT_ID = 'kimne78kx3ncx6brgo4mv6wki5h1ko';
 
@@ -42,9 +44,9 @@ export type GqlHeaders = Record<string, string>;
 
 export type GqlTransport = (
   body: string,
-  headers: GqlHeaders,
+  anonymous: boolean,
   signal?: AbortSignal | null,
-) => Promise<{ status: number; body: string } | undefined>;
+) => Promise<unknown>;
 
 interface GqlCallOptions {
   anonymous?: boolean | undefined;
@@ -65,16 +67,10 @@ const HEADER_ALIASES: Record<string, readonly string[]> = {
 };
 
 const DEVICE_ID_HEADERS = ['X-Device-Id', 'Device-ID', 'Client-Session-Id'] as const;
-const VOD_PATH = /^\/(?:videos\/\d+|[^/]+\/v\/\d+)/i;
+export const VOD_PATH = /^\/(?:videos\/\d+|[^/]+\/v\/\d+)/i;
 
-function mergeRequestHeaders(input: RequestInfo | URL, init?: RequestInit): Headers {
-  const headers = new Headers(input instanceof Request ? input.headers : undefined);
-
-  if (init?.headers) {
-    new Headers(init.headers).forEach((value, name) => headers.set(name, value));
-  }
-
-  return headers;
+function requestHeaders(input: RequestInfo | URL, init?: RequestInit): Headers {
+  return new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
 }
 
 function randomCacheBuster(): string {
@@ -97,7 +93,7 @@ export function isCsaiOrVodAdUrl(raw: string, pathname = ''): boolean {
 }
 
 export function extractGqlHeaders(input: RequestInfo | URL, init?: RequestInit): GqlHeaders {
-  const headers = mergeRequestHeaders(input, init);
+  const headers = requestHeaders(input, init);
   const found: GqlHeaders = {};
 
   for (const name of CAPTURED_HEADERS) {
@@ -110,7 +106,7 @@ export function extractGqlHeaders(input: RequestInfo | URL, init?: RequestInit):
 }
 
 export function headersWithoutDeviceId(input: RequestInfo | URL, init?: RequestInit): Headers {
-  const headers = mergeRequestHeaders(input, init);
+  const headers = requestHeaders(input, init);
 
   for (const name of DEVICE_ID_HEADERS) {
     headers.delete(name);
@@ -150,7 +146,7 @@ function rewriteTokenOperation(
 export function rewritePageTokenRequest(
   body: string,
   isWhitelisted: (channel: string) => boolean,
-): { body: string; stripDeviceId: boolean; channels: string[] } | undefined {
+): { body: string; channels: string[] } | undefined {
   if (!body.includes('PlaybackAccessToken')) return;
 
   let parsed: unknown;
@@ -169,12 +165,13 @@ export function rewritePageTokenRequest(
   }
 
   if (!channels.length) return;
-  return { body: JSON.stringify(parsed), stripDeviceId: true, channels };
+  return { body: JSON.stringify(parsed), channels };
 }
 
 export function buildUsherUrl(channel: string, access: AccessToken, original?: string): string {
   const encodedChannel = encodeURIComponent(channel);
   const replacements: Record<string, string> = {
+    fast_bread: 'true',
     token: encodeURIComponent(access.token),
     sig: encodeURIComponent(access.signature),
     p: randomCacheBuster(),
@@ -197,7 +194,8 @@ export function buildUsherUrl(channel: string, access: AccessToken, original?: s
       const key = decodeURIComponent(eq >= 0 ? pair.slice(0, eq) : pair);
       if (key === 'parent_domains') continue;
 
-      if (key in replacements) {
+      if (Object.hasOwn(replacements, key)) {
+        if (seen.has(key)) continue;
         seen.add(key);
         params.push(`${key}=${replacements[key]}`);
       } else {
@@ -216,7 +214,7 @@ export function buildUsherUrl(channel: string, access: AccessToken, original?: s
 
   const fallbackParams = [
     'allow_source=true',
-    'fast_bread=true',
+    `fast_bread=${replacements.fast_bread}`,
     `p=${replacements.p}`,
     `play_session_id=${replacements.play_session_id}`,
     'player_backend=mediaplayer',
@@ -252,6 +250,10 @@ export function buildVodUsherUrl(vodId: string, access: AccessToken, original?: 
   return `https://usher.ttvnw.net/vod/${encodeURIComponent(vodId)}.m3u8?${params.join('&')}`;
 }
 
+export function hasSessionHeaders(headers: GqlHeaders): boolean {
+  return Boolean(headers.Authorization || DEVICE_ID_HEADERS.some((name) => headers[name]));
+}
+
 function buildGqlHeaders(captured: GqlHeaders, anonymous?: boolean): GqlHeaders {
   const headers: GqlHeaders = {
     'Client-ID': CLIENT_ID,
@@ -284,12 +286,11 @@ export async function postGql(
   captured: GqlHeaders,
   options: GqlCallOptions,
 ): Promise<unknown> {
-  const headers = buildGqlHeaders(captured, options.anonymous);
   const body = JSON.stringify(payload);
 
   if (options.transport) {
-    const relayed = await options.transport(body, headers, options.signal);
-    if (!relayed || relayed.status !== 200) return;
+    const relayed = await options.transport(body, !!options.anonymous, options.signal);
+    if (!isRecord(relayed) || relayed.status !== 200 || typeof relayed.body !== 'string') return;
 
     try {
       return JSON.parse(relayed.body);
@@ -300,7 +301,7 @@ export async function postGql(
 
   const response = await request(GQL_URL, {
     method: 'POST',
-    headers,
+    headers: buildGqlHeaders(captured, options.anonymous),
     body,
     credentials: 'omit',
     cache: 'no-store',
@@ -341,7 +342,7 @@ async function fetchPlaybackToken(
   };
 
   const persisted = readToken(await postGql(request, persistedPayload, captured, options));
-  if (persisted) return persisted;
+  if (persisted || options.signal?.aborted) return persisted;
 
   const templatePayload = {
     operationName: 'PlaybackAccessToken_Template',
@@ -357,7 +358,7 @@ export async function fetchAccessToken(
   channel: string,
   params: { playerType: string; platform: string; anonymous?: boolean },
   captured: GqlHeaders,
-  options: { transport?: GqlTransport | undefined; signal?: AbortSignal | null | undefined } = {},
+  options: GqlCallOptions = {},
 ): Promise<AccessToken | undefined> {
   return fetchPlaybackToken(
     request,
@@ -378,7 +379,7 @@ export async function fetchVodAccessToken(
   request: typeof fetch,
   vodId: string,
   captured: GqlHeaders,
-  options: { transport?: GqlTransport | undefined; signal?: AbortSignal | null | undefined } = {},
+  options: GqlCallOptions = {},
 ): Promise<AccessToken | undefined> {
   return fetchPlaybackToken(
     request,
@@ -396,6 +397,7 @@ export async function fetchVodAccessToken(
 }
 
 interface ArchiveLookupResponse {
+  errors?: unknown;
   data?: {
     user?: {
       stream?: {
@@ -412,8 +414,8 @@ export async function fetchLiveArchiveId(
   request: typeof fetch,
   channel: string,
   captured: GqlHeaders,
-  options: { transport?: GqlTransport | undefined; signal?: AbortSignal | null | undefined } = {},
-): Promise<string | undefined> {
+  options: GqlCallOptions = {},
+): Promise<string | null | undefined> {
   const query = `
     query {
       user(login: ${JSON.stringify(channel)}) {
@@ -433,8 +435,22 @@ export async function fetchLiveArchiveId(
     return String(streamArchive.id);
   }
 
-  const node = answer?.data?.user?.videos?.edges?.[0]?.node;
+  const edges = answer?.data?.user?.videos?.edges;
+  const node = edges?.[0]?.node;
   if (node?.status === 'RECORDING' && node.id) {
     return String(node.id);
+  }
+
+  // Only an explicit negative result should suppress further archive lookups.
+  const notRecording = (status: unknown) =>
+    typeof status === 'string' && status.length > 0 && status !== 'RECORDING';
+  if (
+    !options.signal?.aborted &&
+    !answer?.errors &&
+    Array.isArray(edges) &&
+    (!edges.length || notRecording(node?.status)) &&
+    (!streamArchive || notRecording(streamArchive.status))
+  ) {
+    return null;
   }
 }

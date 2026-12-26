@@ -1,11 +1,9 @@
 import { readRequestedVideoId, withNoAdsRequest } from '../../../api/YouTube/playerRequest.ts';
 import { extractYouTubePlayerProfile } from '../../../api/YouTube/profile.ts';
 import {
-  keepRefusedVideos,
+  pruneYouTubeDynamicObject,
   pruneYouTubeFeedPayload,
   pruneYouTubeParsedText,
-  pruneYouTubePlayerPayload,
-  pruneYouTubeShortsPayload,
 } from '../../../api/YouTube/prune.ts';
 import { addBounded } from '../../../shared/bounded.ts';
 import { isYouTubePremiumUser } from './playerShield.ts';
@@ -104,46 +102,39 @@ export function installYouTubeJsonParseHook(realm: Window, ctx: YouTubeHookConte
   });
 }
 
-// Intercepts ytInitialPlayerResponse, ytInitialData, JSON.parse, JSON.stringify, and
-// Promise.prototype.then in the main world at document_start so ads and anti-adblock
-// abnormality overlays are neutralized before YouTube schedules them.
 export function installYouTubeInitialDataHook(
   ctx: YouTubeHookContext,
   realm: Window = window,
 ): void {
-  const cleanPlayer = (value: unknown): unknown => {
-    ctx.onProfile(value);
-    const config = ctx.getConfig();
-    if (!config.video || !value || typeof value !== 'object' || ctx.allowsAds(value)) return value;
-    keepRefusedVideos(value);
-    const { changed } = pruneYouTubePlayerPayload(value);
-    if (changed) {
+  const clean = (value: unknown, player: boolean): unknown => {
+    if (!value || typeof value !== 'object') return value;
+    if (player) ctx.onProfile(value);
+    const { video, banners } = ctx.getConfig();
+    const { source } = pruneYouTubeDynamicObject(value, {
+      video,
+      banners: false,
+      allowsAds: ctx.allowsAds,
+      adFreeVideos: ctx.adFreeVideos,
+    });
+    if (player && source) {
       const profile = extractYouTubePlayerProfile(value);
       if (profile) {
         ctx.setInitialAdVideoId(profile.id);
         addBounded(ctx.adFreeVideos, profile.id, 32);
       }
-      ctx.onBlocked({ source: 'video', quality: 'Video' });
     }
-    return value;
-  };
-
-  const cleanInitialData = (value: unknown): unknown => {
-    const config = ctx.getConfig();
-    if (!value || typeof value !== 'object') return value;
-    if (config.video) {
-      const shorts = pruneYouTubeShortsPayload(value);
-      if (shorts.changed) ctx.onBlocked({ source: 'video', quality: 'Shorts' });
-    }
-    if (config.banners) {
-      const feed = pruneYouTubeFeedPayload(value);
+    if (source) ctx.onBlocked({ source });
+    if (banners) {
+      const feed = player
+        ? pruneYouTubeParsedText(value, { video, banners })
+        : pruneYouTubeFeedPayload(value);
       if (feed.changed) ctx.onBlocked({ source: 'banners' });
     }
     return value;
   };
 
-  trapWindowProperty(realm, 'ytInitialPlayerResponse', cleanPlayer);
-  trapWindowProperty(realm, 'ytInitialData', cleanInitialData);
+  trapWindowProperty(realm, 'ytInitialPlayerResponse', (value) => clean(value, true));
+  trapWindowProperty(realm, 'ytInitialData', (value) => clean(value, false));
   installYouTubePromiseGuard(realm, ctx);
   installYouTubeJsonParseHook(realm, ctx);
 }

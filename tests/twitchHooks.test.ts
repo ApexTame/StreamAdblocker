@@ -1,0 +1,340 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import test, { describe, it } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
+import { installCsaiXhrBlocker } from '../src/platforms/Twitch/content/xhrBlock.ts';
+import {
+  classifyWorkerTarget,
+  isTwitchPlayerWorkerSource,
+  isTwitchPlayerWorkerUrl,
+  WORKER_SENTINEL,
+} from '../src/platforms/Twitch/content/compat.ts';
+import { installGlobals, mockBridge, MockXhr } from './browser.ts';
+
+const ad = 'https://edge.ads.twitch.tv/v1/ad';
+
+test('reopening or aborting a synthetic Twitch XHR cancels its remaining events and removes overrides', async (t) => {
+  class Xhr extends MockXhr {}
+  installGlobals(t, { XMLHttpRequest: Xhr, ProgressEvent: Event });
+  let paused = false;
+  installCsaiXhrBlocker({ shouldBlock: (url) => !paused && url === ad, onBlocked() {} });
+  const xhr = new Xhr();
+  const events = xhr.trackEvents();
+  xhr.open('GET', ad);
+  xhr.send();
+  assert.equal(xhr.status, 200);
+  paused = true;
+  assert.throws(() => xhr.send(), { name: 'InvalidStateError' });
+  paused = false;
+  xhr.open('GET', '/normal');
+  xhr.send();
+  await Promise.resolve();
+  assert.equal(xhr.sends, 1);
+  assert.deepEqual(events, []);
+  xhr.finish('native', 206);
+  assert.equal(xhr.status, 206);
+  assert.equal(xhr.responseText, 'native');
+  events.length = 0;
+  xhr.open('GET', ad);
+  xhr.send();
+  xhr.abort();
+  await Promise.resolve();
+  assert.deepEqual(events, []);
+  assert.equal(xhr.readyState, 0);
+  xhr.open('GET', ad);
+  xhr.addEventListener('readystatechange', () => xhr.open('GET', ad), { once: true });
+  xhr.send();
+  await Promise.resolve();
+  assert.deepEqual(events, ['readystatechange']);
+  paused = true;
+  xhr.send();
+  assert.equal(xhr.sends, 2);
+});
+
+test(
+  'the page and player worker honor video policy and cancel relayed probes',
+  { timeout: 5000 },
+  async (t) => {
+    const location = new URL('https://www.twitch.tv/demo');
+    const master = 'https://usher.ttvnw.net/api/channel/hls/demo.m3u8';
+    const track = 'https://test.playlist.ttvnw.net/native.m3u8';
+    const previewMaster = master.replace('demo', 'preview');
+    const previewTrack = track.replace('native', 'preview');
+    const segment = 'https://test.ttvnw.net/20.ts';
+    const marked = `#EXTM3U\n#EXT-X-DATERANGE:ID="ad-1",CLASS="twitch-maf-ad",SCTE35-OUT=0x01\n#EXTINF:2,live\n${segment}`;
+    const worker = new EventTarget();
+    const settings: unknown[] = [];
+    const activity: string[] = [];
+    let port: MessagePort | undefined;
+    class Player {
+      postMessage(data: unknown, ports: MessagePort[] = []) {
+        settings.push(data);
+        port ??= ports[0];
+        worker.dispatchEvent(new MessageEvent('message', { data, ports }));
+      }
+      terminate() {}
+    }
+    let replacement: BodyInit | null | undefined;
+    let trackBody = marked;
+    let nativeAds = 0;
+    let gqlRequests = 0;
+    let startProbe: ((signal: AbortSignal) => void) | undefined;
+    const request: typeof fetch = async (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url === master || url === previewMaster)
+        return new Response(
+          '#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=1920x1080,CODECS="avc1.42"\n' +
+            (url === master ? track : previewTrack),
+        );
+      if (url === previewTrack) return new Response(marked);
+      if (url === segment) return new Response('native');
+      if (url === track) return new Response(trackBody);
+      if (url === ad) {
+        nativeAds++;
+        return new Response('native');
+      }
+      gqlRequests++;
+      if (startProbe && init?.signal) {
+        const signal = init.signal;
+        startProbe(signal);
+        return new Promise((_resolve, reject) =>
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true }),
+        );
+      }
+      replacement = init?.body;
+      return Response.json({});
+    };
+    const page = Object.assign(new EventTarget(), {
+      fetch: request,
+      Worker: Player,
+      WebSocket,
+      setTimeout,
+      clearTimeout,
+      clearInterval,
+      postMessage(data: { twitchAdblockerActivity?: { state: string } }) {
+        if (data.twitchAdblockerActivity) activity.push(data.twitchAdblockerActivity.state);
+      },
+    });
+    const send = (data: object) =>
+      page.dispatchEvent(
+        Object.assign(new Event('message'), { data, origin: location.origin, source: page }),
+      );
+    const set = (patch: object) =>
+      send({
+        twitchAdblockerSettings: {
+          paused: false,
+          stream: true,
+          whitelist: [],
+          indicator: false,
+          ...patch,
+        },
+      });
+    const sub = (subscribed: boolean, channel = 'demo') =>
+      send({ twitchAdblockerDomSub: { channel, subscribed } });
+    const { createObjectURL, revokeObjectURL } = URL;
+    t.after(() => {
+      page.dispatchEvent(new Event('pagehide'));
+      Object.assign(URL, { createObjectURL, revokeObjectURL });
+      Reflect.deleteProperty(globalThis, Symbol.for(WORKER_SENTINEL));
+      port?.close();
+    });
+    installGlobals(t, {
+      window: page,
+      document: new EventTarget(),
+      location,
+      XMLHttpRequest: class extends MockXhr {},
+      WORKER_SOURCE: '',
+      fetch: request,
+      addEventListener: worker.addEventListener.bind(worker),
+    });
+    await import('../src/platforms/Twitch/content/page.ts');
+    const tokenBody = JSON.stringify({
+      operationName: 'PlaybackAccessToken',
+      variables: { login: 'demo', isLive: true, playerType: 'site' },
+    });
+    const gql = new Request('https://gql.twitch.tv/gql', {
+      method: 'POST',
+      body: tokenBody,
+      headers: { Authorization: 'fixture' },
+    });
+    const blob = new Blob(['replacement']);
+    await page.fetch(gql, { body: blob });
+    assert.equal(replacement, blob);
+    await import('../src/platforms/Twitch/content/worker.ts');
+    const firstAd = fetch(ad);
+    const player = new window.Worker('https://static.twitchcdn.net/assets/amazon-ivs-worker.js');
+    t.after(() => player.terminate());
+    assert.deepEqual(settings[0], {
+      twitchAdblockerState: { bypass: false, vod: false, revision: 0, hasSession: true },
+    });
+    assert.equal(await (await firstAd).text(), '');
+    assert.ok(port);
+    const { port1, port2 } = new MessageChannel();
+    const invalid = once(port1, 'message');
+    port.postMessage({ revision: 0, body: tokenBody, anonymous: false }, [port2]);
+    assert.deepEqual(await invalid, [undefined]);
+    port1.close();
+    assert.equal(gqlRequests, 1);
+    const readers = [page.fetch, globalThis.fetch];
+    const checkAds = async (native: boolean) => {
+      const before = nativeAds;
+      for (const read of readers)
+        assert.equal(await (await read(ad)).text(), native ? 'native' : '');
+      assert.equal(nativeAds - before, native ? 2 : 0);
+    };
+    await checkAds(false);
+    set({ paused: true });
+    player.postMessage({
+      twitchAdblockerState: { bypass: false, revision: 1, hasSession: true, vod: 1 },
+    });
+    await checkAds(true);
+    await page.fetch(master);
+    await fetch(master);
+    set({});
+    assert.doesNotMatch(await (await page.fetch(track)).text(), /DATERANGE/);
+    assert.equal(activity.at(-1), 'blocking');
+    set({ whitelist: ['demo'] });
+    assert.equal(activity.at(-1), 'idle');
+    await checkAds(true);
+    assert.equal(await (await fetch(track)).text(), marked);
+    set({});
+    sub(true);
+    await checkAds(true);
+    sub(false);
+    await checkAds(false);
+    set({ stream: false });
+    await checkAds(true);
+    set({});
+
+    trackBody = marked.replace(',live', ',Amazon|2');
+    for (const read of readers) {
+      await read(previewMaster);
+      assert.doesNotMatch(await (await read(previewTrack)).text(), /DATERANGE/);
+      await read(track);
+      assert.equal((await read(segment)).headers.get('content-type'), 'video/mp2t');
+    }
+    for (const subscribed of [true, false]) {
+      const updated = once(port, 'message');
+      sub(subscribed, 'preview');
+      await updated;
+      for (const read of readers) {
+        assert.equal((await read(segment)).headers.get('content-type'), 'video/mp2t');
+        assert.equal((await (await read(previewTrack)).text()).includes('DATERANGE'), subscribed);
+      }
+    }
+    sub(true);
+    sub(false);
+    assert.ok(!/demo|preview|fixture|whitelist|Authorization/.test(JSON.stringify(settings)));
+    const started = new Promise<AbortSignal>((resolve) => {
+      startProbe = resolve;
+    });
+    const controller = new AbortController();
+    const pending = fetch(track, { signal: controller.signal });
+    const signal = await started;
+    const aborted = once(signal, 'abort', { signal: AbortSignal.timeout(1000) });
+    controller.abort();
+    await Promise.all([assert.rejects(pending, { name: 'AbortError' }), aborted]);
+    await setImmediate();
+    assert.equal(activity.at(-1), 'idle');
+  },
+);
+
+test('incomplete Twitch profiles are retried after a cooldown and late blocking events are ignored', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  let requests = 0;
+  const { read, change, post } = mockBridge(t, 'https://www.twitch.tv/demo');
+  t.mock.method(globalThis, 'fetch', async () => {
+    requests++;
+    return Response.json({ data: { user: { displayName: 'Demo' } } });
+  });
+  await import('../src/platforms/Twitch/content/bridge.ts');
+  const block = () => post({ twitchAdblockerActivity: { id: 'demo', state: 'blocking' } });
+  await setImmediate();
+  block();
+  assert.equal((await read()).state, 'blocking');
+  assert.equal(requests, 1);
+  change({ whitelist: { newValue: ['demo'] } });
+  block();
+  assert.equal((await read()).state, 'ready');
+  change({ whitelist: { newValue: [] } });
+  assert.equal((await read()).state, 'ready');
+  assert.equal(requests, 1);
+  t.mock.timers.tick(61_000);
+  await read();
+  assert.equal(requests, 2);
+});
+
+const workerUrl = 'https://static.twitchcdn.net/assets/amazon-ivs-wasmworker.min-abc.js';
+const twitchBootstrap = `importScripts("${workerUrl}");`;
+
+describe('Twitch worker targeting and compatibility', () => {
+  it('identifies Twitch/IVS player worker URLs and skips unrelated workers', () => {
+    assert.equal(
+      isTwitchPlayerWorkerUrl(
+        'https://static.twitchcdn.net/assets/amazon-ivs-wasmworker.min-2c9a8d.js',
+      ),
+      true,
+    );
+    assert.equal(
+      isTwitchPlayerWorkerUrl('https://player.live-video.net/1.28.0/amazon-ivs-worker.js'),
+      true,
+    );
+    for (const url of [
+      'https://cdn.example.com/assets/amazon-ivs-wasmworker.js',
+      'https://static.twitchcdn.net.example.com/assets/amazon-ivs-worker.js',
+      'https://static.twitchcdn.net/assets/sentry-worker.js',
+      'chrome-extension://abcdef/amazon-ivs-worker.js',
+    ]) {
+      assert.equal(isTwitchPlayerWorkerUrl(url), false);
+      assert.equal(isTwitchPlayerWorkerSource(`importScripts("${url}");`), false);
+      assert.equal(isTwitchPlayerWorkerSource(`const url = "${url}"; importScripts(url);`), false);
+    }
+  });
+
+  it('targets Twitch player blobs while ignoring module and third-party workers', () => {
+    assert.equal(isTwitchPlayerWorkerSource(twitchBootstrap), true);
+    assert.equal(isTwitchPlayerWorkerSource('self.onmessage = () => startWasmWorker();'), true);
+    assert.deepEqual(
+      classifyWorkerTarget('blob:https://www.twitch.tv/1', undefined, twitchBootstrap),
+      {
+        action: 'patch-blob',
+        sourceText: twitchBootstrap,
+      },
+    );
+
+    assert.deepEqual(
+      classifyWorkerTarget('blob:https://www.twitch.tv/2', { type: 'module' }, twitchBootstrap),
+      { action: 'ignore' },
+    );
+
+    const emoteWorker =
+      'self.onmessage = ({ data }) => { postMessage({ decoded: data.emoteId }); };';
+    assert.deepEqual(classifyWorkerTarget('blob:https://www.twitch.tv/3', undefined, emoteWorker), {
+      action: 'ignore',
+    });
+
+    assert.deepEqual(classifyWorkerTarget(workerUrl), {
+      action: 'patch-url',
+      scriptUrl: workerUrl,
+    });
+  });
+
+  it('supports outer third-party worker wrappers and guards against double-injecting ours', () => {
+    const wrapper = [
+      'const origFetch = self.fetch;',
+      'self.fetch = (...args) => origFetch(...args);',
+      'importScripts("blob:https://www.twitch.tv/inner");',
+    ].join('\n');
+    const outer = 'blob:https://www.twitch.tv/outer';
+    const wrapped = (inner: string) =>
+      classifyWorkerTarget(outer, undefined, wrapper, undefined, inner);
+    const alreadyOurs = `const g=Symbol.for("${WORKER_SENTINEL}");\n${twitchBootstrap}`;
+
+    assert.deepEqual(wrapped(twitchBootstrap), { action: 'patch-blob', sourceText: wrapper });
+    assert.deepEqual(wrapped(alreadyOurs), { action: 'ignore' });
+    assert.deepEqual(
+      classifyWorkerTarget('blob:https://www.twitch.tv/own', undefined, alreadyOurs),
+      { action: 'ignore' },
+    );
+  });
+});

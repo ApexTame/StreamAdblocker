@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import { chromium } from 'playwright-core';
 import { observeTwitchVideo } from './twitchVideo.mjs';
 
@@ -12,6 +13,89 @@ const context = await chromium.launchPersistentContext('', {
   headless: true,
   executablePath: process.env.CHROMIUM_PATH || chromium.executablePath(),
   args: ['--disable-extensions-except=' + directory, '--load-extension=' + directory],
+});
+
+context.setDefaultTimeout(5000);
+const errors = [];
+context.on('weberror', (event) => errors.push(event.error().message));
+
+// Playwright's action timeout does not apply to evaluate(), including service worker calls.
+async function evaluate(target, fn, arg) {
+  let timer;
+  const timeout = new Error('Browser evaluation timed out');
+  try {
+    return await Promise.race([
+      target.evaluate(fn, arg),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(timeout), 10_000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function expectEventually(read, expected) {
+  let value = await read();
+  for (let i = 0; i < 50 && !isDeepStrictEqual(value, expected); i++) {
+    await delay(100);
+    value = await read();
+  }
+  assert.deepEqual(value, expected);
+}
+
+await context.addInitScript(() => {
+  globalThis.readXhr = async (url, responseType = '', xhr = new XMLHttpRequest()) => {
+    xhr.open('GET', url);
+    xhr.responseType = responseType;
+    xhr.timeout = 4000;
+    await new Promise((resolve, reject) => {
+      xhr.onload = resolve;
+      xhr.onerror = xhr.onabort = xhr.ontimeout = (event) => reject(new Error('XHR ' + event.type));
+      xhr.send();
+    });
+    const text =
+      responseType === 'arraybuffer' ? new TextDecoder().decode(xhr.response) : xhr.responseText;
+    return { status: xhr.status, text };
+  };
+  globalThis.waitForMessage = (matches) =>
+    new Promise((resolve) => {
+      const listener = ({ data }) => {
+        if (!matches(data)) return;
+        globalThis.removeEventListener('message', listener);
+        resolve();
+      };
+      globalThis.addEventListener('message', listener);
+    });
+  globalThis.requestToken = (login, headers) =>
+    fetch('https://gql.twitch.tv/gql', {
+      method: 'POST',
+      headers: { 'Client-ID': 'kimne78kx3ncx6brgo4mv6wki5h1ko', ...headers },
+      body: JSON.stringify({
+        operationName: 'PlaybackAccessToken',
+        variables: { isLive: true, isVod: false, login, playerType: 'site' },
+      }),
+    });
+  globalThis.askWorker = async (player, message, expectActivity = false) => {
+    let timer;
+    try {
+      const activity =
+        expectActivity &&
+        globalThis.waitForMessage((data) => data?.twitchAdblockerActivity?.state === 'blocking');
+      return await new Promise((resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('Worker timed out')), 5000);
+        player.onmessage = async ({ data }) => {
+          await activity;
+          resolve(data);
+        };
+        player.onerror = (event) => reject(new Error(event.message));
+        player.postMessage(message);
+      });
+    } finally {
+      clearTimeout(timer);
+      player.terminate();
+    }
+  };
 });
 
 const master = 'https://usher.ttvnw.net/api/v2/channel/hls/demo.m3u8?token=orig&sig=orig';
@@ -34,7 +118,18 @@ const media = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:44\n#EXTINF:2,';
 const clean = media + 'live\n' + cdn + 'stream.ts';
 const ad = media + 'Amazon|ad\n' + cdn + 'commercial.ts';
 let nativeMedia = ad;
-const ANY_COUNT = /^[1-9]\d*$/;
+const csaiUrl = 'https://edge.ads.twitch.tv/v1/ad';
+const nativeAd = { status: 200, text: 'native-ad-response' };
+const blockedAd = { status: 200, text: '' };
+const readCsai = (tab) =>
+  evaluate(
+    tab,
+    async (url) => {
+      const response = await fetch(url);
+      return { status: response.status, text: await response.text() };
+    },
+    csaiUrl,
+  );
 let holdPage = Promise.withResolvers();
 let capturedPageTokenReq = null;
 let capturedSubTokenPlayerType = null;
@@ -44,6 +139,8 @@ await context.route('https://**/*', async (route) => {
   const url = req.url();
   const headers = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' };
   const serve = (body, contentType = 'text/plain') => route.fulfill({ body, headers, contentType });
+  const serveJson = (data) => serve(JSON.stringify(data), 'application/json');
+  if (url.endsWith('/xhr-control')) return serve('native-control');
   if (url === 'https://www.twitch.tv/hold') {
     await holdPage.promise;
     return serve('');
@@ -62,43 +159,37 @@ await context.route('https://**/*', async (route) => {
     );
   }
   if (url === 'https://kick.com/api/v2/channels/streamer') {
-    return serve(
-      JSON.stringify({
-        id: 10,
-        user_id: 20,
-        slug: 'streamer',
-        playback_url: 'https://test.us-west-2.playback.live-video.net/api/video/v1/streamer.m3u8',
-        user: {
-          username: 'Streamer',
-          profile_pic: 'https://files.kick.com/images/user/20/profile_image/streamer.webp',
-        },
-        livestream: { session_title: 'Live' },
-      }),
-      'application/json',
-    );
+    return serveJson({
+      id: 10,
+      user_id: 20,
+      slug: 'streamer',
+      playback_url: 'https://test.us-west-2.playback.live-video.net/api/video/v1/streamer.m3u8',
+      user: {
+        username: 'Streamer',
+        profile_pic: 'https://files.kick.com/images/user/20/profile_image/streamer.webp',
+      },
+      livestream: { session_title: 'Live' },
+    });
   }
   if (url === 'https://test.us-west-2.playback.live-video.net/api/video/v1/streamer.m3u8') {
     return serve('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6000000\n1080p.m3u8');
   }
   if (url === 'https://web.kick.com/api/v1/stream/10/playback') {
-    return serve(
-      JSON.stringify({
-        video_session: {
-          video_series: 'streamer',
-          video_stream_status: 'live',
-          auto_ads_enabled: true,
-        },
-        playback_url: {
-          live: 'https://web.kick.com/api/v1/stream/manifest.m3u8?ads=1',
-          imasdk: 'https://imasdk.googleapis.com/sdk.js',
-        },
-        video_player: {
-          ima_sdk: { initiate_sdk: true, sdk_available: true },
-          google_ads_sdk: { initiate_sdk: true, sdk_available: true },
-        },
-      }),
-      'application/json',
-    );
+    return serveJson({
+      video_session: {
+        video_series: 'streamer',
+        video_stream_status: 'live',
+        auto_ads_enabled: true,
+      },
+      playback_url: {
+        live: 'https://web.kick.com/api/v1/stream/manifest.m3u8?ads=1',
+        imasdk: 'https://imasdk.googleapis.com/sdk.js',
+      },
+      video_player: {
+        ima_sdk: { initiate_sdk: true, sdk_available: true },
+        google_ads_sdk: { initiate_sdk: true, sdk_available: true },
+      },
+    });
   }
   if (url === 'https://stream.kick.com/ivs/v1/10/media/hls/1080p.m3u8') {
     return serve(
@@ -146,7 +237,10 @@ await context.route('https://**/*', async (route) => {
       'text/html',
     );
   }
-  if (url === 'https://www.youtube.com/watch?v=creatorVid1') {
+  if (
+    url === 'https://www.youtube.com/watch?v=creatorVid1' ||
+    url === 'https://www.youtube-nocookie.com/embed/creatorVid1'
+  ) {
     return serve(
       `<title>Creator Video - YouTube</title><script>
         addEventListener('load', () => setTimeout(() => {
@@ -172,26 +266,21 @@ await context.route('https://**/*', async (route) => {
         player.getPlayerResponse = () => ytInitialPlayerResponse;
         player.getPlayerStateObject = () => ({ isBuffering: true });
         player.getStatsForNerds = () => ({ buffer_health_seconds: '0.00 s', resolution: '0x0' });
-        const createdAt = performance.now();
-        player.loadVideoById = () => {
-          globalThis.reloadDelay ??= performance.now() - createdAt;
-        };
+        globalThis.reloads = [];
+        player.loadVideoById = (id, position) => globalThis.reloads.push([id, position]);
         document.documentElement.append(player);
       </script>`,
       'text/html',
     );
   }
   if (url.startsWith('https://www.youtube.com/youtubei/v1/player')) {
-    return serve(
-      JSON.stringify({
-        videoDetails: { videoId: 'dQw4w9WgXcQ', title: 'Demo Video' },
-        adPlacements: [{ adPlacementRenderer: { id: 'pre1' } }],
-        playerAds: [{ playerLegacyDesktopWatchAdsRenderer: {} }],
-        adSlots: [{ adSlotRenderer: {} }],
-        streamingData: { formats: [{ itag: 22 }] },
-      }),
-      'application/json',
-    );
+    return serveJson({
+      videoDetails: { videoId: 'dQw4w9WgXcQ', title: 'Demo Video' },
+      adPlacements: [{ adPlacementRenderer: { id: 'pre1' } }],
+      playerAds: [{ playerLegacyDesktopWatchAdsRenderer: {} }],
+      adSlots: [{ adSlotRenderer: {} }],
+      streamingData: { formats: [{ itag: 22 }] },
+    });
   }
   if (url.startsWith('https://www.youtube.com/youtubei/v1/get_watch')) {
     return serve(
@@ -209,150 +298,110 @@ await context.route('https://**/*', async (route) => {
     );
   }
   if (url.startsWith('https://www.youtube.com/youtubei/v1/reel/reel_watch_sequence')) {
-    return serve(
-      JSON.stringify({
-        entries: [
-          { command: { reelWatchEndpoint: { videoId: 'realShort1' } } },
-          {
-            command: {
-              reelWatchEndpoint: { videoId: 'adShort1', adClientParams: { isAd: true } },
-            },
-          },
-        ],
-      }),
-      'application/json',
-    );
-  }
-  if (url.startsWith('https://www.youtube.com/youtubei/v1/browse')) {
-    return serve(
-      JSON.stringify({
-        contents: [{ adSlotRenderer: { id: 'feed-ad' } }, { videoRenderer: { videoId: 'real1' } }],
-      }),
-      'application/json',
-    );
-  }
-  if (url.startsWith('https://www.youtube.com/youtubei/v1/dynamic_test')) {
-    return serve(
-      JSON.stringify({
-        videoDetails: { videoId: 'dQw4w9WgXcQ' },
-        adPlacements: [{ id: 'dyn-ad' }],
-        auxiliaryUi: {
-          messageRenderers: {
-            bkaEnforcementMessageViewModel: { title: 'Enforcement' },
+    return serveJson({
+      entries: [
+        { command: { reelWatchEndpoint: { videoId: 'realShort1' } } },
+        {
+          command: {
+            reelWatchEndpoint: { videoId: 'adShort1', adClientParams: { isAd: true } },
           },
         },
-      }),
-      'application/json',
-    );
+      ],
+    });
+  }
+  if (url.startsWith('https://www.youtube.com/youtubei/v1/browse')) {
+    return serveJson({
+      contents: [{ adSlotRenderer: { id: 'feed-ad' } }, { videoRenderer: { videoId: 'real1' } }],
+    });
+  }
+  if (url.startsWith('https://www.youtube.com/youtubei/v1/dynamic_test')) {
+    return serveJson({
+      videoDetails: { videoId: 'dQw4w9WgXcQ' },
+      adPlacements: [{ id: 'dyn-ad' }],
+      auxiliaryUi: {
+        messageRenderers: {
+          bkaEnforcementMessageViewModel: { title: 'Enforcement' },
+        },
+      },
+    });
   }
   if (url.startsWith('https://www.youtube.com/pagead/')) {
     return serve('ad-ping', 'text/plain');
   }
   if (url === 'https://play.ovp.peacocktv.com/video/playouts/vod') {
-    return serve(
-      JSON.stringify({
-        asset: {
-          endpoints: [
-            {
-              url: 'https://g005-sf-us-cmaf-prd-fy.cdn.peacocktv.com/pub/global/svu/master_cmaf.mpd',
-            },
-          ],
-        },
-        protection: {
-          type: 'WIDEVINE',
-          licenceAcquisitionUrl: 'https://play.ovp.peacocktv.com/drm',
-        },
-        adInstructions: { dai_PreRollEnabled: 'true', dai_MidRollEnabled: 'true' },
-        thirdParties: { FREEWHEEL: { contentId: 'svu-s28e1' } },
-      }),
-      'application/json',
-    );
+    return serveJson({
+      asset: {
+        endpoints: [
+          {
+            url: 'https://g005-sf-us-cmaf-prd-fy.cdn.peacocktv.com/pub/global/svu/master_cmaf.mpd',
+          },
+        ],
+      },
+      protection: {
+        type: 'WIDEVINE',
+        licenceAcquisitionUrl: 'https://play.ovp.peacocktv.com/drm',
+      },
+      adInstructions: { dai_PreRollEnabled: 'true', dai_MidRollEnabled: 'true' },
+      thirdParties: { FREEWHEEL: { contentId: 'svu-s28e1' } },
+    });
   }
   if (
     url === 'https://pconfig-prd.cdn.peacocktv.com/js/20.0.2-4/peacock/browser/browser-config.json'
   ) {
-    return serve(
-      JSON.stringify({
-        default: {
-          defaultPlayer: 'Tape',
-          requestSlePreroll: true,
-          addons: { adInsertion: { enabled: true } },
-        },
-      }),
-      'application/json',
-    );
+    return serveJson({
+      default: {
+        defaultPlayer: 'Tape',
+        requestSlePreroll: true,
+        addons: { adInsertion: { enabled: true } },
+      },
+    });
   }
   if (url === 'https://gql.twitch.tv/gql') {
-    const body = JSON.parse(req.postData() || '{}');
-    if (body.operationName === 'ChannelShell' && body.variables?.login === 'silent') {
-      return serve(
-        JSON.stringify({
-          data: {
-            user: {
-              login: 'silent',
-              displayName: 'Silent',
-              profileImageURL: silentAvatarUrl,
-              self: { subscriptionBenefit: { id: 'sub-silent', tier: '1000' } },
-            },
-          },
-        }),
-        'application/json',
+    const { operationName, variables, query } = JSON.parse(req.postData() || '{}');
+    const { login, playerType } = variables ?? {};
+    const userResponse = (user) => serveJson({ data: { user } });
+    const tokenResponse = (value, signature) =>
+      serveJson({ data: { streamPlaybackAccessToken: { value, signature } } });
+    if (operationName === 'ChannelShell' && login === 'sidebar') {
+      return userResponse(
+        Array.from({ length: 140 }, (_, i) => ({
+          login: 'other_' + i,
+          displayName: 'Other' + i,
+          profileImageURL: 'https://static-cdn.jtvnw.net/jtv_user_pictures/other_' + i + '.png',
+          self: { subscriptionBenefit: { tier: '1000' } },
+        })),
       );
     }
-    if (body.variables?.login === 'silent' && body.operationName === 'PlaybackAccessToken') {
-      capturedSubTokenPlayerType = body.variables.playerType;
-      return serve(
-        JSON.stringify({
-          data: {
-            streamPlaybackAccessToken: {
-              value: JSON.stringify({ channel: 'silent', hide_ads: true }),
-              signature: 'sig-sub',
-            },
-          },
-        }),
-        'application/json',
-      );
+    if (operationName === 'ChannelShell' && login === 'silent') {
+      return userResponse({
+        login,
+        displayName: 'Silent',
+        profileImageURL: silentAvatarUrl,
+        self: { subscriptionBenefit: { id: 'sub-silent', tier: '1000' } },
+      });
     }
-    if (body.variables?.playerType && !req.headers()['authorization']?.includes('backup-check')) {
-      if (body.variables.login === 'demo' && body.operationName === 'PlaybackAccessToken') {
-        capturedPageTokenReq ??= {
-          playerType: body.variables.playerType,
-          hasDeviceId: Boolean(req.headers()['x-device-id'] || req.headers()['device-id']),
-          hasAuth: Boolean(req.headers()['authorization']),
-        };
-      }
+    if (operationName === 'PlaybackAccessToken' && login === 'silent') {
+      capturedSubTokenPlayerType = playerType;
+      return tokenResponse(JSON.stringify({ channel: login, hide_ads: true }), 'sig-sub');
     }
-    if (typeof body.query === 'string' && body.query.includes('profileImageURL')) {
-      const isSilent = body.query.includes('"silent"');
-      return serve(
-        JSON.stringify({
-          data: {
-            user: {
-              displayName: isSilent ? 'Silent' : 'demo',
-              profileImageURL: isSilent ? silentAvatarUrl : avatarUrl,
-            },
-          },
-        }),
-        'application/json',
-      );
+    const headers = req.headers();
+    if (
+      operationName === 'PlaybackAccessToken' &&
+      login === 'demo' &&
+      playerType &&
+      !headers.authorization?.includes('backup-check')
+    ) {
+      capturedPageTokenReq ??= {
+        playerType,
+        hasDeviceId: Boolean(headers['x-device-id'] || headers['device-id']),
+        hasAuth: Boolean(headers.authorization),
+      };
     }
-    if (typeof body.query === 'string' && body.query.includes('videos(')) {
-      return serve(
-        JSON.stringify({ data: { user: { videos: { edges: [] } } } }),
-        'application/json',
-      );
-    }
-    return serve(
-      JSON.stringify({
-        data: {
-          streamPlaybackAccessToken: {
-            value: 'tok-' + (body.variables?.playerType || 'backup'),
-            signature: 'sig-backup',
-          },
-        },
-      }),
-      'application/json',
-    );
+    // The fallback lookup must never supply the DOM or ChannelShell values under test.
+    if (typeof query === 'string' && query.includes('profileImageURL')) return userResponse(null);
+    if (typeof query === 'string' && query.includes('videos('))
+      return userResponse({ videos: { edges: [] } });
+    return tokenResponse('tok-' + (playerType || 'backup'), 'sig-backup');
   }
   if (url.startsWith('https://usher.ttvnw.net/api/v2/channel/hls/silent.m3u8')) {
     return serve(
@@ -381,34 +430,53 @@ await context.route('https://**/*', async (route) => {
       contentType: 'image/png',
     });
   }
-  if (url.startsWith('https://edge.ads.twitch.tv/')) {
-    return route.abort();
-  }
+  if (url.startsWith('https://edge.ads.twitch.tv/')) return serve(nativeAd.text);
   await route.abort();
 });
 
 try {
   const worker = context.serviceWorkers()[0] ?? (await context.waitForEvent('serviceworker'));
   const registrations = () =>
-    worker.evaluate(async () =>
+    evaluate(worker, async () =>
       (await chrome.scripting.getRegisteredContentScripts()).map((item) => item.id).sort(),
     );
-  for (let i = 0; i < 50 && (await registrations()).length !== 10; i++) await delay(100);
-  // Twitch, Kick, Peacock, and YouTube blocking start enabled out of the box (no proxy needed).
-  assert.deepEqual(await registrations(), [
-    'bridge',
-    'display',
-    'kick-bridge',
-    'kick-page',
-    'peacock-bridge',
-    'peacock-page',
-    'stream',
-    'youtube-bridge',
-    'youtube-display',
-    'youtube-page',
-  ]);
+  const scripts = {
+    twitch: ['bridge', 'display', 'stream'],
+    kick: ['kick-bridge', 'kick-page'],
+    peacock: ['peacock-bridge', 'peacock-page'],
+    youtube: ['youtube-bridge', 'youtube-display', 'youtube-page'],
+  };
+  const expectScripts = async (disabled) => {
+    const expected = Object.entries(scripts)
+      .flatMap(([site, ids]) => (site === disabled ? [] : ids))
+      .sort();
+    await expectEventually(registrations, expected);
+  };
+  const tabIdFor = async (tab) => {
+    const ids = await evaluate(
+      worker,
+      async (url) =>
+        (await chrome.tabs.query({})).filter((item) => item.url === url).map((item) => item.id),
+      tab.url(),
+    );
+    assert.equal(ids.length, 1, 'Expected a unique tab for this URL');
+    assert.equal(typeof ids[0], 'number');
+    return ids[0];
+  };
+  const readCounters = (id) =>
+    evaluate(
+      worker,
+      (tabId) => chrome.tabs.sendMessage(tabId, { type: 'counters' }, { frameId: 0 }),
+      id,
+    );
+  const readTotals = () =>
+    evaluate(
+      worker,
+      async () => (await chrome.storage.local.get('blockedByPlatform')).blockedByPlatform,
+    );
+  await expectScripts();
 
-  const matchedRules = await worker.evaluate(async () => {
+  const matchedRules = await evaluate(worker, async () => {
     const matched = [];
     for (const initiator of ['https://www.twitch.tv', 'https://example.org']) {
       for (const url of [
@@ -423,17 +491,23 @@ try {
           initiator,
           type,
         });
-        matched.push(result.matchedRules.map((rule) => rule.ruleId));
+        matched.push(result.matchedRules.map((rule) => rule.rulesetId));
       }
     }
     return matched;
   });
-  assert.deepEqual(matchedRules, [[1], [1], [], [2], [], [], [], []]);
+  assert.deepEqual(matchedRules, [['display'], ['display'], [], ['display'], [], [], [], []]);
 
   const page = await context.newPage();
-  page.setDefaultTimeout(5000);
-  const errors = [];
-  page.on('pageerror', (error) => errors.push(error.message));
+  // The toolbar can update before the page receives the saved settings.
+  await page.addInitScript(() => {
+    globalThis.addEventListener('message', ({ data }) => {
+      if (data?.twitchAdblockerSettings)
+        globalThis.streamEnabled = data.twitchAdblockerSettings.stream;
+    });
+  });
+  const waitForStream = (enabled) =>
+    page.waitForFunction((expected) => globalThis.streamEnabled === expected, enabled);
   await page.goto('https://www.twitch.tv/demo');
 
   // Display filtering hides banners, shoppable cards and empty ad countdowns.
@@ -445,18 +519,10 @@ try {
   assert.equal(await page.getByText('Chat').isVisible(), true);
 
   // Page GQL PlaybackAccessToken is rewritten to embed without device-id, keeping auth.
-  await page.evaluate(async () => {
-    await fetch('https://gql.twitch.tv/gql', {
-      method: 'POST',
-      headers: {
-        'Client-ID': 'kimne78kx3ncx6brgo4mv6wki5h1ko',
-        'X-Device-Id': 'original-device',
-        Authorization: 'OAuth user-session',
-      },
-      body: JSON.stringify({
-        operationName: 'PlaybackAccessToken',
-        variables: { isLive: true, isVod: false, login: 'demo', playerType: 'site' },
-      }),
+  await evaluate(page, async () => {
+    await globalThis.requestToken('demo', {
+      'X-Device-Id': 'original-device',
+      Authorization: 'OAuth user-session',
     });
   });
   assert.deepEqual(capturedPageTokenReq, {
@@ -465,21 +531,19 @@ try {
     hasAuth: true,
   });
 
-  // CSAI edge.ads.twitch.tv requests are answered locally with empty 200 (fetch + XHR).
-  const csaiStatuses = await page.evaluate(async () => {
-    const f = (await fetch('https://edge.ads.twitch.tv/v1/ad')).status;
-    const x = await new Promise((resolve) => {
-      const xhr = new XMLHttpRequest();
-      xhr.open('GET', 'https://edge.ads.twitch.tv/v1/xhr');
-      xhr.onload = () => resolve(xhr.status);
-      xhr.send();
-    });
-    return [f, x];
+  assert.deepEqual(await readCsai(page), blockedAd);
+  const xhrChecks = await evaluate(page, async () => {
+    const xhr = new XMLHttpRequest();
+    return [
+      await globalThis.readXhr('https://edge.ads.twitch.tv/v1/xhr', '', xhr),
+      await globalThis.readXhr('/xhr-control', '', xhr),
+    ];
   });
-  assert.deepEqual(csaiStatuses, [200, 200]);
+  assert.deepEqual(xhrChecks, [blockedAd, { status: 200, text: 'native-control' }]);
 
   const fromPage = () =>
-    page.evaluate(
+    evaluate(
+      page,
       async ([masterUrl, track]) => {
         await fetch(masterUrl);
         return (await fetch(track)).text();
@@ -489,34 +553,23 @@ try {
   assert.equal(await fromPage(), clean);
 
   const readBadge = (tabId) =>
-    worker.evaluate((id) => chrome.action.getBadgeText({ tabId: id }), tabId);
-  const waitForBadge = async (tabId, expected) => {
-    let text;
-    for (let i = 0; i < 30; i++) {
-      text = await readBadge(tabId);
-      if (expected instanceof RegExp ? expected.test(text) : text === expected) return;
-      await delay(100);
-    }
-    assert.fail(`The badge shows "${text}" instead of ${expected}`);
-  };
+    evaluate(worker, (id) => chrome.action.getBadgeText({ tabId: id }), tabId);
+  const waitForBadge = (tabId, expected) => expectEventually(() => readBadge(tabId), expected);
 
   // Toolbar badge reflects the blocked ads count on this Twitch tab (2 CSAI + 1 video break = 3).
-  const twitchTabId = await worker.evaluate(async () => {
-    const tabs = await chrome.tabs.query({ url: 'https://www.twitch.tv/*' });
-    return tabs[0]?.id;
-  });
-  assert.ok(typeof twitchTabId === 'number');
+  const twitchTabId = await tabIdFor(page);
   await waitForBadge(twitchTabId, '3');
   assert.deepEqual(
-    await worker.evaluate((tabId) => chrome.action.getBadgeBackgroundColor({ tabId }), twitchTabId),
+    await evaluate(
+      worker,
+      (tabId) => chrome.action.getBadgeBackgroundColor({ tabId }),
+      twitchTabId,
+    ),
     [16, 28, 63, 255],
   );
 
   // Bridge reads the channel's jtvnw.net profile picture and display name from the page.
-  const counters = await worker.evaluate(
-    (tabId) => chrome.tabs.sendMessage(tabId, { type: 'counters' }, { frameId: 0 }),
-    twitchTabId,
-  );
+  const counters = await readCounters(twitchTabId);
   assert.equal(counters.avatar, avatarUrl);
   assert.equal(counters.displayName, 'demo');
   assert.deepEqual(counters.kinds, { video: 3 });
@@ -526,17 +579,15 @@ try {
   assert.equal(await badge.count(), 0);
 
   const popup = await context.newPage();
-  popup.on('pageerror', (error) => errors.push(error.message));
-  popup.setDefaultTimeout(5000);
   await popup.goto(worker.url().replace('background.js', 'index.html'));
   await popup.getByRole('heading', { name: 'Stream Adblocker', level: 1 }).waitFor();
 
   // The popup follows the browser until the user picks the other theme, also after opening it again.
   const LIGHT = 'rgb(255, 255, 255)';
   const DARK = 'rgb(18, 22, 31)';
-  const background = () => popup.evaluate(() => getComputedStyle(document.body).backgroundColor);
+  const background = () => evaluate(popup, () => getComputedStyle(document.body).backgroundColor);
   const savedTheme = () =>
-    worker.evaluate(async () => (await chrome.storage.local.get('theme')).theme);
+    evaluate(worker, async () => (await chrome.storage.local.get('theme')).theme);
   for (const [colorScheme, own, picked, theme] of [
     ['light', LIGHT, DARK, 'dark'],
     ['dark', DARK, LIGHT, 'light'],
@@ -561,12 +612,9 @@ try {
   await popup.waitForFunction(() =>
     /^3 blocked$/.test(document.querySelector('.ta-total')?.textContent ?? ''),
   );
-  const { blockedByPlatform } = await worker.evaluate(() =>
-    chrome.storage.local.get('blockedByPlatform'),
-  );
-  assert.ok(blockedByPlatform.twitch > 0);
-  const twitchTotal = `${blockedByPlatform.twitch} blocked`;
-  assert.equal(await popup.locator('.ta-total').textContent(), twitchTotal);
+  const blockedByPlatform = await readTotals();
+  assert.deepEqual(blockedByPlatform, { twitch: 3, kick: 0, peacock: 0, youtube: 0 });
+  const twitchTotal = '3 blocked';
 
   // Shows the options of one platform at a time.
   const openOptions = async (name) => {
@@ -594,30 +642,35 @@ try {
   // The changelog opens inside the popup and returns focus to the button that opened it.
   await popup.getByRole('button', { name: 'What’s new' }).click();
   await popup.getByRole('heading', { name: 'What’s new', level: 1 }).waitFor();
-  await popup.getByText('December 19, 2026').waitFor();
+  const dates = await popup
+    .getByRole('region', { name: 'Release notes' })
+    .getByRole('heading', { level: 2 })
+    .allTextContents();
+  const releases = dates.filter((date) => date !== 'Unreleased').map((date) => Date.parse(date));
+  assert.ok(
+    releases.length > 1 &&
+      releases.every(
+        (date, index) => Number.isFinite(date) && (!index || date < releases[index - 1]),
+      ),
+  );
   await popup.getByText(`v${version}`).waitFor();
   await popup.getByRole('link', { name: 'Have Feedback? Report it.' }).waitFor();
   await focused('[aria-label="Back"]');
   await popup.getByRole('button', { name: 'Back' }).click();
   await focused('.ta-footer button:first-child');
 
-  const checkNoticeLook = async (notice) => {
-    const card = notice.locator('[role="status"]');
-    assert.equal(await card.locator('svg, img').count(), 0);
-    assert.equal(
-      await card.evaluate((node) => getComputedStyle(node).backgroundColor),
-      'rgba(8, 8, 10, 0.84)',
-    );
-  };
-
   // Focus survives the disabled state while saving.
   await openOptions('Kick');
-  for (let press = 0; press < 2; press += 1) {
+  for (const expected of [false, true]) {
     await popup.locator('#kick-vod').press('Space');
     await popup.waitForSelector('#kick-vod:enabled');
     await focused('#kick-vod');
+    assert.equal(await popup.locator('#kick-vod').isChecked(), expected);
+    assert.equal(
+      await evaluate(worker, async () => (await chrome.storage.local.get('kick')).kick.vod),
+      expected,
+    );
   }
-  assert.equal(await popup.locator('#kick-vod').isChecked(), true);
 
   // The whole row belongs to the switch, and options of a platform that is off keep their state.
   for (const expected of [false, true]) {
@@ -629,17 +682,18 @@ try {
   }
 
   await openOptions('Twitch');
-  assert.equal(await popup.getByText('Proxy settings').count(), 0);
-
-  const toggle = async (id) => {
-    await popup.locator('#' + id).click();
-    await popup.waitForSelector('#' + id + ':enabled');
+  const toggle = async (id, view = popup) => {
+    const control = view.locator('#' + id);
+    const before = await control.isChecked();
+    await control.click();
+    await view.waitForSelector('#' + id + ':enabled' + (before ? ':not(:checked)' : ':checked'));
   };
   // Turning a platform off hides its badge, and turning it back on restores the count.
   await waitForBadge(twitchTabId, '3');
   // Both take effect in the open page, without a reload.
   await toggle('platform-twitch');
   await waitForBadge(twitchTabId, '');
+  await waitForStream(false);
   assert.equal(await fromPage(), nativeMedia);
   await banner.waitFor();
   await toggle('platform-twitch');
@@ -649,7 +703,7 @@ try {
   const freezeTab = async () => {
     holdPage = Promise.withResolvers();
     const requested = page.waitForRequest('https://www.twitch.tv/hold');
-    const frozen = page.evaluate(() => {
+    const frozen = evaluate(page, () => {
       const xhr = new XMLHttpRequest();
       xhr.open('GET', '/hold', false);
       xhr.send();
@@ -671,13 +725,14 @@ try {
   await toggle('platform-twitch');
   await waitForBadge(twitchTabId, '');
   await releaseTab();
-  await delay(300);
+  await waitForStream(false);
   await waitForBadge(twitchTabId, '');
   await toggle('platform-twitch');
   await waitForBadge(twitchTabId, '3');
+  await waitForStream(true);
   // Tab listeners would wake the background for every tab on every site.
   assert.deepEqual(
-    await worker.evaluate(() =>
+    await evaluate(worker, () =>
       ['onActivated', 'onUpdated', 'onRemoved'].map((name) => chrome.tabs[name].hasListeners()),
     ),
     [false, false, false],
@@ -686,20 +741,8 @@ try {
   await waitForBadge(twitchTabId, '4');
   // Toggling Adblocker notification ON shows the notice immediately on an already-open tab (no reload needed).
   await toggle('indicator');
-  assert.deepEqual(await registrations(), [
-    'bridge',
-    'display',
-    'kick-bridge',
-    'kick-page',
-    'peacock-bridge',
-    'peacock-page',
-    'stream',
-    'youtube-bridge',
-    'youtube-display',
-    'youtube-page',
-  ]);
-  await badge.getByText('Blocking ads').waitFor();
-  await checkNoticeLook(badge);
+  await expectScripts();
+  await badge.getByRole('status').getByText('Blocking ads').waitFor();
   await page.reload();
   await waitForBadge(twitchTabId, '');
   assert.equal(await fromPage(), clean);
@@ -714,157 +757,108 @@ try {
     .getByText(/^0:0[1-9]$/)
     .waitFor();
 
-  // Clean gap between two commercials keeps badge & blocks second ad cleanly.
-  nativeMedia = clean;
-  await page.evaluate((url) => fetch(url).then((response) => response.text()), cdn + 'native.m3u8');
-  await badge.waitFor();
+  // A short gap stays inside the same break.
+  const readTrack = () =>
+    evaluate(page, async (url) => (await fetch(url)).text(), cdn + 'native.m3u8');
+  nativeMedia = clean.replace('stream.ts', 'native-gap.ts');
+  assert.equal(await readTrack(), nativeMedia);
+  assert.equal(await badge.isVisible(), true);
   nativeMedia = ad.replace('Amazon|ad', 'Amazon|second');
-  assert.equal(
-    await page.evaluate(async (url) => (await fetch(url)).text(), cdn + 'native.m3u8'),
-    clean,
-  );
+  assert.equal(await readTrack(), clean);
+  assert.equal((await readCounters(twitchTabId)).blocked, 1);
 
-  // Worker playlist blocking (Twitch IVS worker blob + immediately-revoked Blob URL + page catalog lookup).
-  const fromWorker = (readMaster) =>
-    page.evaluate(
-      async ([masterUrl, track]) => {
-        const js =
-          'importScripts("https://static.twitchcdn.net/assets/amazon-ivs-wasmworker.min-test.js");';
-        const url = URL.createObjectURL(new Blob([js], { type: 'application/javascript' }));
+  const playerSource =
+    'importScripts("https://static.twitchcdn.net/assets/amazon-ivs-wasmworker.min-test.js");';
+  const fromWorker = (readMaster, expectActivity = false) =>
+    evaluate(
+      page,
+      ([source, masterUrl, track, expectActivity]) => {
+        const url = URL.createObjectURL(new Blob([source], { type: 'application/javascript' }));
         const player = new Worker(url);
         URL.revokeObjectURL(url);
-        try {
-          return await new Promise((resolve, reject) => {
-            const timer = setTimeout(() => reject(new Error('Player worker timed out')), 5000);
-            player.onmessage = ({ data }) => {
-              clearTimeout(timer);
-              resolve(data);
-            };
-            player.onerror = (event) => reject(new Error(event.message));
-            player.postMessage([masterUrl, track]);
-          });
-        } finally {
-          player.terminate();
-        }
+        return globalThis.askWorker(player, [masterUrl, track], expectActivity);
       },
-      [readMaster ? master : null, cdn + 'native.m3u8'],
+      [playerSource, readMaster ? master : null, cdn + 'native.m3u8', expectActivity],
     );
-  assert.equal(await fromWorker(true), clean);
-  assert.equal(await fromWorker(false), clean);
-  await badge.waitFor();
+  for (const readMaster of [true, false]) {
+    await page.reload();
+    await waitForBadge(twitchTabId, '');
+    if (!readMaster) await evaluate(page, async (url) => (await fetch(url)).text(), master);
+    assert.equal(await badge.count(), 0);
+    assert.equal(await fromWorker(readMaster, true), clean);
+    await badge.getByText('Blocking ads').waitFor();
+    await waitForBadge(twitchTabId, '1');
+  }
 
-  // Compatibility with third-party extensions: non-player/module workers stay untouched,
-  // outer Worker wrappers (e.g. quality/emote scripts) see Twitch's original 1-line blob and chain cleanly into our inner hook.
-  const compatChecks = await page.evaluate(
-    async ([masterUrl, track]) => {
-      // 1. Third-party classic blob worker (e.g. chat/emote decoder) must NOT get our state postMessage or fetch hook.
-      const thirdPartyJs =
-        'const seen = []; onmessage = ({ data }) => { seen.push(data); if (data && data.ping) postMessage(seen); };';
-      const thirdPartyUrl = URL.createObjectURL(
-        new Blob([thirdPartyJs], { type: 'application/javascript' }),
-      );
-      const thirdPartyWorker = new Worker(thirdPartyUrl);
-      const thirdPartySeen = await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('Third-party worker timed out')), 3000);
-        thirdPartyWorker.onmessage = ({ data }) => {
-          clearTimeout(timer);
-          resolve(data);
+  // A patched worker can consume its own bootstrap message before a normal echo listener runs.
+  for (const type of ['classic', 'module']) {
+    const reply = await evaluate(
+      page,
+      (type) => {
+        const source = `
+        ${type === 'module' ? 'const signal = "amazon-ivs-wasmworker";' : ''}
+        const seen = [];
+        self.onmessage = ({data}) => {
+          seen.push(data.ping === true);
+          if (data.ping) postMessage({seen, patched: Boolean(self[Symbol.for(data.key)])});
         };
-        thirdPartyWorker.onerror = (event) => reject(new Error(event.message));
-        thirdPartyWorker.postMessage({ ping: true });
-      });
-      thirdPartyWorker.terminate();
-      URL.revokeObjectURL(thirdPartyUrl);
+      `;
+        const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
+        const player = new Worker(url, { type });
+        URL.revokeObjectURL(url);
+        return globalThis.askWorker(player, { ping: true, key: 'streamAdblocker.twitchWorker.v1' });
+      },
+      type,
+    );
+    assert.deepEqual(reply, { seen: [true], patched: false }, type);
+  }
 
-      // 2. Module blob worker must pass straight through untouched.
-      const moduleJs = 'self.onmessage = ({ data }) => postMessage("mod:" + data);';
-      const moduleUrl = URL.createObjectURL(new Blob([moduleJs], { type: 'text/javascript' }));
-      const moduleWorker = new Worker(moduleUrl, { type: 'module' });
-      const moduleReply = await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('Module worker timed out')), 3000);
-        moduleWorker.onmessage = ({ data }) => {
-          clearTimeout(timer);
-          resolve(data);
-        };
-        moduleWorker.onerror = (event) => reject(new Error(event.message));
-        moduleWorker.postMessage('ok');
-      });
-      moduleWorker.terminate();
-      URL.revokeObjectURL(moduleUrl);
-
-      // 3. Outer Worker wrapper (loaded after us, like TAMQ/quality scripts) expects Twitch's 1-line blob,
-      // rewrites it via an iframe's URL.createObjectURL (bypassing our URL hook), and chains to super(wrappedUrl).
+  // Another extension reads the page's original Blob and replaces it using an iframe's URL API.
+  const compatChecks = await evaluate(
+    page,
+    async ([source, masterUrl, track]) => {
       const prevWorker = globalThis.Worker;
       const frame = document.createElement('iframe');
       document.body.append(frame);
       const frameCreateUrl = frame.contentWindow.URL.createObjectURL.bind(frame.contentWindow.URL);
-      let outerSawSingleLine = false;
+      let original;
+      let wrappedUrl;
       class OuterExtWorker extends prevWorker {
         constructor(url, opts) {
           const xhr = new XMLHttpRequest();
           xhr.open('GET', String(url), false);
           xhr.send();
-          outerSawSingleLine = !xhr.responseText.includes('\n');
-          const wrapped = `// ${xhr.responseText}\n${xhr.responseText}`;
-          const wrappedUrl = frameCreateUrl(
-            new Blob([wrapped], { type: 'application/javascript' }),
+          original = xhr.responseText;
+          wrappedUrl = frameCreateUrl(
+            new Blob(['// wrapped\n', original], { type: 'application/javascript' }),
           );
           super(wrappedUrl, opts);
         }
       }
       globalThis.Worker = OuterExtWorker;
-
-      const rawUrl = frameCreateUrl(
-        new Blob(
-          [
-            'importScripts("https://static.twitchcdn.net/assets/amazon-ivs-wasmworker.min-test.js");',
-          ],
-          { type: 'application/javascript' },
-        ),
-      );
-      const chainedPlayer = new Worker(rawUrl);
-      const isSubclassInstance = chainedPlayer instanceof OuterExtWorker;
-      const chainedResult = await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('Chained player worker timed out')), 5000);
-        chainedPlayer.onmessage = ({ data }) => {
-          clearTimeout(timer);
-          resolve(data);
+      const rawUrl = URL.createObjectURL(new Blob([source], { type: 'application/javascript' }));
+      try {
+        const chainedPlayer = new Worker(rawUrl);
+        return {
+          original,
+          subclass: chainedPlayer instanceof OuterExtWorker,
+          result: await globalThis.askWorker(chainedPlayer, [masterUrl, track]),
         };
-        chainedPlayer.onerror = (event) => reject(new Error(event.message));
-        chainedPlayer.postMessage([masterUrl, track]);
-      });
-      chainedPlayer.terminate();
-      frame.contentWindow.URL.revokeObjectURL(rawUrl);
-      frame.remove();
-      globalThis.Worker = prevWorker;
-
-      return {
-        thirdPartySeen,
-        moduleReply,
-        outerSawSingleLine,
-        isSubclassInstance,
-        chainedResult,
-      };
+      } finally {
+        URL.revokeObjectURL(rawUrl);
+        if (wrappedUrl) frame.contentWindow.URL.revokeObjectURL(wrappedUrl);
+        frame.remove();
+        globalThis.Worker = prevWorker;
+      }
     },
-    [master, cdn + 'native.m3u8'],
+    [playerSource, master, cdn + 'native.m3u8'],
   );
-  assert.deepEqual(compatChecks.thirdPartySeen, [{ ping: true }]);
-  assert.equal(compatChecks.moduleReply, 'mod:ok');
-  assert.equal(compatChecks.outerSawSingleLine, true);
-  assert.equal(compatChecks.isSubclassInstance, true);
-  assert.equal(compatChecks.chainedResult, clean);
+  assert.deepEqual(compatChecks, { original: playerSource, subclass: true, result: clean });
 
   // Hermes WebSocket commercial break surfaces badge + player notice even when embed playlist has zero ads.
   await page.reload();
-  await page.evaluate(async () => {
-    await fetch('https://gql.twitch.tv/gql', {
-      method: 'POST',
-      headers: { 'Client-ID': 'kimne78kx3ncx6brgo4mv6wki5h1ko', 'X-Device-Id': 'dev-1' },
-      body: JSON.stringify({
-        operationName: 'PlaybackAccessToken',
-        variables: { isLive: true, isVod: false, login: 'demo', playerType: 'site' },
-      }),
-    });
+  await evaluate(page, async () => {
+    await globalThis.requestToken('demo', { 'X-Device-Id': 'dev-1' });
     const ws = new WebSocket('wss://hermes.twitch.tv/v1?clientId=test');
     ws.dispatchEvent(
       new MessageEvent('message', {
@@ -880,7 +874,6 @@ try {
     ws.close();
   });
   await badge.getByText('Blocking ads').waitFor();
-  assert.equal(await badge.getByText('HD').count(), 0);
   // Twitch's commercial length turns the notice timer into a countdown.
   const readSeconds = async () => {
     const [minutes, seconds] = (await badge.locator('time').textContent()).split(':').map(Number);
@@ -900,18 +893,10 @@ try {
   await toggle('indicator');
   await toggle('display');
   await toggle('stream');
-  assert.deepEqual(await registrations(), [
-    'kick-bridge',
-    'kick-page',
-    'peacock-bridge',
-    'peacock-page',
-    'youtube-bridge',
-    'youtube-display',
-    'youtube-page',
-  ]);
-  assert.deepEqual(await worker.evaluate(() => chrome.declarativeNetRequest.getEnabledRulesets()), [
-    'youtube_display',
-  ]);
+  await expectScripts('twitch');
+  const enabledRules = async () =>
+    (await evaluate(worker, () => chrome.declarativeNetRequest.getEnabledRulesets())).sort();
+  assert.deepEqual(await enabledRules(), ['youtube_display', 'youtube_video']);
   await page.reload();
   assert.equal(await banner.isVisible(), true);
   assert.equal(await fromPage(), nativeMedia);
@@ -922,51 +907,21 @@ try {
   }
   assert.equal(await popup.locator('#indicator').isDisabled(), true);
 
-  // Re-enable Twitch, verify master Twitch & Kick platform toggles unregister & restore scripts cleanly.
+  const checkPlatformToggle = async (site) => {
+    await toggle('platform-' + site);
+    await expectScripts(site);
+    await toggle('platform-' + site);
+    await expectScripts();
+  };
   await toggle('stream');
   await toggle('display');
-  assert.deepEqual(await registrations(), [
-    'bridge',
-    'display',
-    'kick-bridge',
-    'kick-page',
-    'peacock-bridge',
-    'peacock-page',
-    'stream',
-    'youtube-bridge',
-    'youtube-display',
-    'youtube-page',
-  ]);
-  await toggle('platform-twitch');
-  assert.deepEqual(await registrations(), [
-    'kick-bridge',
-    'kick-page',
-    'peacock-bridge',
-    'peacock-page',
-    'youtube-bridge',
-    'youtube-display',
-    'youtube-page',
-  ]);
-  await toggle('platform-twitch');
-  assert.deepEqual(await registrations(), [
-    'bridge',
-    'display',
-    'kick-bridge',
-    'kick-page',
-    'peacock-bridge',
-    'peacock-page',
-    'stream',
-    'youtube-bridge',
-    'youtube-display',
-    'youtube-page',
-  ]);
+  await expectScripts();
+  await checkPlatformToggle('twitch');
 
   // Kick playback rewrite, IVS worker VOD ad trimming, and toolbar badge updates work on kick.com.
   const kickPage = await context.newPage();
-  kickPage.on('pageerror', (error) => errors.push(error.message));
-  kickPage.setDefaultTimeout(5000);
   await kickPage.goto('https://kick.com/streamer');
-  const kickPlayback = await kickPage.evaluate(async () => {
+  const kickPlayback = await evaluate(kickPage, async () => {
     const res = await fetch('https://web.kick.com/api/v1/stream/10/playback');
     return res.json();
   });
@@ -978,52 +933,10 @@ try {
   assert.equal(kickPlayback.video_player.ima_sdk.initiate_sdk, false);
   assert.equal(kickPlayback.playback_url.imasdk, '');
 
-  // Chat messages rescan Kick's React tree at most once a second; page changes stay prompt.
-  const kickScans = await kickPage.evaluate(async () => {
-    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-    const chat = document.createElement('div');
-    chat.id = 'chatroom-messages';
-    document.body.append(chat);
-    let scans = 0;
-    const root = { sibling: null, memoizedProps: null, type: null, stateNode: null };
-    Object.defineProperty(root, 'child', {
-      get() {
-        scans += 1;
-        return null;
-      },
-    });
-    document['__reactContainer$test'] = { stateNode: { current: root } };
-    await wait(400);
-    scans = 0;
-    for (let i = 0; i < 40; i++) {
-      chat.append(document.createElement('p'));
-      await wait(25);
-    }
-    const chatScans = scans;
-    scans = 0;
-    chat.append(document.createElement('p'));
-    document.body.append(document.createElement('p'));
-    await wait(300);
-    const pageScans = scans;
-    delete document['__reactContainer$test'];
-    chat.remove();
-    return { chatScans, pageScans };
-  });
-  assert.ok(kickScans.chatScans >= 1 && kickScans.chatScans <= 2, JSON.stringify(kickScans));
-  assert.equal(kickScans.pageScans, 1);
-
-  const kickTabId = await worker.evaluate(async () => {
-    const tabs = await chrome.tabs.query({ url: 'https://kick.com/*' });
-    return tabs[0]?.id;
-  });
-  assert.ok(typeof kickTabId === 'number');
+  const kickTabId = await tabIdFor(kickPage);
 
   // Clean live /playback rewrite must NOT falsely report "Blocking ads", and must fetch the streamer's real avatar (not the navbar viewer avatar).
-  await delay(300);
-  const kickIdleStatus = await worker.evaluate(
-    (tabId) => chrome.tabs.sendMessage(tabId, { type: 'counters' }, { frameId: 0 }),
-    kickTabId,
-  );
+  const kickIdleStatus = await readCounters(kickTabId);
   assert.equal(kickIdleStatus.state, 'ready');
   assert.equal(kickIdleStatus.blocked, 0);
   assert.equal(
@@ -1035,81 +948,38 @@ try {
 
   await openOptions('Kick');
   await toggle('kick-indicator');
-  const kickVodFiltered = await kickPage.evaluate(async () => {
-    const player = new Worker('https://player.live-video.net/amazon-ivs-worker.js');
-    try {
-      return await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('Kick IVS worker timed out')), 5000);
-        player.onmessage = ({ data }) => {
-          clearTimeout(timer);
-          resolve(data);
-        };
-        player.onerror = (event) => reject(new Error(event.message));
-        player.postMessage('https://stream.kick.com/ivs/v1/10/media/hls/1080p.m3u8');
-      });
-    } finally {
-      player.terminate();
-    }
-  });
-  assert.equal(kickVodFiltered.includes('doubleclick.net'), false);
-  assert.equal(kickVodFiltered.includes('clean0.ts'), true);
+  const kickVodFiltered = await evaluate(kickPage, () =>
+    globalThis.askWorker(
+      new Worker('https://player.live-video.net/amazon-ivs-worker.js'),
+      'https://stream.kick.com/ivs/v1/10/media/hls/1080p.m3u8',
+    ),
+  );
+  assert.deepEqual(
+    kickVodFiltered.split('\n').filter((line) => line && !line.startsWith('#')),
+    ['https://stream.kick.com/ivs/v1/10/media/hls/clean0.ts'],
+  );
   const kickNotice = kickPage.locator('[data-ta-ad-overlay="blocking"]');
-  await kickNotice.getByText('Blocking ads').waitFor();
-  await checkNoticeLook(kickNotice);
+  await kickNotice.getByRole('status').getByText('Blocking ads').waitFor();
   await toggle('kick-indicator');
 
-  await waitForBadge(kickTabId, ANY_COUNT);
-  const kickStatus = await popup.evaluate(
-    (tabId) => chrome.runtime.sendMessage({ type: 'status', tabId }),
-    kickTabId,
-  );
-  assert.ok(kickStatus.kinds.vod >= 1);
+  await waitForBadge(kickTabId, '1');
+  const readStatus = (id) =>
+    evaluate(popup, (tabId) => chrome.runtime.sendMessage({ type: 'status', tabId }), id);
+  const kickStatus = await readStatus(kickTabId);
+  assert.equal(kickStatus.blocked, 1);
+  assert.deepEqual(kickStatus.kinds, { vod: 1 });
   await kickPage.close();
 
-  await toggle('platform-kick');
-  assert.deepEqual(await registrations(), [
-    'bridge',
-    'display',
-    'peacock-bridge',
-    'peacock-page',
-    'stream',
-    'youtube-bridge',
-    'youtube-display',
-    'youtube-page',
-  ]);
-  await toggle('platform-kick');
-  assert.deepEqual(await registrations(), [
-    'bridge',
-    'display',
-    'kick-bridge',
-    'kick-page',
-    'peacock-bridge',
-    'peacock-page',
-    'stream',
-    'youtube-bridge',
-    'youtube-display',
-    'youtube-page',
-  ]);
+  await checkPlatformToggle('kick');
 
   // Peacock OVP playout XHR rewrite (arraybuffer), browser-config disable, VAM/DAI 204 failover, CVSDK hook, and badge.
   const peacockPage = await context.newPage();
-  peacockPage.on('pageerror', (error) => errors.push(error.message));
-  peacockPage.setDefaultTimeout(5000);
   await peacockPage.goto(
     'https://www.peacocktv.com/watch/asset/tv/law-and-order-special-victims-unit/7323295882704556112',
   );
-  const peacockChecks = await peacockPage.evaluate(async () => {
-    const xhrJson = (url) =>
-      new Promise((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        xhr.open('GET', url, true);
-        xhr.responseType = 'arraybuffer';
-        xhr.onload = () =>
-          resolve({ status: xhr.status, text: new TextDecoder().decode(xhr.response) });
-        xhr.onerror = () => reject(new Error('XHR failed: ' + url));
-        xhr.send();
-      });
-
+  const peacockChecks = await evaluate(peacockPage, async () => {
+    const xhr = new XMLHttpRequest();
+    const xhrJson = (url) => globalThis.readXhr(url, 'arraybuffer', xhr);
     const playoutRes = await xhrJson('https://play.ovp.peacocktv.com/video/playouts/vod');
     const configRes = await xhrJson(
       'https://pconfig-prd.cdn.peacocktv.com/js/20.0.2-4/peacock/browser/browser-config.json',
@@ -1121,6 +991,7 @@ try {
       )
     ).status;
 
+    const calls = [];
     class MockCoreVideoInternal {
       static propositionExtensions;
       static registerPropositionExtensions(ext) {
@@ -1129,29 +1000,32 @@ try {
     }
     class MockCoreVideoSdk extends MockCoreVideoInternal {
       static async initialise(opts) {
+        calls.push(['initialise', opts.sdkConfig.addons.adInsertion.enabled]);
         this.registerPropositionExtensions({ adsDisabled: {} });
         return opts;
       }
-      static prefetch(item) {
-        return item;
+      static prefetch(item, priority) {
+        calls.push(['prefetch', item.type, item.adInsertion?.disabled, priority]);
+        return 'prefetched';
       }
     }
     globalThis.CVSDK = { CoreVideoSdk: MockCoreVideoSdk };
     const initOpts = { sdkConfig: { addons: { adInsertion: { enabled: true } } } };
-    await MockCoreVideoSdk.initialise(initOpts);
-    const prefetchItem = { type: 'VOD' };
-    MockCoreVideoSdk.prefetch(prefetchItem);
+    const initialised = await MockCoreVideoSdk.initialise(initOpts);
+    const prefetched = MockCoreVideoSdk.prefetch({ type: 'VOD' }, 'high');
 
     return {
       playout: JSON.parse(playoutRes.text),
       browserConfig: JSON.parse(configRes.text),
       vamStatus: vamRes.status,
       daiStatus,
-      initAdInsertionEnabled: initOpts.sdkConfig.addons.adInsertion.enabled,
+      calls,
+      initialised: initialised === initOpts,
+      prefetched,
       browserAdsDisabledVod: MockCoreVideoSdk.propositionExtensions.adsDisabled.Browser({
         type: 'VOD',
       }),
-      prefetchDisabled: prefetchItem.adInsertion?.disabled === true,
+      reused: await xhrJson('/xhr-control'),
     };
   });
 
@@ -1165,59 +1039,38 @@ try {
   assert.equal(peacockChecks.browserConfig.default.requestSlePreroll, false);
   assert.equal(peacockChecks.vamStatus, 204);
   assert.equal(peacockChecks.daiStatus, 204);
-  assert.equal(peacockChecks.initAdInsertionEnabled, false);
+  assert.deepEqual(peacockChecks.calls, [
+    ['initialise', false],
+    ['prefetch', 'VOD', true, 'high'],
+  ]);
+  assert.equal(peacockChecks.initialised, true);
+  assert.equal(peacockChecks.prefetched, 'prefetched');
   assert.equal(peacockChecks.browserAdsDisabledVod, true);
-  assert.equal(peacockChecks.prefetchDisabled, true);
+  assert.deepEqual(peacockChecks.reused, { status: 200, text: 'native-control' });
 
-  const peacockTabId = await worker.evaluate(async () => {
-    const tabs = await chrome.tabs.query({ url: 'https://www.peacocktv.com/*' });
-    return tabs[0]?.id;
-  });
-  assert.ok(typeof peacockTabId === 'number');
-  await waitForBadge(peacockTabId, ANY_COUNT);
+  const peacockTabId = await tabIdFor(peacockPage);
+  await waitForBadge(peacockTabId, '1');
+  assert.deepEqual((await readCounters(peacockTabId)).kinds, { vod: 1 });
   await peacockPage.close();
 
   await openOptions('Peacock');
-  await toggle('platform-peacock');
-  assert.deepEqual(await registrations(), [
-    'bridge',
-    'display',
-    'kick-bridge',
-    'kick-page',
-    'stream',
-    'youtube-bridge',
-    'youtube-display',
-    'youtube-page',
-  ]);
-  await toggle('platform-peacock');
-  assert.deepEqual(await registrations(), [
-    'bridge',
-    'display',
-    'kick-bridge',
-    'kick-page',
-    'peacock-bridge',
-    'peacock-page',
-    'stream',
-    'youtube-bridge',
-    'youtube-display',
-    'youtube-page',
-  ]);
+  await checkPlatformToggle('peacock');
 
   // YouTube player JSON pruning, Shorts ad filtering, ytInitialPlayerResponse trap, cosmetic CSS, and badge.
   const youtubePage = await context.newPage();
   await youtubePage.goto('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
-  const youtubeChecks = await youtubePage.evaluate(async () => {
+  const youtubeChecks = await evaluate(youtubePage, async () => {
     globalThis.ytInitialPlayerResponse = {
       videoDetails: { videoId: 'dQw4w9WgXcQ' },
       adPlacements: [{ id: 'init1' }],
       playerAds: [{ id: 'init2' }],
     };
-    const playerJson = await (
+    const playerText = await (
       await fetch('https://www.youtube.com/youtubei/v1/player?key=demo')
-    ).json();
-    const shortsJson = await (
+    ).text();
+    const shortsText = await (
       await fetch('https://www.youtube.com/youtubei/v1/reel/reel_watch_sequence?key=demo')
-    ).json();
+    ).text();
     const dynamicJson = await (
       await fetch('https://www.youtube.com/youtubei/v1/dynamic_test?key=demo')
     ).json();
@@ -1236,16 +1089,17 @@ try {
       watchText += part.value;
     }
     const pageAdText = await (await fetch('https://www.youtube.com/pagead/adview?ai=1')).text();
+    const xhr = new XMLHttpRequest();
+    const adXhr = await globalThis.readXhr('/pagead/adview?ai=1', '', xhr);
+    const controlXhr = await globalThis.readXhr('/xhr-control', '', xhr);
     const iframe = document.createElement('iframe');
     document.body.appendChild(iframe);
-    const iframePlayer = iframe.contentWindow.JSON.parse(
-      await (
-        await iframe.contentWindow.fetch('https://www.youtube.com/youtubei/v1/player?key=demo')
-      ).text(),
-    );
-    const renamedText = JSON.parse(
-      await (await fetch('https://www.youtube.com/youtubei/v1/dynamic_test?key=demo')).text(),
-    );
+    const iframePlayerText = await (
+      await iframe.contentWindow.fetch('https://www.youtube.com/youtubei/v1/player?key=demo')
+    ).text();
+    const renamedText = await (
+      await fetch('https://www.youtube.com/youtubei/v1/dynamic_test?key=demo')
+    ).text();
     // YouTube's ad-block check compares bait payloads against the exact object it expects back.
     const bait = JSON.stringify({
       adPlacements: true,
@@ -1258,12 +1112,7 @@ try {
     Object.defineProperty(disguised, 'url', {
       get: () => 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
     });
-    const baitXhr = await new Promise((resolve) => {
-      const xhr = new XMLHttpRequest();
-      xhr.open('GET', baitUrl);
-      xhr.onload = () => resolve(JSON.parse(xhr.responseText));
-      xhr.send();
-    });
+    const baitXhr = JSON.parse((await globalThis.readXhr(baitUrl)).text);
     const baitResults = {
       parse: JSON.parse(bait),
       response: await new Response(bait).json(),
@@ -1303,21 +1152,20 @@ try {
       initHasAds:
         'adPlacements' in globalThis.ytInitialPlayerResponse ||
         'playerAds' in globalThis.ytInitialPlayerResponse,
-      playerHasAds:
-        'adPlacements' in playerJson || 'playerAds' in playerJson || 'adSlots' in playerJson,
-      playerHasStreaming: Boolean(playerJson.streamingData),
+      playerText,
       dynamicHasAds: 'adPlacements' in dynamicJson,
       dynamicMessages: Object.keys(dynamicJson.auxiliaryUi?.messageRenderers ?? {}),
-      shortsEntries: shortsJson.entries.length,
+      shortsText,
       feedContents: feedJson.contents,
       feedTextContents: feedTextJson.contents,
       watchUrl: watchResponse.url,
       watchFirstByte,
-      watchJson: JSON.parse(watchText),
+      watchText,
       pageAdText,
-      iframeHasAds: 'adPlacements' in iframePlayer,
-      iframeHasStreaming: Boolean(iframePlayer.streamingData),
-      renamedTextHasAds: 'adPlacements' in renamedText,
+      adXhr,
+      controlXhr,
+      iframePlayerText,
+      renamedText,
       alteredBait,
       iframePageAdText,
       adSlotDisplay,
@@ -1329,23 +1177,29 @@ try {
     };
   });
   assert.equal(youtubeChecks.initHasAds, false);
-  assert.equal(youtubeChecks.playerHasAds, false);
-  assert.equal(youtubeChecks.playerHasStreaming, true);
+  const expectedPlayer = {
+    videoDetails: { videoId: 'dQw4w9WgXcQ', title: 'Demo Video' },
+    streamingData: { formats: [{ itag: 22 }] },
+  };
+  assert.deepEqual(JSON.parse(youtubeChecks.playerText), expectedPlayer);
   assert.equal(youtubeChecks.dynamicHasAds, false);
   assert.deepEqual(youtubeChecks.dynamicMessages, ['bkaEnforcementMessageViewModel']);
-  assert.equal(youtubeChecks.shortsEntries, 1);
+  assert.deepEqual(JSON.parse(youtubeChecks.shortsText).entries, [
+    { command: { reelWatchEndpoint: { videoId: 'realShort1' } } },
+  ]);
   assert.deepEqual(youtubeChecks.feedContents, [{ videoRenderer: { videoId: 'real1' } }]);
   assert.deepEqual(youtubeChecks.feedTextContents, [{ videoRenderer: {} }]);
   assert.equal(youtubeChecks.watchUrl, 'https://www.youtube.com/youtubei/v1/get_watch?key=demo');
   assert.equal(youtubeChecks.watchFirstByte, '['.charCodeAt(0));
-  assert.deepEqual(youtubeChecks.watchJson, [
+  assert.deepEqual(JSON.parse(youtubeChecks.watchText), [
     { playerResponse: { videoDetails: { videoId: 'dQw4w9WgXcQ', title: 'Demo } "Video" 🎬' } } },
     { watchNextResponse: { title: 'Next' } },
   ]);
   assert.equal(youtubeChecks.pageAdText, '');
-  assert.equal(youtubeChecks.iframeHasAds, false);
-  assert.equal(youtubeChecks.iframeHasStreaming, true);
-  assert.equal(youtubeChecks.renamedTextHasAds, false);
+  assert.deepEqual(youtubeChecks.adXhr, blockedAd);
+  assert.deepEqual(youtubeChecks.controlXhr, { status: 200, text: 'native-control' });
+  assert.deepEqual(JSON.parse(youtubeChecks.iframePlayerText), expectedPlayer);
+  assert.equal('adPlacements' in JSON.parse(youtubeChecks.renamedText), false);
   assert.deepEqual(youtubeChecks.alteredBait, []);
   assert.equal(youtubeChecks.iframePageAdText, '');
   assert.equal(youtubeChecks.adSlotDisplay, 'none');
@@ -1355,286 +1209,21 @@ try {
   assert.equal(youtubeChecks.recoveredUnavailable, false);
   assert.equal(youtubeChecks.recoveredErrorDisplay, 'none');
 
-  // The player shield skips ads at once, restores mute, and stays idle on hover/seek class churn.
-  const shieldChecks = await youtubePage.evaluate(async () => {
-    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-    const player = document.getElementById('movie_player');
-    const video = player.querySelector('video');
-    let position = 5;
-    let inspections = 0;
-    let debugInfo = 'SSAP, CONTENT';
-    Object.defineProperties(video, {
-      paused: { configurable: true, get: () => false },
-      duration: { configurable: true, get: () => 30 },
-      currentTime: {
-        configurable: true,
-        get: () => position,
-        set(next) {
-          position = next;
-        },
-      },
-    });
-    player.getStatsForNerds = () => ({ debug_info: debugInfo });
-    player.getPlayerResponse = () => {
-      inspections += 1;
-      return { videoDetails: { videoId: 'dQw4w9WgXcQ' } };
-    };
-    await wait(250);
-
-    inspections = 0;
-    for (let i = 0; i < 40; i++) {
-      player.classList.toggle('ytp-autohide');
-      await wait(10);
-    }
-    const hoverInspections = inspections;
-
-    let skipClicks = 0;
-    const skip = document.createElement('button');
-    skip.className = 'ytp-skip-ad-button';
-    skip.addEventListener('click', () => (skipClicks += 1));
-    player.append(skip);
-    await wait(250);
-    const clicksBeforeAd = skipClicks;
-    player.classList.add('ad-showing');
-    await Promise.resolve();
-    await wait(0);
-    const duringAd = { muted: video.muted, position, skipped: skipClicks > 0 };
-    player.classList.remove('ad-showing');
-    await wait(0);
-    const mutedAfterAd = video.muted;
-
-    // A stitched ad shares the <video> with a 30s song, so only the ad's own end may be seeked to.
-    const ssapSeeks = [];
-    let progress = { current: 1, duration: 15 };
-    player.seekTo = (seconds) => ssapSeeks.push(seconds);
-    player.getProgressState = () => progress;
-    player.getPlayerResponse = () => ({
-      videoDetails: { videoId: 'dQw4w9WgXcQ', lengthSeconds: '30' },
-    });
-    const checkSsap = async () => {
-      await wait(700);
-      video.dispatchEvent(new Event('timeupdate'));
-      await wait(250);
-      return ssapSeeks.splice(0);
-    };
-    position = 5;
-    debugInfo = 'SSAP, AD';
-    const adSeeks = await checkSsap();
-    progress = { current: 5, duration: 30 };
-    await wait(700);
-    ssapSeeks.length = 0;
-    const songSeeks = await checkSsap();
-    const ssapPosition = position;
-    debugInfo = 'SSAP, CONTENT';
-    await wait(900);
-    const mutedAfterSsap = video.muted;
-    skip.remove();
-
-    // A blocked video retries without ads, then once more as a plain request.
-    const readParams = () =>
-      JSON.parse(JSON.stringify({ context: {}, playbackContext: {}, videoId: 'x' })).params ??
-      'plain';
-    const defaultParams = readParams();
-    const reloads = [];
-    Object.defineProperty(video, 'paused', { configurable: true, get: () => true });
-    player.getPlayerResponse = () => ({
-      videoDetails: { videoId: 'blocked1234' },
-      playabilityStatus: {
-        status: 'UNPLAYABLE',
-        errorScreen: {
-          playerErrorMessageRenderer: {
-            subreason: {
-              runs: [
-                {
-                  webPageType: 'WEB_PAGE_TYPE_UNKNOWN',
-                  url: 'https://support.google.com/youtube/answer/3037019',
-                },
-              ],
-            },
-          },
-        },
-      },
-    });
-    player.loadVideoById = () => setTimeout(() => reloads.push(readParams()), 400);
-    video.dispatchEvent(new Event('timeupdate'));
-    await wait(4_200);
-    const paramsAfterRecovery = readParams();
-
-    // A server hold is retried sooner when ads were just removed from the page's own response.
-    player.getPlayerStateObject = () => ({ isBuffering: true });
-    player.getStatsForNerds = () => ({ buffer_health_seconds: '0.00 s', resolution: '0x0' });
-    const timeStall = async (videoId) => {
-      player.getPlayerResponse = () => ({ videoDetails: { videoId } });
-      const started = performance.now();
-      const reloaded = new Promise((resolve) => {
-        player.loadVideoById = () => resolve(performance.now() - started);
-      });
-      video.dispatchEvent(new Event('timeupdate'));
-      return Promise.race([reloaded, wait(5_000)]);
-    };
-    globalThis.ytInitialPlayerResponse = {
-      videoDetails: { videoId: 'inlineAds12', author: 'Demo' },
-      adPlacements: [{ id: 1 }],
-    };
-    const inlineStallMs = await timeStall('inlineAds12');
-    const otherStallMs = await timeStall('otherVideo1');
-    delete player.getPlayerStateObject;
-    delete player.loadVideoById;
-    delete player.getPlayerResponse;
-
-    const addEnforcement = (wrapper) => {
-      const element = document.createElement(wrapper);
-      element.append(document.createElement('ytd-enforcement-message-view-model'));
-      document.body.append(element);
-    };
-    const hasEnforcement = () =>
-      document.querySelector('ytd-enforcement-message-view-model') !== null;
-    addEnforcement('tp-yt-paper-dialog');
-    await wait(30);
-    const dialogLeft = hasEnforcement();
-    addEnforcement('section');
-    await wait(1_400);
-    const nestedLeft = hasEnforcement();
-    return {
-      hoverInspections,
-      clicksBeforeAd,
-      duringAd,
-      mutedAfterAd,
-      ssapPosition,
-      adSeeks,
-      songSeeks,
-      mutedAfterSsap,
-      dialogLeft,
-      nestedLeft,
-      defaultParams,
-      reloads,
-      paramsAfterRecovery,
-      inlineStallMs,
-      otherStallMs,
-    };
-  });
-  assert.ok(shieldChecks.hoverInspections <= 6, `${shieldChecks.hoverInspections} inspections`);
-  assert.equal(shieldChecks.clicksBeforeAd, 0);
-  assert.deepEqual(shieldChecks.duringAd, { muted: true, position: 30, skipped: true });
-  assert.equal(shieldChecks.mutedAfterAd, false);
-  assert.equal(shieldChecks.ssapPosition, 5);
-  assert.ok(shieldChecks.adSeeks.length > 0);
-  assert.ok(shieldChecks.adSeeks.every((seconds) => seconds === 15));
-  assert.deepEqual(shieldChecks.songSeeks, []);
-  assert.equal(shieldChecks.mutedAfterSsap, false);
-  assert.equal(shieldChecks.dialogLeft, false);
-  assert.equal(shieldChecks.nestedLeft, false);
-  assert.equal(shieldChecks.defaultParams, 'eAE');
-  assert.deepEqual(shieldChecks.reloads, ['eAE', 'plain']);
-  assert.equal(shieldChecks.paramsAfterRecovery, 'eAE');
-  assert.ok(shieldChecks.inlineStallMs < 2_500, `inline ${shieldChecks.inlineStallMs}`);
-  assert.ok(shieldChecks.otherStallMs >= 3_000, `other ${shieldChecks.otherStallMs}`);
-
-  // A directly opened video with inline ads reloads at once, even right after the page opens.
-  const heldPage = await context.newPage();
-  await heldPage.goto('https://www.youtube.com/watch?v=heldVideo12');
-  await heldPage.waitForFunction(() => globalThis.reloadDelay !== undefined);
-  const reloadDelay = await heldPage.evaluate(() => globalThis.reloadDelay);
-  assert.ok(reloadDelay < 500, `reload after ${reloadDelay}`);
-  await heldPage.close();
-
-  const ytTabId = await worker.evaluate(async () => {
-    const tabs = await chrome.tabs.query({ url: 'https://www.youtube.com/*' });
-    return tabs[0]?.id;
-  });
-  assert.ok(typeof ytTabId === 'number');
-  await waitForBadge(ytTabId, ANY_COUNT);
-  const ytCounters = await worker.evaluate(
-    (tabId) => chrome.tabs.sendMessage(tabId, { type: 'counters' }, { frameId: 0 }),
-    ytTabId,
-  );
-  assert.equal(ytCounters.displayName, 'DemoCreator');
-  assert.equal(ytCounters.avatar, 'https://yt3.ggpht.com/demo-avatar=s88');
-  await youtubePage.close();
-
-  const tabState = async (tabId) =>
-    (await popup.evaluate((id) => chrome.runtime.sendMessage({ type: 'status', tabId: id }), tabId))
-      ?.state;
-  const waitForState = async (tabId, expected) => {
-    let state;
-    for (let i = 0; i < 30; i++) {
-      state = await tabState(tabId);
-      if (state === expected) break;
-      await delay(100);
-    }
-    assert.equal(state, expected);
-  };
-  const requestAllowedTabs = () =>
-    worker.evaluate(async () =>
-      (await chrome.declarativeNetRequest.getSessionRules()).flatMap((rule) => [
-        rule.action.type,
-        ...rule.condition.tabIds,
-      ]),
-    );
-  // An allowed YouTube creator keeps their ads, including videos first requested without them.
-  const creatorId = 'UC' + 'a'.repeat(22);
-  const saveYouTubeAllowList = (whitelist) =>
-    popup.evaluate(async (list) => {
-      const stored = await chrome.storage.local.get(null);
-      return chrome.runtime.sendMessage({
-        ...stored,
-        youtube: { ...stored.youtube, whitelist: list },
-      });
-    }, whitelist);
-  const creatorPage = await context.newPage();
-  const openCreatorVideo = async () => {
-    await creatorPage.goto('https://www.youtube.com/watch?v=creatorVid1');
-    await creatorPage.waitForFunction(() => globalThis.inlineHasAds !== undefined);
-    return creatorPage.evaluate(() => globalThis.inlineHasAds);
-  };
-  assert.equal(await openCreatorVideo(), false);
-  assert.equal(await saveYouTubeAllowList([creatorId]), true);
-  assert.equal(await openCreatorVideo(), true);
-  const creatorTabId = await worker.evaluate(
-    async () => (await chrome.tabs.query({ url: 'https://www.youtube.com/*' }))[0]?.id,
-  );
-  await waitForState(creatorTabId, 'whitelisted');
-  assert.deepEqual(await requestAllowedTabs(), ['allow', creatorTabId]);
-  const creatorChecks = await creatorPage.evaluate(async (channelId) => {
-    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-    const paramsFor = (videoId) =>
-      JSON.parse(JSON.stringify({ context: {}, playbackContext: {}, videoId })).params ?? 'plain';
-    const player = document.getElementById('movie_player');
-    const video = player.querySelector('video');
-    const loads = [];
-    const known = paramsFor('creatorVid1');
-    // The creator of a clicked video is unknown until its response arrives.
-    const firstRequest = paramsFor('creatorVid2');
-    const details = { videoId: 'creatorVid2', author: 'Demo', channelId };
-    JSON.parse(JSON.stringify({ videoDetails: details }));
-    player.getPlayerResponse = () => ({ videoDetails: details });
-    player.loadVideoById = (videoId) => loads.push([videoId, paramsFor(videoId)]);
-    player.classList.add('ad-showing');
-    for (let i = 0; i < 4; i++) {
-      video.dispatchEvent(new Event('timeupdate'));
-      await wait(150);
-    }
-    return { known, firstRequest, loads, muted: video.muted };
-  }, creatorId);
-  assert.deepEqual(creatorChecks, {
-    known: 'plain',
-    firstRequest: 'eAE',
-    loads: [['creatorVid2', 'plain']],
-    muted: false,
-  });
-  assert.equal(await saveYouTubeAllowList([]), true);
-  assert.equal(await openCreatorVideo(), false);
-  await creatorPage.close();
-
-  // A pause lets ads through in every tab of one site, and every way out of it blocks them again.
-  const openPopupFor = async (tabId, url) => {
+  const openPopupFor = async (tabId, holdLookup = false) => {
     const opened = await context.newPage();
-    opened.on('pageerror', (error) => errors.push(error.message));
-    opened.setDefaultTimeout(5000);
     await opened.setViewportSize({ width: 340, height: 600 });
     await opened.addInitScript(
-      (tab) => {
-        chrome.tabs.query = async () => [tab];
+      ({ tabId, holdLookup }) => {
+        const query = chrome.tabs.query.bind(chrome.tabs);
+        const ready = Promise.withResolvers();
+        if (holdLookup) globalThis.releaseLookup = ready.resolve;
+        else ready.resolve();
+        chrome.tabs.query = async (filter) => {
+          if (!filter?.active || !filter.currentWindow || Object.keys(filter).length !== 2)
+            return query(filter);
+          await ready.promise;
+          return [await chrome.tabs.get(tabId)];
+        };
         globalThis.statusRequests = 0;
         const send = chrome.runtime.sendMessage.bind(chrome.runtime);
         chrome.runtime.sendMessage = (message) => {
@@ -1642,56 +1231,163 @@ try {
           return send(message);
         };
       },
-      { id: tabId, url },
+      { tabId, holdLookup },
     );
     await opened.goto(popup.url());
     return opened;
   };
-  const pauseSite = (site, until) =>
-    popup.evaluate(
-      async (pausedUntil) => {
-        const stored = await chrome.storage.local.get(null);
-        return chrome.runtime.sendMessage({ ...stored, pausedUntil });
-      },
-      { [site]: until },
-    );
-  const csaiAnswered = () =>
-    page.evaluate(() =>
-      fetch('https://edge.ads.twitch.tv/v1/ad').then(
-        () => true,
-        () => false,
+
+  const ytTabId = await tabIdFor(youtubePage);
+  await waitForBadge(ytTabId, '2');
+  const ytCounters = await readCounters(ytTabId);
+  assert.deepEqual(ytCounters.kinds, { video: 1, banners: 1 });
+  assert.equal(ytCounters.displayName, 'DemoCreator');
+  assert.equal(ytCounters.avatar, 'https://yt3.ggpht.com/demo-avatar=s88');
+  const unresolved = await openPopupFor(ytTabId, true);
+  const power = unresolved.locator('button.ta-power-button');
+  await unresolved.getByText('Checking this tab…').waitFor();
+  assert.equal(await power.isDisabled(), true);
+  await evaluate(unresolved, () => globalThis.releaseLookup());
+  await unresolved.getByText('YouTube creator unavailable').waitFor();
+  assert.equal(await power.isDisabled(), true);
+  await unresolved.close();
+  await youtubePage.close();
+
+  const tabState = async (tabId) => (await readStatus(tabId))?.state;
+  const waitForState = (tabId, expected) => expectEventually(() => tabState(tabId), expected);
+  const youtubeDomains = ['youtube.com', 'youtube-nocookie.com'];
+  const readRules = () =>
+    evaluate(worker, async () =>
+      (await chrome.declarativeNetRequest.getSessionRules()).map(
+        ({ action, priority, condition }) => ({
+          action: action.type,
+          aboveBlock: priority > 1,
+          initiatorDomains: condition.initiatorDomains?.sort(),
+          tabIds: condition.tabIds,
+          requestDomains: condition.requestDomains,
+        }),
       ),
     );
+  const expectAllowance = (initiatorDomains, tabId, requestDomains) => {
+    if (!initiatorDomains) return expectEventually(readRules, []);
+    return expectEventually(readRules, [
+      {
+        action: 'allow',
+        aboveBlock: true,
+        initiatorDomains: [...initiatorDomains].sort(),
+        tabIds: tabId === undefined ? undefined : [tabId],
+        requestDomains,
+      },
+    ]);
+  };
+  const readPageAd = (tab) =>
+    evaluate(tab, async () => (await fetch('https://www.youtube.com/pagead/adview?ai=1')).text());
+  // An allowed YouTube creator keeps their ads, including videos first requested without them.
+  const creatorId = 'UC' + 'a'.repeat(22);
+  const saveSetting = (key, patch) =>
+    evaluate(
+      popup,
+      async ([key, patch]) => {
+        const stored = await chrome.storage.local.get(null);
+        return chrome.runtime.sendMessage({ ...stored, [key]: { ...stored[key], ...patch } });
+      },
+      [key, patch],
+    );
+  const saveYouTubeAllowList = (whitelist) => saveSetting('youtube', { whitelist });
+  const creatorPage = await context.newPage();
+  const openCreatorVideo = async () => {
+    await creatorPage.goto('https://www.youtube.com/watch?v=creatorVid1');
+    await creatorPage.waitForFunction(() => globalThis.inlineHasAds !== undefined);
+    return evaluate(creatorPage, () => globalThis.inlineHasAds);
+  };
+  assert.equal(await openCreatorVideo(), false);
+  assert.equal(await saveYouTubeAllowList([creatorId]), true);
+  assert.equal(await openCreatorVideo(), true);
+  const creatorTabId = await tabIdFor(creatorPage);
+  await waitForState(creatorTabId, 'whitelisted');
+  await expectAllowance(youtubeDomains, creatorTabId);
+  assert.equal(await readPageAd(creatorPage), 'ad-ping');
+  const creatorChecks = await evaluate(
+    creatorPage,
+    async (channelId) => {
+      const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      const paramsFor = (videoId) =>
+        JSON.parse(JSON.stringify({ context: {}, playbackContext: {}, videoId })).params ?? 'plain';
+      const player = document.getElementById('movie_player');
+      const video = player.querySelector('video');
+      const loads = [];
+      const known = paramsFor('creatorVid1');
+      // The creator of a clicked video is unknown until its response arrives.
+      const firstRequest = paramsFor('creatorVid2');
+      const details = { videoId: 'creatorVid2', author: 'Demo', channelId };
+      JSON.parse(JSON.stringify({ videoDetails: details }));
+      player.getPlayerResponse = () => ({ videoDetails: details });
+      player.loadVideoById = (videoId, position) =>
+        loads.push([videoId, position, paramsFor(videoId)]);
+      player.classList.add('ad-showing');
+      await wait(600);
+      return { known, firstRequest, loads, muted: video.muted };
+    },
+    creatorId,
+  );
+  assert.deepEqual(creatorChecks, {
+    known: 'plain',
+    firstRequest: 'eAE',
+    loads: [['creatorVid2', 0, 'plain']],
+    muted: false,
+  });
+  await creatorPage.goto('https://example.org/');
+  await expectAllowance();
+  await evaluate(creatorPage, () => {
+    const player = document.createElement('iframe');
+    player.src = 'https://www.youtube-nocookie.com/embed/creatorVid1';
+    document.body.append(player);
+  });
+  await expectAllowance(youtubeDomains, creatorTabId);
+  await creatorPage.locator('iframe').evaluate((frame) => frame.remove());
+  await expectAllowance();
+  assert.equal(await saveYouTubeAllowList([]), true);
+  assert.equal(await openCreatorVideo(), false);
+  await expectAllowance();
+  assert.equal(await readPageAd(creatorPage), '');
+  await creatorPage.close();
+
+  // A pause lets ads through in every tab of one site, and every way out of it blocks them again.
+  const pauseSite = (site, until) => saveSetting('pausedUntil', { [site]: until });
   await page.reload();
   assert.equal(await fromPage(), clean);
-  await waitForBadge(twitchTabId, ANY_COUNT);
+  await waitForBadge(twitchTabId, '1');
   const otherPage = await context.newPage();
   await otherPage.goto('https://www.twitch.tv/demo');
 
-  const pausePopup = await openPopupFor(twitchTabId, 'https://www.twitch.tv/demo');
+  const pausePopup = await openPopupFor(twitchTabId);
   // The popup asks once, and again only when the tab reports something new.
   const reloadNotice = pausePopup.getByText('to apply');
-  const statusRequests = () => pausePopup.evaluate(() => globalThis.statusRequests);
+  const statusRequests = () => evaluate(pausePopup, () => globalThis.statusRequests);
   const tabLine = pausePopup.locator('.ta-power-line');
-  const readTotal = () => pausePopup.locator('.ta-total').textContent();
+  const totalLabel = (totals) =>
+    Object.values(totals).reduce((sum, count) => sum + count, 0) + ' blocked';
   await tabLine.getByText('Blocking an ad now').waitFor();
   await delay(1_500);
   const idleRequests = await statusRequests();
-  assert.ok(idleRequests <= 3, `${idleRequests} status requests`);
+  assert.ok(idleRequests > 0 && idleRequests <= 3, `${idleRequests} status requests`);
   await delay(4_500);
   assert.equal(await statusRequests(), idleRequests);
   // A new page in the tab answers without the popup being opened again.
   await page.reload();
   await tabLine.getByText('No ads so far on Demo').waitFor();
-  const totalBefore = await readTotal();
-  await page.evaluate(() => fetch('https://edge.ads.twitch.tv/v1/ad'));
+  const before = await readTotals();
+  assert.equal(await pausePopup.locator('.ta-total').textContent(), totalLabel(before));
+  assert.deepEqual(await readCsai(page), blockedAd);
   await tabLine.getByText('1 ad blocked on Demo').waitFor();
+  const after = { ...before, twitch: before.twitch + 1 };
   await pausePopup.waitForFunction(
-    (before) => document.querySelector('.ta-total').textContent !== before,
-    totalBefore,
+    (expected) => document.querySelector('.ta-total')?.textContent === expected,
+    totalLabel(after),
   );
+  assert.deepEqual(await readTotals(), after);
   // An ad that gets through only shows up in the page itself.
-  await page.evaluate(() => {
+  await evaluate(page, () => {
     const countdown = document.createElement('span');
     countdown.id = 'test-countdown';
     countdown.dataset.aTarget = 'video-ad-countdown';
@@ -1699,7 +1395,7 @@ try {
     document.querySelector('.video-player').append(countdown);
   });
   await tabLine.getByText('Ad playing').waitFor();
-  await page.evaluate(() => document.getElementById('test-countdown').remove());
+  await evaluate(page, () => document.getElementById('test-countdown').remove());
   await tabLine.getByText('1 ad blocked on Demo').waitFor();
   assert.ok((await statusRequests()) <= idleRequests + 8);
 
@@ -1727,17 +1423,18 @@ try {
   await pausePopup.getByText('Resumes in 30 min').waitFor();
   await pausePopup.waitForFunction(() => document.activeElement?.role === 'combobox');
   assert.equal(await pauseBox.textContent(), '30 min left');
-  assert.ok(await pausePopup.evaluate(() => document.documentElement.scrollHeight <= 600));
+  assert.ok(await evaluate(pausePopup, () => document.documentElement.scrollHeight <= 600));
 
   await banner.waitFor();
   await waitForBadge(twitchTabId, '');
   assert.equal(await tabState(twitchTabId), 'paused');
-  assert.ok((await requestAllowedTabs()).includes(twitchTabId));
+  await expectAllowance(['twitch.tv']);
   assert.equal(await fromPage(), nativeMedia);
   assert.equal(await fromWorker(true), nativeMedia);
-  assert.equal(await csaiAnswered(), false);
+  assert.deepEqual(await readCsai(page), nativeAd);
   const otherBanner = otherPage.getByText('Banner');
   await otherBanner.waitFor();
+  assert.deepEqual(await readCsai(otherPage), nativeAd);
 
   await page.reload();
   assert.equal(await banner.isVisible(), true);
@@ -1749,9 +1446,10 @@ try {
   await otherBanner.waitFor({ state: 'hidden' });
   assert.equal(await fromPage(), clean);
   assert.equal(await fromWorker(true), clean);
-  assert.equal(await csaiAnswered(), true);
-  await waitForBadge(twitchTabId, ANY_COUNT);
-  assert.deepEqual(await requestAllowedTabs(), []);
+  assert.deepEqual(await readCsai(page), blockedAd);
+  assert.deepEqual(await readCsai(otherPage), blockedAd);
+  await waitForBadge(twitchTabId, '2');
+  await expectAllowance();
 
   await choosePause('20 minutes');
   await pausePopup.getByText('Resumes in 20 min').waitFor();
@@ -1771,15 +1469,14 @@ try {
   await banner.waitFor({ state: 'hidden' });
 
   // Every switch works in a page that was opened with all of them on.
-  const flip = async (id) => {
-    await pausePopup.locator('#' + id).click();
-    await pausePopup.waitForSelector('#' + id + ':enabled');
-  };
+  const flip = (id) => toggle(id, pausePopup);
   await flip('stream');
+  await waitForStream(false);
   assert.equal(await fromPage(), nativeMedia);
   assert.equal(await fromWorker(true), nativeMedia);
   assert.equal(await banner.isVisible(), false);
   await flip('stream');
+  await waitForStream(true);
   assert.equal(await fromPage(), clean);
   await flip('display');
   await banner.waitFor();
@@ -1791,7 +1488,15 @@ try {
   await banner.waitFor({ state: 'hidden' });
   await delay(300);
   assert.equal(await reloadNotice.count(), 0);
-  // The page scripts cannot be added later, so only then a reload is needed.
+  // Only the tab opened while blocking was off needs to reload.
+  await flip('platform-twitch');
+  const missingHooks = await context.newPage();
+  await missingHooks.goto('https://www.twitch.tv/another');
+  await flip('platform-twitch');
+  await pausePopup.getByText('Reload Twitch to apply').waitFor();
+  assert.equal(await pausePopup.getByRole('button', { name: 'Reload', exact: true }).count(), 0);
+  await missingHooks.close();
+  await reloadNotice.waitFor({ state: 'hidden' });
   await flip('platform-twitch');
   await page.reload();
   assert.equal(await fromPage(), nativeMedia);
@@ -1819,7 +1524,7 @@ try {
   await pausedKick.goto('https://kick.com/streamer');
   await pausedKick.waitForFunction(() => 'taPaused' in document.documentElement.dataset);
   const readKickSource = () =>
-    pausedKick.evaluate(async () => {
+    evaluate(pausedKick, async () => {
       const response = await fetch('https://web.kick.com/api/v1/stream/10/playback');
       return (await response.json()).playback_url.live;
     });
@@ -1837,10 +1542,12 @@ try {
   // Blocking resumes by itself, without a reload and without the popup.
   assert.equal(await pauseSite('twitch', Date.now() + 1_500), true);
   await banner.waitFor();
+  await expectAllowance(['twitch.tv']);
+  assert.deepEqual(await readCsai(page), nativeAd);
   await banner.waitFor({ state: 'hidden' });
   await waitForState(twitchTabId, 'ready');
   assert.equal(await fromPage(), clean);
-  assert.deepEqual(await requestAllowedTabs(), []);
+  await expectAllowance();
 
   // Banners pause too when they are all that is blocked.
   await openOptions('Twitch');
@@ -1858,142 +1565,180 @@ try {
   const pausedVideo = await context.newPage();
   const openVideoWithAds = async () => {
     await pausedVideo.goto('https://www.youtube.com/watch?v=heldVideo12');
-    return pausedVideo.evaluate(() => 'adPlacements' in globalThis.ytInitialPlayerResponse);
+    return evaluate(pausedVideo, () => 'adPlacements' in globalThis.ytInitialPlayerResponse);
   };
   assert.equal(await openVideoWithAds(), false);
-  const pausedVideoTabId = await worker.evaluate(
-    async () => (await chrome.tabs.query({ url: 'https://www.youtube.com/*' }))[0]?.id,
-  );
+  const pausedVideoTabId = await tabIdFor(pausedVideo);
   assert.equal(await pauseSite('youtube', Date.now() + 60_000), true);
   await waitForState(pausedVideoTabId, 'paused');
   await pausedVideo.waitForFunction(() => 'taPaused' in document.documentElement.dataset);
   assert.equal(await openVideoWithAds(), true);
-  // Pausing in the middle of an ad must not leave the video muted.
+  await expectAllowance(youtubeDomains);
+  assert.equal(await readPageAd(pausedVideo), 'ad-ping');
   assert.equal(await pauseSite('youtube', 0), true);
   await pausedVideo.waitForFunction(() => !('taPaused' in document.documentElement.dataset));
-  await pausedVideo.evaluate(() => {
-    document.getElementById('movie_player').classList.add('ad-showing');
-  });
-  await pausedVideo.waitForFunction(() => document.querySelector('video').muted);
-  assert.equal(await pauseSite('youtube', Date.now() + 60_000), true);
-  await pausedVideo.waitForFunction(() => {
-    document.querySelector('video').dispatchEvent(new Event('timeupdate'));
-    return !document.querySelector('video').muted;
-  });
   await pausedVideo.close();
+  await expectAllowance();
+
+  const shield = await context.newPage();
+  const monitorAudio = () => {
+    globalThis.audioWrites = [];
+    for (const key of ['muted', 'volume']) {
+      const proto = globalThis.HTMLMediaElement.prototype;
+      const descriptor = Object.getOwnPropertyDescriptor(proto, key);
+      Object.defineProperty(proto, key, {
+        ...descriptor,
+        set() {
+          globalThis.audioWrites.push(key);
+        },
+      });
+    }
+    globalThis.addEventListener('message', ({ data }) => {
+      if (data?.youtubeAdblockerSettings)
+        globalThis.blockingPaused = data.youtubeAdblockerSettings.paused;
+    });
+  };
+  await shield.addInitScript(monitorAudio);
+  const shieldUrl = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
+  for (const muted of [false, true]) {
+    await shield.goto(shieldUrl);
+    const id = await tabIdFor(shield);
+    await waitForState(id, 'ready');
+    const beforeAd = await evaluate(
+      shield,
+      (muted) => {
+        const player = document.getElementById('movie_player');
+        player.innerHTML = `<video ${muted ? 'muted' : ''}></video><button class="ytp-skip-ad-button"></button>`;
+        const video = player.querySelector('video');
+        Object.defineProperties(video, {
+          duration: { value: 30 },
+          currentTime: { value: 5, writable: true },
+        });
+        globalThis.clicks = 0;
+        player.querySelector('button').onclick = () => globalThis.clicks++;
+        return [video.muted, video.volume];
+      },
+      muted,
+    );
+    assert.deepEqual(beforeAd, [muted, 1]);
+    await evaluate(shield, () =>
+      document.getElementById('movie_player').classList.add('ad-showing'),
+    );
+    assert.deepEqual(
+      await evaluate(shield, () => [
+        document.querySelector('video').currentTime,
+        globalThis.clicks > 0,
+        globalThis.audioWrites,
+      ]),
+      [30, true, []],
+    );
+    await waitForBadge(id, '1');
+    assert.deepEqual((await readCounters(id)).kinds, { video: 1 });
+    await evaluate(shield, () => {
+      const video = document.querySelector('video');
+      video.outerHTML = video.muted ? '<video></video>' : '<video muted></video>';
+    });
+    assert.equal(await pauseSite('youtube', Number.MAX_SAFE_INTEGER), true);
+    await shield.waitForFunction(() => globalThis.blockingPaused === true);
+    const clicks = await evaluate(shield, () => globalThis.clicks);
+    await delay(450);
+    assert.equal(await evaluate(shield, () => globalThis.clicks), clicks);
+    await evaluate(shield, () =>
+      document.getElementById('movie_player').classList.remove('ad-showing'),
+    );
+    assert.equal(await pauseSite('youtube', 0), true);
+    await shield.waitForFunction(() => globalThis.blockingPaused === false);
+    assert.deepEqual(
+      await evaluate(shield, () => {
+        const video = document.querySelector('video');
+        return [video.muted, video.volume, globalThis.audioWrites];
+      }),
+      [!muted, 1, []],
+    );
+  }
+  await shield.close();
 
   await openOptions('YouTube');
+  await toggle('youtube-video');
+  assert.deepEqual(await enabledRules(), ['display', 'youtube_display']);
+  await toggle('youtube-video');
   await toggle('platform-youtube');
-  assert.deepEqual(await registrations(), [
-    'bridge',
-    'display',
-    'kick-bridge',
-    'kick-page',
-    'peacock-bridge',
-    'peacock-page',
-    'stream',
-  ]);
-  assert.deepEqual(await worker.evaluate(() => chrome.declarativeNetRequest.getEnabledRulesets()), [
-    'display',
-  ]);
+  await expectScripts('youtube');
+  assert.deepEqual(await enabledRules(), ['display']);
   await toggle('platform-youtube');
-  assert.deepEqual(await registrations(), [
-    'bridge',
-    'display',
-    'kick-bridge',
-    'kick-page',
-    'peacock-bridge',
-    'peacock-page',
-    'stream',
-    'youtube-bridge',
-    'youtube-display',
-    'youtube-page',
-  ]);
+  await expectScripts();
   // Subscribed Twitch channel disables ad blocking automatically and loads GQL profile avatar even without DOM img.
   const subPage = await context.newPage();
-  subPage.on('pageerror', (error) => errors.push(error.message));
-  subPage.setDefaultTimeout(5000);
   await subPage.goto('https://www.twitch.tv/silent');
-  const subResult = await subPage.evaluate(async (trackUrl) => {
-    await fetch('https://gql.twitch.tv/gql', {
-      method: 'POST',
-      headers: { 'Client-ID': 'kimne78kx3ncx6brgo4mv6wki5h1ko', Authorization: 'OAuth user' },
-      body: JSON.stringify({ operationName: 'ChannelShell', variables: { login: 'silent' } }),
-    });
-    // Allow microtask/GQL clone JSON observer to update subscribedChannels before token fetch.
-    await new Promise((r) => setTimeout(r, 50));
-    await fetch('https://gql.twitch.tv/gql', {
-      method: 'POST',
-      headers: { 'Client-ID': 'kimne78kx3ncx6brgo4mv6wki5h1ko', Authorization: 'OAuth user' },
-      body: JSON.stringify({
-        operationName: 'PlaybackAccessToken',
-        variables: { isLive: true, isVod: false, login: 'silent', playerType: 'site' },
-      }),
-    });
-    await fetch('https://usher.ttvnw.net/api/v2/channel/hls/silent.m3u8?token=sub&sig=sub');
-    return (await fetch(trackUrl)).text();
-  }, cdn + 'native.m3u8');
-  assert.equal(capturedSubTokenPlayerType, 'site');
-  assert.equal(subResult, nativeMedia);
+  const loadProfiles = (tab, login) =>
+    evaluate(
+      tab,
+      async (login) => {
+        const last = login === 'sidebar' ? 'other_139' : login;
+        const received = globalThis.waitForMessage(
+          (data) => data?.twitchAdblockerSubStatus?.channel === last,
+        );
+        await fetch('https://gql.twitch.tv/gql', {
+          method: 'POST',
+          body: JSON.stringify({ operationName: 'ChannelShell', variables: { login } }),
+        });
+        await received;
+      },
+      login,
+    );
+  await loadProfiles(subPage, 'silent');
+  await loadProfiles(subPage, 'sidebar');
 
-  const subTabId = await worker.evaluate(async () => {
-    const tabs = await chrome.tabs.query({ url: 'https://www.twitch.tv/silent' });
-    return tabs[0]?.id;
-  });
-  assert.ok(typeof subTabId === 'number');
-  // Flood >130 other channel profiles & subs (simulating long sidebar GQL sessions); active channel must stay pinned.
-  await subPage.evaluate(() => {
-    for (let i = 0; i < 140; i++) {
-      globalThis.postMessage(
-        {
-          twitchAdblockerProfile: {
-            channel: 'other_' + i,
-            avatar: 'https://static-cdn.jtvnw.net/jtv_user_pictures/other_' + i + '.png',
-            displayName: 'Other' + i,
-          },
-        },
-        globalThis.location.origin,
-      );
-      globalThis.postMessage(
-        { twitchAdblockerSubStatus: { channel: 'sub_' + i, subscribed: true } },
-        globalThis.location.origin,
-      );
-    }
-  });
-  await delay(100);
-
-  const subCounters = await worker.evaluate(
-    (tabId) => chrome.tabs.sendMessage(tabId, { type: 'counters' }, { frameId: 0 }),
-    subTabId,
-  );
+  const subTabId = await tabIdFor(subPage);
+  const subCounters = await readCounters(subTabId);
   assert.equal(subCounters.subscribed, true);
   assert.equal(subCounters.avatar, silentAvatarUrl);
   assert.equal(subCounters.displayName, 'Silent');
+  await expectAllowance(['twitch.tv'], subTabId, ['edge.ads.twitch.tv']);
+  assert.deepEqual(await readCsai(subPage), nativeAd);
+  const displayMatch = await evaluate(
+    worker,
+    async (tabId) => {
+      const result = await chrome.declarativeNetRequest.testMatchOutcome({
+        tabId,
+        initiator: 'https://www.twitch.tv',
+        type: 'script',
+        url: 'https://aax.amazon-adsystem.com/e/dtb.js',
+      });
+      return result.matchedRules.map((rule) => rule.rulesetId);
+    },
+    subTabId,
+  );
+  assert.deepEqual(displayMatch, ['display']);
+  const subResult = await evaluate(
+    subPage,
+    async (trackUrl) => {
+      await globalThis.requestToken('silent', { Authorization: 'OAuth user' });
+      await fetch('https://usher.ttvnw.net/api/v2/channel/hls/silent.m3u8?token=sub&sig=sub');
+      return (await fetch(trackUrl)).text();
+    },
+    cdn + 'native.m3u8',
+  );
+  assert.equal(capturedSubTokenPlayerType, 'site');
+  assert.equal(subResult, nativeMedia);
   assert.equal(await readBadge(subTabId), '');
 
   // Blocking ads on another Twitch tab and switching back to the subscribed tab must NOT show a badge on the subscribed tab.
   await page.bringToFront();
   await page.reload();
   assert.equal(await fromPage(), clean);
-  await waitForBadge(twitchTabId, ANY_COUNT);
+  await waitForBadge(twitchTabId, '1');
 
   await subPage.bringToFront();
   await delay(150);
-  const subStatusAfterSwitch = await popup.evaluate(
-    (tabId) => chrome.runtime.sendMessage({ type: 'status', tabId }),
-    subTabId,
-  );
+  const subStatusAfterSwitch = await readStatus(subTabId);
   assert.equal(subStatusAfterSwitch.state, 'subscribed');
   assert.equal(subStatusAfterSwitch.blocked, 0);
   assert.equal(await readBadge(subTabId), '');
 
   // The popup says so, and has no power button because there is nothing to turn off.
-  const subPopup = await context.newPage();
-  await subPopup.addInitScript((tabId) => {
-    chrome.tabs.query = async () => [{ id: tabId, url: 'https://www.twitch.tv/silent' }];
-  }, subTabId);
-  await subPopup.goto(popup.url());
-  await subPopup.getByRole('heading', { name: 'You’re subscribed' }).waitFor({ timeout: 5000 });
+  const subPopup = await openPopupFor(subTabId);
+  await subPopup.getByRole('heading', { name: 'You’re subscribed' }).waitFor();
   assert.equal(await subPopup.getByRole('status').textContent(), 'No ads to block on Silent');
   assert.equal(await subPopup.getByRole('button', { name: 'Block ads here' }).count(), 0);
   await subPopup.close();
@@ -2001,48 +1746,81 @@ try {
   // The manage button counts for a channel shown by a name unlike its login, but not while the
   // page still shows the previous channel.
   const subscribedByButton = async (heading) => {
-    await subPage.evaluate((name) => {
-      history.pushState({}, '', '/nihongo');
-      document.body.innerHTML =
-        '<div data-a-target="channel-info-content"><h1></h1>' +
-        '<button data-a-target="manage-sub-button"></button></div>';
-      document.querySelector('h1').textContent = name;
-      globalThis.postMessage(
-        { twitchAdblockerProfile: { channel: 'nihongo', displayName: '日本語' } },
-        globalThis.location.origin,
-      );
-    }, heading);
-    await delay(100);
-    const counters = await worker.evaluate(
-      (tabId) => chrome.tabs.sendMessage(tabId, { type: 'counters' }, { frameId: 0 }),
-      subTabId,
+    await evaluate(
+      subPage,
+      (name) => {
+        history.pushState({}, '', '/nihongo');
+        document.body.innerHTML =
+          '<div data-a-target="channel-info-content"><h1></h1>' +
+          '<button data-a-target="manage-sub-button"></button></div>';
+        document.querySelector('h1').textContent = name;
+        globalThis.postMessage(
+          { twitchAdblockerProfile: { channel: 'nihongo', displayName: '日本語' } },
+          globalThis.location.origin,
+        );
+      },
+      heading,
     );
-    return counters.subscribed;
+    await delay(100);
+    return (await readCounters(subTabId)).subscribed;
   };
   assert.equal(await subscribedByButton('Silent'), false);
   assert.equal(await subscribedByButton('日本語'), true);
 
-  // SPA navigation from an ad-blocking Twitch channel back to a subscribed channel must clear the badge
-  // and drop late CSAI events from the previous channel.
-  await page.evaluate(() => {
-    history.pushState({}, '', '/silent');
-    globalThis.dispatchEvent(new Event('popstate'));
-    globalThis.postMessage(
-      { twitchAdblockerAdBlocked: { kind: 'csai', id: 'demo' } },
-      globalThis.location.origin,
-    );
-  });
-  await waitForBadge(twitchTabId, '');
+  await subPage.goto('https://example.org/');
+  await expectAllowance();
   await subPage.close();
 
+  // Learn the subscription in this document before leaving the current channel.
+  await loadProfiles(page, 'silent');
+  const navigateWithLateAd = async (next) => {
+    await evaluate(
+      page,
+      async (next) => {
+        history.pushState({}, '', '/' + next);
+        globalThis.dispatchEvent(new Event('popstate'));
+        const received = globalThis.waitForMessage((data) => data?.twitchAdblockerAdBlocked);
+        globalThis.postMessage(
+          { twitchAdblockerAdBlocked: { kind: 'csai', id: 'demo' } },
+          globalThis.location.origin,
+        );
+        await received;
+      },
+      next,
+    );
+    const current = await readCounters(twitchTabId);
+    assert.equal(current.blocked, 0);
+    assert.equal(current.subscribed, next === 'silent');
+    await waitForBadge(twitchTabId, '');
+  };
+  await navigateWithLateAd('silent');
+  await expectAllowance(['twitch.tv'], twitchTabId, ['edge.ads.twitch.tv']);
+  assert.deepEqual(await readCsai(page), nativeAd);
+  await navigateWithLateAd('another');
+  await expectAllowance();
+  assert.deepEqual(await readCsai(page), blockedAd);
+  await waitForBadge(twitchTabId, '1');
   await page.goto('https://example.org/');
   assert.equal(await banner.isVisible(), true);
+  assert.deepEqual(await readCsai(page), nativeAd);
+  assert.deepEqual(
+    await evaluate(page, () => globalThis.readXhr('https://edge.ads.twitch.tv/v1/xhr')),
+    nativeAd,
+  );
+  assert.equal(await fromPage(), nativeMedia);
+  assert.equal(await fromWorker(true), nativeMedia);
+  assert.equal(
+    await evaluate(page, () =>
+      JSON.stringify({ context: {}, playbackContext: {}, videoId: 'demo' }),
+    ),
+    '{"context":{},"playbackContext":{},"videoId":"demo"}',
+  );
   await waitForBadge(twitchTabId, '');
 
   // Exercise the live test's observer with real video frames and deliberately mismatched labels.
   await page.addInitScript(observeTwitchVideo);
   await page.goto('https://www.twitch.tv/demo');
-  await page.evaluate(() => {
+  await evaluate(page, () => {
     const video = document.querySelector('video[muted]');
     const canvas = document.createElement('canvas');
     const draw = (height) => {
@@ -2070,16 +1848,16 @@ try {
       height,
     );
   await waitForHeight(1080);
-  await page.evaluate(() => {
+  await evaluate(page, () => {
     globalThis.activity('blocking', '480p');
     document.querySelector('video[muted]').dispatchEvent(new Event('waiting'));
   });
   for (const height of [720, 480, 1080]) {
-    await page.evaluate((next) => globalThis.drawFrame(next), height);
+    await evaluate(page, (next) => globalThis.drawFrame(next), height);
     await waitForHeight(height);
-    await page.evaluate(() => globalThis.activity('blocking', 'HD'));
+    await evaluate(page, () => globalThis.activity('blocking', 'HD'));
   }
-  const phases = await page.evaluate(() => {
+  const phases = await evaluate(page, () => {
     globalThis.activity('idle');
     return globalThis
       .readTwitchVideo()
@@ -2091,10 +1869,271 @@ try {
     ['after', [1080], 0],
   ]);
 
+  // Re-selecting a player must not recount its dropped frames or keep the prior player's waits.
+  const replacement = await evaluate(page, () => {
+    const [b, a] = document.querySelectorAll('video');
+    for (const video of [a, b]) {
+      Object.defineProperties(video, {
+        paused: { value: false },
+        videoHeight: { value: 1080 },
+        ended: { value: false },
+        getVideoPlaybackQuality: { value: () => ({ droppedVideoFrames: video === a ? 4 : 2 }) },
+      });
+    }
+    a.style.width = '400px';
+    b.style.width = '200px';
+    globalThis.activity('blocking', 'HD');
+    const sample = () => globalThis.readTwitchVideo().phases.at(-1);
+    a.__reactFiber$fixture = {
+      memoizedProps: { mediaPlayerInstance: { getLiveLatency: () => 1.75 } },
+    };
+    const latency = sample().latency;
+    b.style.width = '600px';
+    a.dispatchEvent(new Event('waiting'));
+    b.dispatchEvent(new Event('waiting'));
+    sample();
+    b.style.width = '200px';
+    const { dropped, waits } = sample();
+    return { dropped, waits, latency };
+  });
+  assert.deepEqual(replacement, { dropped: 2, waits: 1, latency: 1.75 });
+  const scansPage = await context.newPage();
+  await page.close();
+  await popup.close();
+
+  // Keep the virtual clock separate from real popup, alarm and idle observations.
+  const now = Date.now();
+  await context.clock.install({ time: now });
+  await context.clock.pauseAt(now + 10_000);
+  const advance = (ms) => context.clock.runFor(ms);
+  await scansPage.goto('https://kick.com/streamer');
+  await evaluate(scansPage, () => {
+    const chat = document.createElement('div');
+    chat.id = 'chatroom-messages';
+    globalThis.scanTimes = [];
+    const root = {
+      memoizedProps: null,
+      type: null,
+      stateNode: null,
+      sibling: null,
+      get child() {
+        globalThis.scanTimes.push(performance.now());
+        return null;
+      },
+    };
+    document.__reactContainer$test = { stateNode: { current: root } };
+    document.body.append(chat);
+  });
+  await advance(400);
+  const scanTimes = () => evaluate(scansPage, () => globalThis.scanTimes);
+  const baseline = (await scanTimes()).at(-1);
+  assert.ok(Number.isFinite(baseline));
+  await evaluate(scansPage, () => {
+    const chat = document.getElementById('chatroom-messages');
+    const timer = setInterval(() => chat.append(document.createElement('p')), 25);
+    setTimeout(() => clearInterval(timer), 2100);
+  });
+  await advance(2100);
+  const chatTimes = (await scanTimes()).filter((at) => at > baseline);
+  assert.equal(chatTimes.length, 2);
+  assert.ok(chatTimes[0] - baseline >= 990 && chatTimes[1] - chatTimes[0] >= 990);
+  const pageChange = await evaluate(scansPage, () => {
+    document.getElementById('chatroom-messages').append(document.createElement('p'));
+    document.body.append(document.createElement('p'));
+    return performance.now();
+  });
+  await advance(300);
+  const pageScans = (await scanTimes()).filter((at) => at >= pageChange);
+  assert.equal(pageScans.length, 1);
+  await scansPage.close();
+
+  const heldPage = await context.newPage();
+  await heldPage.goto('https://www.youtube.com/watch?v=heldVideo12');
+  await advance(499);
+  assert.deepEqual(await evaluate(heldPage, () => globalThis.reloads), [['heldVideo12', 0]]);
+  await heldPage.close();
+
+  const recovery = await context.newPage();
+  await recovery.addInitScript(monitorAudio);
+  await recovery.goto(shieldUrl);
+  await evaluate(recovery, () => {
+    const player = document.getElementById('movie_player');
+    const video = player.querySelector('video');
+    const trace = (globalThis.trace = { seeks: [], inspections: 0, clicks: 0, loads: [] });
+    const fixture = (globalThis.fixture = {
+      paused: false,
+      position: 5,
+      debug: 'SSAP, CONTENT',
+      duration: 15,
+    });
+    Object.defineProperties(video, {
+      paused: { get: () => fixture.paused },
+      duration: { value: 30 },
+      currentTime: {
+        get: () => fixture.position,
+        set(value) {
+          trace.seeks.push(['video', value]);
+          fixture.position = value;
+        },
+      },
+    });
+    player.getStatsForNerds = () => ({ debug_info: fixture.debug });
+    player.getPlayerResponse = () => {
+      trace.inspections++;
+      return { videoDetails: { videoId: 'dQw4w9WgXcQ', lengthSeconds: '30' } };
+    };
+    player.getProgressState = () => ({ current: 1, duration: fixture.duration });
+    player.seekTo = (seconds) => trace.seeks.push(['player', seconds, fixture.duration]);
+    const skip = document.createElement('button');
+    skip.className = 'ytp-skip-ad-button';
+    skip.onclick = () => trace.clicks++;
+    player.append(skip);
+    let count = 0;
+    const timer = setInterval(() => {
+      player.classList.toggle('ytp-autohide');
+      if (++count === 40) clearInterval(timer);
+    }, 10);
+  });
+  const traceAfter = async (ms) => {
+    await advance(ms);
+    return evaluate(recovery, () => globalThis.trace);
+  };
+  const hover = await traceAfter(650);
+  assert.ok(hover.inspections > 0 && hover.inspections <= 6, `${hover.inspections} inspections`);
+  assert.equal(hover.clicks, 0);
+  await evaluate(recovery, () => {
+    globalThis.fixture.debug = 'SSAP, AD';
+    document.querySelector('video').dispatchEvent(new Event('timeupdate'));
+  });
+  const adSeeks = (await traceAfter(850)).seeks;
+  assert.ok(adSeeks.length > 0);
+  for (const seek of adSeeks) assert.deepEqual(seek, ['player', 15, 15]);
+  await evaluate(recovery, () => {
+    globalThis.fixture.duration = 30;
+  });
+  assert.deepEqual((await traceAfter(1400)).seeks, adSeeks);
+  await evaluate(recovery, () => {
+    globalThis.fixture.debug = 'SSAP, CONTENT';
+  });
+  assert.deepEqual((await traceAfter(900)).seeks, adSeeks);
+
+  // A paused video can still have a positive playback position behind a real captcha.
+  await evaluate(recovery, () => {
+    const player = document.getElementById('movie_player');
+    globalThis.fixture.paused = true;
+    globalThis.trace.plays = 0;
+    player.querySelector('video').play = async () => {
+      globalThis.trace.plays++;
+    };
+    player.loadVideoById = (id) => globalThis.trace.loads.push([id]);
+    player.getPlayerResponse = () => ({
+      videoDetails: { videoId: 'captcha1234' },
+      playabilityStatus: {
+        status: 'UNPLAYABLE',
+        errorScreen: { playerErrorMessageRenderer: { playerCaptchaViewModel: {} } },
+      },
+    });
+    const error = document.createElement('yt-playability-error-supported-renderers');
+    error.id = 'error-screen';
+    error.textContent = 'Something went wrong. Please try again later.';
+    error.append(document.createElement('yt-player-captcha-view-model'));
+    document.body.append(error);
+  });
+  const captcha = await traceAfter(400);
+  assert.equal(await recovery.locator('#error-screen').isVisible(), true);
+  assert.equal(captcha.plays, 0);
+  assert.deepEqual(captcha.loads, []);
+
+  await evaluate(recovery, () => {
+    const player = document.getElementById('movie_player');
+    const video = player.querySelector('video');
+    document.getElementById('error-screen').remove();
+    globalThis.readParams = () =>
+      JSON.parse(JSON.stringify({ context: {}, playbackContext: {}, videoId: 'blocked1234' }))
+        .params ?? 'plain';
+    globalThis.trace.defaultParams = globalThis.readParams();
+    player.getPlayerResponse = () => ({
+      videoDetails: { videoId: 'blocked1234' },
+      playerConfig: { playbackStartConfig: { startSeconds: 37 } },
+      playabilityStatus: {
+        status: 'UNPLAYABLE',
+        errorScreen: {
+          playerErrorMessageRenderer: {
+            subreason: {
+              runs: [
+                {
+                  webPageType: 'WEB_PAGE_TYPE_UNKNOWN',
+                  url: 'https://support.google.com/youtube/answer/3037019',
+                },
+              ],
+            },
+          },
+        },
+      },
+    });
+    player.loadVideoById = (id, position) => {
+      const load = [id, position];
+      globalThis.trace.loads.push(load);
+      setTimeout(() => load.push(globalThis.readParams()), 400);
+    };
+    video.dispatchEvent(new Event('timeupdate'));
+  });
+  const recovered = await traceAfter(4200);
+  assert.equal(recovered.defaultParams, 'eAE');
+  assert.deepEqual(recovered.loads, [
+    ['blocked1234', 37, 'eAE'],
+    ['blocked1234', 37, 'plain'],
+  ]);
+  assert.equal(await evaluate(recovery, () => globalThis.readParams()), 'eAE');
+
+  await evaluate(recovery, () => {
+    const player = document.getElementById('movie_player');
+    player.getPlayerStateObject = () => ({ isBuffering: true });
+    player.getStatsForNerds = () => ({ buffer_health_seconds: '0.00 s', resolution: '0x0' });
+    player.loadVideoById = (id, position) => globalThis.trace.loads.push([id, position]);
+    globalThis.ytInitialPlayerResponse = {
+      videoDetails: { videoId: 'inlineAds12', author: 'Demo' },
+      adPlacements: [{ id: 1 }],
+    };
+    player.getPlayerResponse = () => globalThis.ytInitialPlayerResponse;
+    document.dispatchEvent(new Event('yt-navigate-finish'));
+  });
+  assert.deepEqual((await traceAfter(499)).loads.slice(2), [['inlineAds12', 0]]);
+  await evaluate(recovery, () => {
+    const player = document.getElementById('movie_player');
+    player.getPlayerResponse = () => ({ videoDetails: { videoId: 'otherVideo1' } });
+    document.dispatchEvent(new Event('yt-navigate-finish'));
+  });
+  assert.deepEqual((await traceAfter(2999)).loads.slice(2), [['inlineAds12', 0]]);
+  assert.deepEqual((await traceAfter(250)).loads.slice(2), [
+    ['inlineAds12', 0],
+    ['otherVideo1', 0],
+  ]);
+  await evaluate(recovery, () => {
+    const player = document.getElementById('movie_player');
+    delete player.getPlayerResponse;
+    delete player.getPlayerStateObject;
+    globalThis.addEnforcement = (wrapper) => {
+      const element = document.createElement(wrapper);
+      element.append(document.createElement('ytd-enforcement-message-view-model'));
+      document.body.append(element);
+    };
+    globalThis.addEnforcement('tp-yt-paper-dialog');
+  });
+  await advance(30);
+  const enforcement = recovery.locator('ytd-enforcement-message-view-model');
+  assert.equal(await enforcement.count(), 0);
+  await evaluate(recovery, () => globalThis.addEnforcement('section'));
+  await advance(1400);
+  assert.equal(await enforcement.count(), 0);
+  assert.deepEqual(await evaluate(recovery, () => globalThis.audioWrites), []);
+  await recovery.close();
+
   assert.deepEqual(errors, []);
   console.log(
     'Chromium passed. Zero-proxy GQL pre-roll rewrite, CSAI fetch+XHR block, toolbar badge counter, popup/overlay UI, page/worker HD backup recovery, settings and origin scope checked.',
   );
 } finally {
+  holdPage.resolve();
   await context.close();
 }

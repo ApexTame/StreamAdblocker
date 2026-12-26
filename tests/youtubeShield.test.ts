@@ -1,0 +1,307 @@
+import assert from 'node:assert/strict';
+import test, { type TestContext } from 'node:test';
+import { startYouTubePlayerShield } from '../src/platforms/YouTube/playback/playerShield.ts';
+import type {
+  YouTubeBlockEvent,
+  YouTubeHookContext,
+  YouTubeRecoveryMode,
+} from '../src/platforms/YouTube/playback/types.ts';
+import { installGlobals } from './browser.ts';
+
+function setup(
+  t: TestContext,
+  response: unknown = { videoDetails: { videoId: 'demo', lengthSeconds: '30' } },
+) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  t.mock.method(performance, 'now', () => Date.now());
+  const events: YouTubeBlockEvent[] = [];
+  const seeks: number[] = [];
+  const loads: unknown[] = [];
+  const audioWrite = t.mock.fn();
+  const click = t.mock.fn();
+  const makeVideo = (muted: boolean) =>
+    Object.defineProperties(
+      {
+        paused: false,
+        ended: false,
+        readyState: 4,
+        currentTime: 2,
+        duration: 30,
+        isConnected: true,
+        play: t.mock.fn(async () => {}),
+      },
+      {
+        muted: { get: () => muted, set: audioWrite },
+        volume: { get: () => 0.6, set: audioWrite },
+      },
+    );
+  const state = {
+    config: { video: true, banners: true },
+    video: makeVideo(false),
+    ad: false,
+    debug: 'SSAP, CONTENT',
+    duration: 15,
+    response,
+    unavailable: false,
+    error: false,
+    innerError: false,
+    captcha: false,
+    mode: undefined as YouTubeRecoveryMode | undefined,
+  };
+  const error = {
+    style: { display: 'block' },
+    textContent: 'Something went wrong. Please try again later.',
+    querySelector: (selector: string) =>
+      selector.includes('captcha') && state.captcha ? {} : null,
+  };
+  const inner = { ...error, style: { display: 'flex' } };
+  const flexy = {
+    isConnected: true,
+    hasAttribute: () => state.unavailable,
+    removeAttribute: () => {
+      state.unavailable = false;
+    },
+  };
+  const load = (id: string, start?: number) => loads.push([id, start, state.mode]);
+  const player = {
+    classList: { contains: (name: string) => name === 'ad-showing' && state.ad },
+    querySelector(selector: string) {
+      if (selector.startsWith('video')) return state.video;
+      if (selector === '.ytp-error' && state.innerError) return inner;
+      if (selector.includes('skip-ad-button')) return { click };
+      return null;
+    },
+    getPlayerResponse: t.mock.fn(() => state.response),
+    getStatsForNerds: t.mock.fn(() => ({ debug_info: state.debug })),
+    getProgressState: () => ({ current: 2, duration: state.duration }),
+    seekTo: (seconds: number) => seeks.push(seconds),
+    loadVideoById: undefined as typeof load | undefined,
+  };
+  const document = Object.assign(new EventTarget(), {
+    documentElement: {},
+    getElementById: (id: string) =>
+      id === 'movie_player' ? player : id === 'error-screen' && state.error ? error : null,
+    querySelector: (selector: string) => (selector === 'ytd-watch-flexy' ? flexy : null),
+  });
+  let shield: ReturnType<typeof startYouTubePlayerShield> | undefined;
+  t.after(() => {
+    shield?.stop();
+    assert.equal(audioWrite.mock.callCount(), 0);
+  });
+  installGlobals(t, {
+    document,
+    window: globalThis,
+    getComputedStyle: (element: HTMLElement) => element.style,
+    MutationObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+  });
+  const ctx: YouTubeHookContext = {
+    getConfig: () => state.config,
+    allowsAds: () => false,
+    hasAllowedCreators: () => false,
+    isVideoAllowed: () => false,
+    adFreeVideos: new Set(),
+    onBlocked: (event) => events.push(event),
+    onProfile() {},
+    getRecoveryMode: () => state.mode,
+    setRecoveryMode: (mode) => {
+      state.mode = mode;
+    },
+    getInitialAdVideoId: () => undefined,
+    setInitialAdVideoId() {},
+  };
+  return {
+    state,
+    player,
+    error,
+    inner,
+    events,
+    seeks,
+    loads,
+    attachApi() {
+      player.loadVideoById = load;
+    },
+    click,
+    ctx,
+    makeVideo,
+    start: () => {
+      shield = startYouTubePlayerShield(ctx);
+      return shield;
+    },
+    update: () => document.dispatchEvent(new Event('timeupdate')),
+    tick: (ms: number) => t.mock.timers.tick(ms),
+  };
+}
+
+test('one ad retries skip without counting again or writing audio settings across video swaps', (t) => {
+  const { state, start, events, tick, click, makeVideo, update } = setup(t, {
+    videoDetails: { videoId: 'demo', lengthSeconds: '120' },
+  });
+  state.ad = true;
+  start();
+  assert.equal(state.video.currentTime, 30);
+  tick(3000);
+  assert.ok(click.mock.callCount() >= 2);
+  assert.deepEqual(events, [{ source: 'video' }]);
+  state.video = makeVideo(true);
+  state.ad = false;
+  tick(200);
+  assert.equal(state.video.currentTime, 2);
+  state.ad = true;
+  update();
+  tick(700);
+  assert.deepEqual(events, [{ source: 'video' }, { source: 'video' }]);
+});
+
+test('stitched ads survive throttled checks and retry only safe ad seeks until a clean sample', (t) => {
+  const { state, start, player, events, seeks, tick, update } = setup(t);
+  state.debug = 'SSAP, AD';
+  state.video.currentTime = 0.2;
+  start();
+  update();
+  tick(180);
+  assert.equal(player.getPlayerResponse.mock.callCount(), 2);
+  assert.equal(player.getStatsForNerds.mock.callCount(), 1);
+  assert.deepEqual(seeks, [15]);
+  state.video.currentTime = 2;
+  tick(600);
+  assert.deepEqual(seeks, [15, 15]);
+  state.duration = 30;
+  tick(3000);
+  assert.deepEqual(seeks, [15, 15]);
+  assert.equal(state.video.currentTime, 2);
+  assert.deepEqual(events, [{ source: 'video' }]);
+  state.debug = 'SSAP, CONTENT';
+  tick(700);
+  state.debug = 'SSAP, AD';
+  update();
+  tick(700);
+  assert.equal(events.length, 2);
+});
+
+test('a captcha protects a paused player from unmasking, resume and reload', (t) => {
+  const { state, start, error, events, attachApi, loads, tick } = setup(t, refusedResponse());
+  state.video.paused = true;
+  state.error = state.unavailable = state.captcha = true;
+  attachApi();
+  start();
+  tick(3000);
+  assert.equal(error.style.display, 'block');
+  assert.equal(state.unavailable, true);
+  assert.equal(state.video.play.mock.callCount(), 0);
+  assert.deepEqual(loads, []);
+  assert.deepEqual(events, []);
+});
+
+test('a captcha response restores a reused error screen before its challenge mounts', (t) => {
+  const { state, start, error, events, tick, update } = setup(t);
+  state.video.paused = true;
+  state.error = state.unavailable = true;
+  start();
+  assert.equal(error.style.display, 'none');
+  assert.equal(state.unavailable, false);
+  state.unavailable = true;
+  state.response = refusedResponse(true);
+  update();
+  tick(700);
+  assert.equal(error.style.display, 'block');
+  assert.equal(state.unavailable, true);
+  assert.equal(state.video.play.mock.callCount(), 1);
+  assert.deepEqual(events, [{ source: 'video' }]);
+});
+
+test('disabling video and stopping restore the original error containers', async (t) => {
+  const { state, start, error, inner } = setup(t);
+  state.error = state.innerError = true;
+  const shield = start();
+  const refresh = async () => {
+    shield.refresh();
+    await Promise.resolve();
+  };
+  for (const banners of [false, true]) {
+    assert.equal(error.style.display, 'none');
+    assert.equal(inner.style.display, 'none');
+    state.config = { video: false, banners };
+    await refresh();
+    assert.equal(error.style.display, 'block');
+    assert.equal(inner.style.display, 'flex');
+    state.config.video = true;
+    await refresh();
+  }
+  assert.equal(inner.style.display, 'none');
+  inner.style.display = 'grid';
+  shield.stop();
+  assert.equal(error.style.display, 'block');
+  assert.equal(inner.style.display, 'grid');
+});
+
+function refusedResponse(captcha = false) {
+  return {
+    videoDetails: { videoId: 'demo' },
+    playerConfig: { playbackStartConfig: { startSeconds: 12 } },
+    playabilityStatus: {
+      status: 'UNPLAYABLE',
+      errorScreen: {
+        playerErrorMessageRenderer: {
+          playerCaptchaViewModel: captcha ? {} : undefined,
+          reason: {
+            webPageType: 'WEB_PAGE_TYPE_UNKNOWN',
+            url: 'https://support.google.com/youtube/answer/3037019',
+          },
+        },
+      },
+    },
+  };
+}
+
+test('a late reload method still gets both recovery attempts and the requested start time', (t) => {
+  const { state, start, attachApi, loads, events, tick } = setup(t, refusedResponse());
+  state.video.paused = true;
+  start();
+  tick(400);
+  assert.deepEqual(events, []);
+  assert.equal(state.mode, undefined);
+  attachApi();
+  tick(200);
+  tick(1600);
+  tick(1600);
+  assert.deepEqual(loads, [
+    ['demo', 12, 'noAds'],
+    ['demo', 12, 'plain'],
+  ]);
+  assert.deepEqual(events, [{ source: 'video' }, { source: 'video' }]);
+  assert.equal(state.mode, undefined);
+});
+
+test('a missing player API stops polling but can still recover on a later player event', (t) => {
+  const { state, start, player, events, attachApi, loads, tick, update } = setup(
+    t,
+    refusedResponse(),
+  );
+  state.video.paused = true;
+  start();
+  tick(2000);
+  const inspections = player.getPlayerResponse.mock.callCount();
+  tick(3000);
+  assert.equal(player.getPlayerResponse.mock.callCount(), inspections);
+  assert.deepEqual(events, []);
+  attachApi();
+  update();
+  tick(200);
+  assert.deepEqual(loads, [['demo', 12, 'noAds']]);
+});
+
+test('an allowed creator keeps its pending ad-supported reload until the API is ready', (t) => {
+  const { ctx, start, attachApi, loads, events, tick, update } = setup(t, refusedResponse());
+  ctx.allowsAds = () => true;
+  ctx.adFreeVideos.add('demo');
+  start();
+  attachApi();
+  update();
+  tick(200);
+  assert.deepEqual(loads, [['demo', 12, undefined]]);
+  assert.equal(ctx.adFreeVideos.has('demo'), false);
+  assert.deepEqual(events, []);
+});

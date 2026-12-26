@@ -1,3 +1,5 @@
+import { setBounded } from '../../../shared/bounded.ts';
+
 // Minimal empty fMP4 init segment (ftyp + moov with mp4a and avc1 tracks, zero samples)
 // and minimal valid MPEG-TS (PAT + PMT with MPEG-2 CRC32) for .ts live streams.
 // Used only as a last-resort fallback when an ad segment cannot be replaced by a live
@@ -98,22 +100,20 @@ export function blankSegmentResponse(uri = '', format?: BlankFormat): Response {
 }
 
 export function createBlankRegistry(limit = 400) {
-  const uris = new Map<string, BlankFormat>();
+  const uris = new Map<string, { channel: string; format: BlankFormat }>();
   return {
-    add(uri: string, format?: BlankFormat) {
+    add(uri: string, channel: string, format?: BlankFormat) {
       const resolved: BlankFormat = format ?? (MP4_URI_PATTERN.test(uri) ? 'mp4' : 'ts');
-      uris.delete(uri);
-      uris.set(uri, resolved);
-      if (uris.size > limit) uris.delete(uris.keys().next().value!);
+      setBounded(uris, uri, { channel, format: resolved }, limit);
     },
-    get(uri: string): BlankFormat | undefined {
+    get(uri: string) {
       return uris.get(uri);
     },
-    has(uri: string) {
-      return uris.has(uri);
-    },
-    clear() {
-      uris.clear();
+    clear(channel?: string) {
+      if (!channel) return uris.clear();
+      for (const [uri, blank] of uris) {
+        if (blank.channel === channel) uris.delete(uri);
+      }
     },
   };
 }

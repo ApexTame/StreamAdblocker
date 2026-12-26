@@ -41,6 +41,7 @@ export function findLiveCatchUpTarget(
 }
 
 export interface ContinuityOptions {
+  isBypassed?: () => boolean;
   shouldCatchUp?: () => boolean;
   onCatchUp?: () => void;
 }
@@ -50,20 +51,34 @@ export interface ContinuityOptions {
 // The timer only runs while a video is playing. A player may start before it joins the page,
 // where its play event is missed, so later playback events also start the timer.
 export function startGapJumper(options: ContinuityOptions = {}) {
-  const seen = new WeakMap<HTMLVideoElement, { time: number; ticks: number }>();
+  let seen = new WeakMap<HTMLVideoElement, { time: number; ticks: number }>();
   const lastCatchUp = new WeakMap<HTMLVideoElement, number>();
   let timer: number | undefined;
 
   const stop = () => {
     window.clearInterval(timer);
     timer = undefined;
+    seen = new WeakMap();
   };
 
   const tick = () => {
+    if (options.isBypassed?.()) return stop();
     let playing = false;
-    const allowCatchUp = options.shouldCatchUp?.() ?? false;
+    const videos = document.querySelectorAll('video');
+    let catchUpVideo: HTMLVideoElement | undefined;
+    if (options.shouldCatchUp?.()) {
+      let largest = -1;
+      for (const video of videos) {
+        if (video.paused || video.ended || Number.isFinite(video.duration)) continue;
+        const area = video.clientWidth * video.clientHeight;
+        if (!catchUpVideo || area > largest) {
+          largest = area;
+          catchUpVideo = video;
+        }
+      }
+    }
     const now = Date.now();
-    for (const video of document.querySelectorAll('video')) {
+    for (const video of videos) {
       if (!video.paused) playing = true;
       try {
         if (video.paused || video.seeking || video.ended || video.readyState < 2) {
@@ -71,12 +86,7 @@ export function startGapJumper(options: ContinuityOptions = {}) {
           continue;
         }
         const time = video.currentTime;
-        const isLiveStream = !Number.isFinite(video.duration);
-        if (
-          allowCatchUp &&
-          isLiveStream &&
-          now - (lastCatchUp.get(video) ?? 0) >= CATCHUP_COOLDOWN_MS
-        ) {
+        if (video === catchUpVideo && now - (lastCatchUp.get(video) ?? 0) >= CATCHUP_COOLDOWN_MS) {
           const liveTarget = findLiveCatchUpTarget(video.buffered, time);
           if (liveTarget !== undefined) {
             lastCatchUp.set(video, now);
@@ -104,6 +114,7 @@ export function startGapJumper(options: ContinuityOptions = {}) {
   };
 
   const start = () => {
+    if (timer === undefined && options.isBypassed?.()) return;
     timer ??= window.setInterval(tick, TICK_MS);
   };
   for (const type of START_EVENTS) document.addEventListener(type, start, true);

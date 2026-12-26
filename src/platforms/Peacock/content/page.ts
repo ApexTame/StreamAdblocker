@@ -1,5 +1,6 @@
 import { savePageCache } from '../../../shared/pageCache.ts';
 import { readPauseHint } from '../../../shared/pause.ts';
+import { asRecord, isRecord } from '../../../shared/record.ts';
 import type { Activity } from '../../../shared/types.ts';
 import { peacockAssetFromUrl } from '../channel.ts';
 import { installPeacockCvsdkHook } from '../playback/cvsdkHook.ts';
@@ -9,27 +10,21 @@ import type { PeacockBlockEvent, PeacockRuntimeConfig } from '../playback/types.
 const PAGE_GUARD = Symbol.for('streamAdblocker.peacockPage.v1');
 const CONFIG_CACHE_KEY = 'ta_peacock_settings_cache';
 
-const DEFAULT_CONFIG: PeacockRuntimeConfig = {
-  vod: true,
-  live: true,
-};
+const DEFAULT_CONFIG = { vod: true, live: true };
+const PAUSED_CONFIG = { vod: false, live: false };
 
-const PAUSED_CONFIG: PeacockRuntimeConfig = {
-  vod: false,
-  live: false,
-};
+function readConfig(value: unknown): PeacockRuntimeConfig | undefined {
+  const config = asRecord(value);
+  if (typeof config?.vod !== 'boolean' || typeof config.live !== 'boolean') return undefined;
+  return { vod: config.vod, live: config.live };
+}
 
 function readCachedConfig(): PeacockRuntimeConfig {
   try {
     const raw = window.localStorage.getItem(CONFIG_CACHE_KEY);
-    if (!raw) return { ...DEFAULT_CONFIG };
-    const parsed = JSON.parse(raw) as Partial<PeacockRuntimeConfig>;
-    return {
-      vod: typeof parsed.vod === 'boolean' ? parsed.vod : DEFAULT_CONFIG.vod,
-      live: typeof parsed.live === 'boolean' ? parsed.live : DEFAULT_CONFIG.live,
-    };
+    return raw ? (readConfig(JSON.parse(raw)) ?? DEFAULT_CONFIG) : DEFAULT_CONFIG;
   } catch {
-    return { ...DEFAULT_CONFIG };
+    return DEFAULT_CONFIG;
   }
 }
 
@@ -37,26 +32,29 @@ function installPeacockPage(): void {
   const state = {
     config: readCachedConfig(),
     paused: readPauseHint() > 0,
-    lastReportedKey: '',
-    lastReportedAt: 0,
+    lastTitle: '',
+    lastReportedAt: { vod: -Infinity, live: -Infinity },
   };
 
   function reportBlocked(event: PeacockBlockEvent): void {
-    const id = peacockAssetFromUrl(location.href) ?? 'peacock';
-    const key = `${id}:${event.source}`;
+    if (state.lastTitle !== location.pathname) {
+      state.lastTitle = location.pathname;
+      state.lastReportedAt = { vod: -Infinity, live: -Infinity };
+    }
     const now = performance.now();
     // Deduplicate simultaneous OVP playout + CVSDK adsDisabled hits for the same playback start.
-    if (key === state.lastReportedKey && now - state.lastReportedAt < 3_000) return;
-    state.lastReportedKey = key;
-    state.lastReportedAt = now;
+    if (now - state.lastReportedAt[event.source] < 3_000) return;
+    state.lastReportedAt[event.source] = now;
 
     const activity: Activity = {
-      id,
+      id: peacockAssetFromUrl(location.href) ?? 'peacock',
       state: 'blocking',
       source: event.source,
-      ...(event.quality ? { quality: event.quality } : {}),
     };
-    window.postMessage({ peacockAdblockerActivity: activity }, location.origin);
+    window.postMessage(
+      { peacockAdblockerActivity: activity, path: location.pathname },
+      location.origin,
+    );
   }
 
   const hookContext = {
@@ -67,22 +65,17 @@ function installPeacockPage(): void {
   installPeacockCvsdkHook(hookContext);
   installPeacockNetworkHook(hookContext);
 
-  function applyIncomingSettings(raw: unknown): void {
-    if (typeof raw !== 'object' || raw === null) return;
-    const next = raw as Partial<PeacockRuntimeConfig> & { paused?: unknown };
-    state.paused = next.paused === true;
-    state.config = {
-      vod: typeof next.vod === 'boolean' ? next.vod : state.config.vod,
-      live: typeof next.live === 'boolean' ? next.live : state.config.live,
-    };
-    savePageCache(CONFIG_CACHE_KEY, state.config);
-  }
-
   window.addEventListener('message', (event) => {
-    if (event.source !== window || event.origin !== location.origin || !event.data) return;
-    if ('peacockAdblockerSettings' in event.data) {
-      applyIncomingSettings(event.data.peacockAdblockerSettings);
+    if (event.source !== window || event.origin !== location.origin || !isRecord(event.data)) {
+      return;
     }
+    const next = asRecord(event.data.peacockAdblockerSettings);
+    if (typeof next?.paused !== 'boolean') return;
+    const config = readConfig(next);
+    if (!config) return;
+    state.paused = next.paused;
+    state.config = config;
+    savePageCache(CONFIG_CACHE_KEY, config);
   });
 
   window.postMessage({ peacockAdblockerGetSettings: true }, location.origin);

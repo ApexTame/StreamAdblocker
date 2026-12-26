@@ -83,8 +83,8 @@ export type PlatformTotals = Record<PlatformId, number>;
 const TOTAL_BLOCKED_KEY = 'totalBlocked';
 export const BLOCKED_BY_PLATFORM_KEY = 'blockedByPlatform';
 
-function sanitizeCount(raw: unknown): number {
-  return typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 0;
+export function sanitizeCount(raw: unknown): number {
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
 }
 
 export function parsePlatformTotals(raw: unknown, legacyTotal?: unknown): PlatformTotals {
@@ -97,7 +97,7 @@ export function parsePlatformTotals(raw: unknown, legacyTotal?: unknown): Platfo
       youtube: sanitizeCount(candidate.youtube),
     };
   }
-  // Legacy single totalBlocked only tracked Twitch before Kick, Peacock, and YouTube were added.
+  // The legacy total has no per-site breakdown. Preserve it in the original Twitch counter.
   return {
     twitch: sanitizeCount(legacyTotal),
     kick: 0,

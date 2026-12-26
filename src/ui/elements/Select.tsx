@@ -11,7 +11,6 @@ interface SelectProps<Value extends string> {
   options: readonly SelectOption<Value>[];
   /** Missing while the current state is none of the options. */
   value?: Value | undefined;
-  /** What the closed box shows. */
   text: string;
   disabled?: boolean | undefined;
   onChange: (value: Value) => void;

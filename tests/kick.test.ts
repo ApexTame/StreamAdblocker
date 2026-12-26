@@ -93,9 +93,15 @@ test('rewriteKickAds trims leading VOD pre-roll segments and adjusts HLS sequenc
   assert.ok(result.playlist.includes('#EXT-X-MEDIA-SEQUENCE:1'));
   assert.ok(result.playlist.includes('#EXT-X-DISCONTINUITY-SEQUENCE:1'));
   assert.ok(result.playlist.includes('seg0.ts'));
+
+  const preserved = rewriteKickAds(playlist, source, KICK_AD_DOMAINS, true);
+  assert.deepEqual(preserved.segments, []);
+  assert.ok(preserved.playlist.includes('#EXT-X-MEDIA-SEQUENCE:0'));
+  assert.ok(preserved.playlist.includes('#EXT-X-GAP\nhttps://pubads.g.doubleclick.net/ad/seg1.ts'));
+  assert.ok(preserved.playlist.includes('seg0.ts'));
 });
 
-test('rewriteKickAds marks mid-roll or separate-audio ad segments with #EXT-X-GAP and version 8', () => {
+test('rewriteKickAds marks mid-roll ad segments with #EXT-X-GAP and version 8', () => {
   const source = 'https://stream.kick.com/ivs/v1/123/media/hls/1080p.m3u8';
   const playlist = [
     '#EXTM3U',
@@ -112,63 +118,86 @@ test('rewriteKickAds marks mid-roll or separate-audio ad segments with #EXT-X-GA
   assert.equal(result.segments.length, 1);
   assert.ok(result.playlist.includes('#EXT-X-VERSION:8'));
   assert.ok(result.playlist.includes('#EXT-X-GAP\nhttps://imasdk.googleapis.com/ad/midroll.ts'));
-
-  const preserved = rewriteKickAds(playlist, source, KICK_AD_DOMAINS, true);
-  assert.equal(preserved.segments.length, 0);
-  assert.ok(preserved.playlist.includes('#EXT-X-GAP'));
 });
 
-test('createLiveAdSource resolves clean live-video.net masters and rejects dirty or untrusted playlists', async () => {
-  const masterUrl = 'https://fa723fc1b171.us-west-2.playback.live-video.net/api/video/v1/demo.m3u8';
-  const fetchClean: typeof fetch = async () =>
-    new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6000000\n1080p/index.m3u8', {
-      status: 200,
-    });
-  const resolveClean = createLiveAdSource(fetchClean, async () => ({
-    id: 1,
-    user_id: 2,
-    slug: 'demo',
-    playback_url: masterUrl,
-    livestream: { session_title: 'Live' },
-  }));
+const masterUrl = 'https://fa723fc1b171.us-west-2.playback.live-video.net/api/video/v1/demo.m3u8';
+const cleanMaster = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6000000\n1080p/index.m3u8';
+const channel = async (playback_url = masterUrl) => ({
+  id: 1,
+  user_id: 2,
+  slug: 'demo',
+  playback_url,
+  livestream: { session_title: 'Live' },
+});
 
-  const live = await resolveClean('demo', new AbortController().signal);
+test('createLiveAdSource accepts only clean, trusted masters including redirects', async (t) => {
+  const signal = new AbortController().signal;
+  const resolve = (request: typeof fetch, url = masterUrl) =>
+    createLiveAdSource(request, () => channel(url))('demo', signal);
+  const live = await resolve(async () => new Response(cleanMaster));
   assert.equal(live?.address, masterUrl);
-  assert.ok(
-    live?.playlist.includes(
-      'https://fa723fc1b171.us-west-2.playback.live-video.net/api/video/v1/1080p/index.m3u8',
-    ),
-  );
+  assert.ok(live?.playlist.includes(new URL('1080p/index.m3u8', masterUrl).href));
 
-  const fetchDirty: typeof fetch = async () =>
-    new Response('#EXTM3U\n#EXT-X-CUE-OUT:30\n#EXT-X-STREAM-INF:BANDWIDTH=6000000\n1080p.m3u8', {
-      status: 200,
-    });
-  const resolveDirty = createLiveAdSource(fetchDirty, async () => ({
-    id: 1,
-    user_id: 2,
-    slug: 'demo',
-    playback_url: masterUrl,
-    livestream: { session_title: 'Live' },
-  }));
-  assert.equal(await resolveDirty('demo', new AbortController().signal), undefined);
+  const dirty = cleanMaster.replace('#EXTM3U', '#EXTM3U\n#EXT-X-CUE-OUT:30');
+  assert.equal(await resolve(async () => new Response(dirty)), undefined);
+
+  const foreign = 'https://live-video.net.example/demo.m3u8';
+  const redirect = t.mock.fn(async () =>
+    Object.defineProperty(new Response(cleanMaster), 'url', { value: foreign }),
+  );
+  assert.equal(await resolve(redirect, foreign), undefined);
+  assert.equal(redirect.mock.callCount(), 0);
+  assert.equal(await resolve(redirect), undefined);
+  assert.equal(redirect.mock.callCount(), 1);
+});
+
+test('a rejected cached IVS address gets one fresh lookup within the original deadline', async () => {
+  const fresh = masterUrl + '?fresh';
+  let lookups = 0;
+  const requests: string[] = [];
+  const signals: (AbortSignal | null | undefined)[] = [];
+  const resolve = createLiveAdSource(
+    async (input, init) => {
+      requests.push(String(input));
+      signals.push(init?.signal);
+      return requests.length > 1 && String(input) === masterUrl
+        ? new Response(null, { status: 403 })
+        : new Response(cleanMaster);
+    },
+    (_, signal) => {
+      signals.push(signal);
+      return channel(++lookups === 1 ? masterUrl : fresh);
+    },
+  );
+  const signal = new AbortController().signal;
+  assert.equal((await resolve('demo', signal))?.address, masterUrl);
+  signals.length = 0;
+  assert.equal((await resolve('demo', signal))?.address, fresh);
+  assert.ok(signals[0]);
+  assert.equal(signals.length, 3);
+  assert.ok(signals.every((deadline) => deadline === signals[0]));
+  assert.equal((await resolve('demo', signal))?.address, fresh);
+  assert.equal(lookups, 2);
+  assert.deepEqual(requests, [masterUrl, masterUrl, fresh, fresh]);
 });
 
 test('rewriteKickAds marks CloudFront MediaTailor VOD ad segments while preserving stream.kick.com content', () => {
   const source =
     'https://d26yk4zpyhjeeq.cloudfront.net/v1/manifest/abc123/production-kick-vod/sess-1/0.m3u8';
+  const ad = '../../../../segment/abc123/production-kick-vod/sess-1/0/';
+  const content = 'https://stream.kick.com/0ad6/ivs/v1/1962/chan/2026/12/13/media/hls/1080p60/0.ts';
   const playlist = [
     '#EXTM3U',
     '#EXT-X-VERSION:3',
     '#EXT-X-PLAYLIST-TYPE:EVENT',
     '#EXT-X-DISCONTINUITY',
     '#EXTINF:2.0,',
-    '../../../../segment/abc123/production-kick-vod/sess-1/0/0',
+    ad + '0',
     '#EXTINF:2.0,',
-    '../../../../segment/abc123/production-kick-vod/sess-1/0/1',
+    ad + '1',
     '#EXT-X-DISCONTINUITY',
     '#EXTINF:12.5,',
-    'https://stream.kick.com/0ad6/ivs/v1/1962/chan/2026/12/13/media/hls/1080p60/0.ts',
+    content,
   ].join('\n');
 
   const result = rewriteKickAds(playlist, source, KICK_AD_DOMAINS);
@@ -178,35 +207,27 @@ test('rewriteKickAds marks CloudFront MediaTailor VOD ad segments while preservi
     'd26yk4zpyhjeeq.cloudfront.net/v1/segment/abc123/production-kick-vod/sess-1/0/0',
   );
   assert.ok(result.playlist.includes('#EXT-X-VERSION:8'));
-  assert.ok(
-    result.playlist.includes(
-      '#EXT-X-GAP\n../../../../segment/abc123/production-kick-vod/sess-1/0/0',
-    ),
-  );
-  assert.ok(
-    !result.playlist.includes(
-      '#EXT-X-GAP\nhttps://stream.kick.com/0ad6/ivs/v1/1962/chan/2026/12/13/media/hls/1080p60/0.ts',
-    ),
-  );
+  assert.ok(result.playlist.includes(`#EXT-X-GAP\n${ad}0`));
+  assert.ok(result.playlist.includes(`#EXT-X-GAP\n${ad}1`));
+  assert.ok(result.playlist.includes(`#EXTINF:12.5,\n${content}`));
 });
 
 test('createVodAdSource derives clean master.m3u8 from VOD thumbnail, DVR, or MediaTailor manifest URLs', async () => {
-  const derivedMaster = 'https://stream.kick.com/ivs/v1/999/2026/media/hls/master.m3u8';
+  const media = 'https://stream.kick.com/ivs/v1/999/2026/media/';
+  const derivedMaster = media + 'hls/master.m3u8';
   const resolveVod = createVodAdSource(async (input) => {
     assert.equal(String(input), derivedMaster);
-    return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5000000\n1080p.m3u8', {
-      status: 200,
-    });
+    return new Response(cleanMaster);
   });
 
-  const result = await resolveVod(
-    'demo',
-    { video_id: 'vid-1' },
-    { thumbnail: 'https://stream.kick.com/ivs/v1/999/2026/media/thumbnails/thumb0.jpg' },
-    'vid-1',
-    new AbortController().signal,
-  );
-  assert.equal(result?.address, derivedMaster);
+  const signal = new AbortController().signal;
+  for (const [id, playback] of Object.entries({
+    thumb: { thumbnail: media + 'thumbnails/thumb0.jpg' },
+    dvr: { dvr: media + 'hls/1080p60/index-dvr.m3u8' },
+  })) {
+    const result = await resolveVod('demo', { video_id: id }, playback, id, signal);
+    assert.equal(result?.address, derivedMaster);
+  }
 
   const manifestUrl = 'https://web.kick.com/api/v1/stream/manifest.m3u8?init=tok';
   const variantUrl =
@@ -215,9 +236,7 @@ test('createVodAdSource derives clean master.m3u8 from VOD thumbnail, DVR, or Me
   const resolveEndedVod = createVodAdSource(async (input) => {
     const href = String(input);
     if (href === manifestUrl) {
-      return new Response(`#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5000000\n${variantUrl}`, {
-        status: 200,
-      });
+      return new Response(`#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5000000\n${variantUrl}`);
     }
     if (href === variantUrl) {
       return new Response(
@@ -229,13 +248,10 @@ test('createVodAdSource derives clean master.m3u8 from VOD thumbnail, DVR, or Me
           '#EXTINF:12.5,',
           'https://stream.kick.com/0ad6/ivs/v1/999/2026/media/hls/1080p60/0.ts',
         ].join('\n'),
-        { status: 200 },
       );
     }
     assert.equal(href, endedMaster);
-    return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5000000\n1080p.m3u8', {
-      status: 200,
-    });
+    return new Response(cleanMaster);
   });
 
   const endedResult = await resolveEndedVod(
@@ -243,7 +259,7 @@ test('createVodAdSource derives clean master.m3u8 from VOD thumbnail, DVR, or Me
     { video_id: 'vid-2' },
     { thumbnail: '', vod: manifestUrl },
     'vid-2',
-    new AbortController().signal,
+    signal,
   );
   assert.equal(endedResult?.address, endedMaster);
   assert.equal(endedResult?.inspectedSegments?.length, 1);

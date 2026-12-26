@@ -1,5 +1,8 @@
-import { GQL_URL } from '../../../api/Twitch/gql.ts';
-import { isActivity, isAdBlockedEvent, type Activity } from '../../../shared/types.ts';
+import { hasSessionHeaders, postGql, type GqlHeaders } from '../../../api/Twitch/gql.ts';
+import { addBounded, setBounded } from '../../../shared/bounded.ts';
+import { isRecord } from '../../../shared/record.ts';
+import { isActivity, type Activity } from '../../../shared/types.ts';
+import { isChannelName } from '../channel.ts';
 import type { Catalog } from '../playback/playback.ts';
 import { classifyWorkerTarget, extractImportedUrls } from './compat.ts';
 import type { NativeXhrMethods } from './xhrBlock.ts';
@@ -8,18 +11,66 @@ const MAX_INSPECT_BLOB_BYTES = 2 * 1024 * 1024;
 const PATCHED_BLOB_TTL_MS = 10_000;
 const SOURCE_REVOKE_GRACE_MS = 1_000;
 
+function playbackPayload(body: unknown): object | undefined {
+  if (typeof body !== 'string' || body.length > 4096) return;
+  let payload: unknown;
+  try {
+    payload = JSON.parse(body);
+  } catch {
+    return;
+  }
+  if (!isRecord(payload)) return;
+  const { operationName, query, variables, extensions } = payload;
+  if (
+    typeof query === 'string' &&
+    /^query \{ user\(login: "\w{1,25}"\) \{ stream \{ archiveVideo /.test(query)
+  )
+    return { query };
+  if (
+    !isRecord(variables) ||
+    typeof variables.playerType !== 'string' ||
+    typeof variables.platform !== 'string'
+  )
+    return;
+  const { isLive, isVod, login, vodID } = variables;
+  const live = isLive === true && isVod === false && isChannelName(login);
+  const vod =
+    isVod === true && isLive === false && typeof vodID === 'string' && /^\d+$/.test(vodID);
+  if (!live && !vod) return;
+  if (
+    operationName === 'PlaybackAccessToken_Template' &&
+    typeof query === 'string' &&
+    query.startsWith('query PlaybackAccessToken_Template(')
+  ) {
+    return { operationName, variables, query };
+  }
+  if (
+    operationName === 'PlaybackAccessToken' &&
+    isRecord(extensions) &&
+    isRecord(extensions.persistedQuery)
+  ) {
+    const { version, sha256Hash } = extensions.persistedQuery;
+    if (version === 1 && typeof sha256Hash === 'string' && /^[a-f0-9]{64}$/.test(sha256Hash)) {
+      return { operationName, variables, extensions: { persistedQuery: { version, sha256Hash } } };
+    }
+  }
+}
+
 interface WorkerHookOptions {
   workerSource: string;
   nativeFetch: typeof window.fetch;
   xhr: NativeXhrMethods;
   catalog: Catalog;
-  buildStateMessage: () => object;
+  getState: () => { bypass: boolean; vod: boolean; revision: number };
+  headers: GqlHeaders;
+  isBypassed: (channel: string) => boolean;
   onActivity: (activity: Activity) => void;
   onAdBlocked: (kind: 'csai') => void;
 }
 
 export interface WorkerHookHandle {
   broadcastState: () => void;
+  updatePolicy: (channel: string, allowed: boolean) => void;
   dispose: () => void;
 }
 
@@ -28,32 +79,35 @@ export function installWorkerHook({
   nativeFetch,
   xhr,
   catalog,
-  buildStateMessage,
+  getState,
+  headers,
+  isBypassed,
   onActivity,
   onAdBlocked,
 }: WorkerHookOptions): WorkerHookHandle {
-  const workers = new Set<Worker>();
+  const workers = new Map<
+    Worker,
+    { dispose: () => void; channels: Set<string>; port: MessagePort }
+  >();
   const blobSources = new Map<string, Blob>();
   const pendingRevokes = new Map<string, number>();
   const pendingSourceEvictions = new Map<string, number>();
   const nativeCreateUrl = URL.createObjectURL.bind(URL);
   const nativeRevokeUrl = URL.revokeObjectURL.bind(URL);
 
-  function postState(worker: Worker, message: object): void {
-    try {
-      worker.postMessage(message);
-    } catch {
-      workers.delete(worker);
-    }
+  function stateMessage() {
+    return { twitchAdblockerState: { ...getState(), hasSession: hasSessionHeaders(headers) } };
   }
 
-  function broadcastState(target?: Worker): void {
-    const message = buildStateMessage();
-    if (target) {
-      postState(target, message);
-      return;
+  function broadcastState(): void {
+    const message = stateMessage();
+    for (const [worker, { dispose }] of workers) {
+      try {
+        worker.postMessage(message);
+      } catch {
+        dispose();
+      }
     }
-    for (const worker of workers) postState(worker, message);
   }
 
   function schedulePatchedRevoke(url: string): void {
@@ -87,11 +141,7 @@ export function installWorkerHook({
         window.clearTimeout(staleEviction);
         pendingSourceEvictions.delete(url);
       }
-      blobSources.set(url, value);
-      if (blobSources.size > 40) {
-        const oldest = blobSources.keys().next().value;
-        if (oldest !== undefined) blobSources.delete(oldest);
-      }
+      setBounded(blobSources, url, value, 40);
     }
     return url;
   };
@@ -140,60 +190,65 @@ export function installWorkerHook({
     }
   }
 
-  function attachBridge(worker: Worker): void {
-    worker.addEventListener(
-      'message',
-      (event) => {
-        const activity = event.data?.twitchAdblockerActivity;
-        if (isActivity(activity)) {
-          event.stopImmediatePropagation();
-          onActivity(activity);
-          return;
-        }
+  function attachBridge(worker: Worker): () => void {
+    const { port1, port2 } = new MessageChannel();
+    const channels = new Set<string>();
+    const pending = new Set<AbortController>();
+    function dispose() {
+      workers.delete(worker);
+      port1.close();
+      for (const request of pending) request.abort();
+      pending.clear();
+    }
+    // Only the injected script receives this port. Ordinary player messages cannot
+    // trigger authenticated GraphQL requests or read our replies.
+    port1.onmessage = ({ data, ports }: MessageEvent<unknown>) => {
+      const reply = ports[0];
+      const state = getState();
+      const respond = (value?: unknown) => {
+        reply?.postMessage(value);
+        reply?.close();
+      };
+      if (!isRecord(data) || data.revision !== state.revision) return respond();
+      if (!reply) {
+        if (state.bypass) return;
+        if (isActivity(data.activity)) onActivity(data.activity);
+        else if (data.kind === 'csai') onAdBlocked(data.kind);
+        return;
+      }
+      if (typeof data.key === 'string') return respond(catalog.get(data.key));
+      if (isChannelName(data.channel)) {
+        addBounded(channels, data.channel, 160);
+        return respond(isBypassed(data.channel));
+      }
+      if (state.bypass || typeof data.anonymous !== 'boolean' || pending.size >= 32)
+        return respond();
+      const payload = playbackPayload(data.body);
+      if (!payload) return respond();
 
-        const adBlocked = event.data?.twitchAdblockerAdBlocked;
-        if (isAdBlockedEvent(adBlocked)) {
-          event.stopImmediatePropagation();
-          onAdBlocked(adBlocked.kind);
-          return;
-        }
-
-        const gqlReq = event.data?.twitchAdblockerGql;
-        if (gqlReq && typeof gqlReq === 'object' && event.ports[0]) {
-          event.stopImmediatePropagation();
-          const port = event.ports[0];
-
-          void nativeFetch(GQL_URL, {
-            method: 'POST',
-            headers: gqlReq.headers,
-            body: gqlReq.body,
-            credentials: 'omit',
-            cache: 'no-store',
-          })
-            .then(async (res) => ({ status: res.status, body: await res.text() }))
-            .catch(() => ({ status: 0, body: '' }))
-            .then((result) => {
-              port.postMessage(result);
-              port.close();
-            });
-          return;
-        }
-
-        const key = event.data?.twitchAdblockerPlaylist;
-        const reply = event.ports[0];
-        if (typeof key !== 'string' || !reply) return;
-
-        event.stopImmediatePropagation();
-        const match = catalog.get(key);
-        reply.postMessage(
-          match
-            ? { channel: match.channel, target: match.target, masterUrl: match.masterUrl }
-            : undefined,
-        );
-        reply.close();
-      },
-      true,
-    );
+      const request = new AbortController();
+      pending.add(request);
+      const timer = window.setTimeout(() => request.abort(), 2800);
+      reply.onmessage = (event) => {
+        if (event.data === 'cancel') request.abort();
+      };
+      void postGql(nativeFetch, payload, headers, {
+        anonymous: data.anonymous,
+        signal: request.signal,
+      })
+        .then((result) => {
+          if (request.signal.aborted || result === undefined) return respond();
+          respond({ status: 200, body: JSON.stringify(result) });
+        })
+        .catch(() => respond())
+        .finally(() => {
+          pending.delete(request);
+          window.clearTimeout(timer);
+        });
+    };
+    worker.postMessage(stateMessage(), [port2]);
+    workers.set(worker, { dispose, channels, port: port1 });
+    return dispose;
   }
 
   window.Worker = new Proxy(window.Worker, {
@@ -252,16 +307,14 @@ export function installWorkerHook({
           target,
         );
         schedulePatchedRevoke(patchedUrl);
-        workers.add(worker);
+        const dispose = attachBridge(worker);
 
         const nativeTerminate = worker.terminate.bind(worker);
         worker.terminate = () => {
-          workers.delete(worker);
+          dispose();
           nativeTerminate();
         };
 
-        broadcastState(worker);
-        attachBridge(worker);
         return worker;
       } catch {
         nativeRevokeUrl(patchedUrl);
@@ -271,10 +324,16 @@ export function installWorkerHook({
   });
 
   return {
-    broadcastState: () => broadcastState(),
+    broadcastState,
+    updatePolicy(channel, allowed) {
+      const { revision } = getState();
+      for (const { channels, port } of workers.values()) {
+        if (channels.has(channel)) port.postMessage({ channel, allowed, revision });
+      }
+    },
     dispose() {
       flushPendingBlobs();
-      workers.clear();
+      for (const { dispose } of workers.values()) dispose();
     },
   };
 }

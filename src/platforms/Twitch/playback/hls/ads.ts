@@ -15,7 +15,6 @@ export interface AdDetection {
 
 interface ParsedSegment {
   startLine: number;
-  extinfLine: number;
   uriLine: number;
   title: string;
   duration: number;
@@ -105,7 +104,6 @@ export function isAdDaterange(line: string): boolean {
   const id = quotedAttr(line, 'ID');
 
   return (
-    cls === 'twitch-stitched-ad' ||
     cls === 'twitch-maf-ad' ||
     cls.startsWith('twitch-stitched') ||
     cls.startsWith('twitch-ad') ||
@@ -159,8 +157,7 @@ function parseSegments(lines: string[]): ParsedSegment[] {
 
     if (!line.startsWith('#') && pendingExtinf >= 0) {
       segments.push({
-        startLine: pendingStart >= 0 ? pendingStart : pendingExtinf,
-        extinfLine: pendingExtinf,
+        startLine: pendingStart,
         uriLine: i,
         title: pendingTitle,
         duration: pendingDuration,
@@ -292,23 +289,12 @@ export function detectAds(body: string): AdDetection {
     liveSegments > 0 &&
     adSegments[adSegments.length - 1] === adSegments.length - 1;
 
-  if (adSegments.length > 0) {
+  if (adSegments.length || trimmed.some(isAdDaterange)) {
     return {
-      kind: 'ssai',
+      kind: adSegments.length ? 'ssai' : 'marked_live',
       adSegments,
       liveSegments,
       trailingLiveOnly,
-      stitched,
-      activeMarker,
-      remainingSec,
-    };
-  }
-  if (trimmed.some(isAdDaterange)) {
-    return {
-      kind: 'marked_live',
-      adSegments,
-      liveSegments,
-      trailingLiveOnly: false,
       stitched,
       activeMarker,
       remainingSec,
@@ -322,10 +308,6 @@ export function detectAds(body: string): AdDetection {
     stitched: false,
     activeMarker: false,
   };
-}
-
-export function hasAds(body: string): boolean {
-  return detectAds(body).kind !== 'none';
 }
 
 export function isCleanBackup(body: string): boolean {
@@ -392,12 +374,13 @@ function adjustSequenceHeader(output: string[], tag: string, delta: number): boo
   return true;
 }
 
-// Last-resort cleanup when no live backup or archive is available yet:
-// trims stale leading ad segments once live segments appear at the tail, strips
-// #EXT-X-START / ad markers / prefetch hints, and registers remaining ad URIs for
-// format-matched blank segment responses so zero commercials ever render.
-export function blankAdSegments(body: string, base: string, onBlankUri: BlankUriRegistrar): string {
-  const detection = detectAds(body);
+// Register only media that needs a format-matched blank after trimming.
+export function blankAdSegments(
+  body: string,
+  base: string,
+  onBlankUri: BlankUriRegistrar,
+  detection = detectAds(body),
+): string {
   if (detection.kind === 'none') return body;
   if (detection.kind === 'marked_live') return stripAdMarkers(body, onBlankUri, base);
 

@@ -41,23 +41,5 @@
       "urlFilter": "||youtube.com/ptracking",
       "excludedResourceTypes": ["main_frame"]
     }
-  },
-  {
-    "id": 105,
-    "action": { "type": "block" },
-    "condition": {
-      "initiatorDomains": ["youtube.com", "youtube-nocookie.com"],
-      "urlFilter": "||youtube.com/get_midroll_info",
-      "excludedResourceTypes": ["main_frame"]
-    }
-  },
-  {
-    "id": 106,
-    "action": { "type": "block" },
-    "condition": {
-      "initiatorDomains": ["youtube.com", "youtube-nocookie.com"],
-      "urlFilter": "||googlevideo.com/initplayback?*oad=",
-      "resourceTypes": ["xmlhttprequest"]
-    }
   }
 ]

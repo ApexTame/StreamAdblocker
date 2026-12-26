@@ -14,7 +14,6 @@ interface PlatformOptionsProps {
   counts?: AdCounts | undefined;
   options: PlatformOption[];
   busy: boolean;
-  /** Shown below the platform's own options. */
   children?: ReactNode;
   onToggle: (enabled: boolean) => void;
   onToggleOption: (option: PlatformOption, on: boolean) => void;

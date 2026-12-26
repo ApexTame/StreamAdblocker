@@ -1,108 +1,220 @@
+import { AssertionError, ok as check } from 'node:assert/strict';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { chromium } from 'playwright-core';
+import { chromium, errors } from 'playwright-core';
+import { GQL_URL } from '../src/api/Twitch/gql.ts';
+import { kickChannelFromUrl, normalizeKickChannelSlug } from '../src/platforms/Kick/channel.ts';
+import { isKickPlaybackEndpoint } from '../src/platforms/Kick/playback/playbackInterceptor.ts';
+import { channelFromUrl } from '../src/platforms/Twitch/channel.ts';
 import { WORKER_SENTINEL } from '../src/platforms/Twitch/content/compat.ts';
+import { streamFromUrl } from '../src/platforms/Twitch/playback/hls/manifest.ts';
+import { isYouTubeHost } from '../src/platforms/YouTube/channel.ts';
 import { observeTwitchVideo } from './twitchVideo.mjs';
 
-// Opens the real sites to catch changes on their side that recorded fixtures cannot. Sites treat
-// headless browsers as bots, so this needs a desktop and does not run in CI. Peacock needs an
-// account and is not covered. Channel names stay out of the output.
-// Ads do not show up on every visit, so each site also checks the parts of it that blocking
-// relies on. One that is gone fails here before the first ad gets through.
+// Check site dependencies even on visits where no ad plays.
 const directory = resolve(process.env.EXTENSION_DIR || 'dist/chrome-mv3');
 const YOUTUBE_MIX = 'https://www.youtube.com/watch?v=kXYiU_JCYtU&list=RDkXYiU_JCYtU&start_radio=1';
 const MIN_HD_HEIGHT = 720;
-const ATTEMPTS = 2;
 
-function check(condition, message) {
-  if (!condition) throw new Error(message);
-}
-
-/** Names every part a site changed at once, because they tend to change together. */
 function checkParts(parts) {
   const missing = Object.entries(parts).filter(([, found]) => !found);
   check(missing.length === 0, `the site changed: ${missing.map(([name]) => name).join(', ')}`);
 }
 
-/** What the extension itself reads from the page, as the popup asks for it. */
-async function askExtension(page, worker) {
+async function extensionParts(page, worker, owner = 'channel') {
   await page.bringToFront();
-  return worker.evaluate(async () => {
+  return worker.evaluate(async (owner) => {
     const [{ id }] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
     const ask = (type) => chrome.tabs.sendMessage(id, { type }, { frameId: 0 });
-    return { ...(await ask('counters')), hooked: await ask('hooked') };
-  });
-}
-
-/** Finds the mark that the extension leaves in the Twitch player workers it reaches. */
-async function hasHookedWorker(page) {
-  const marks = await Promise.all(
-    page
-      .workers()
-      .map((player) =>
-        player
-          .evaluate((sentinel) => globalThis[Symbol.for(sentinel)] === true, WORKER_SENTINEL)
-          .catch(() => false),
-      ),
-  );
-  return marks.includes(true);
-}
-
-const readVideo = (page) =>
-  page.evaluate(() => {
-    const videos = [...document.querySelectorAll('video')];
-    const video = videos.sort((a, b) => b.clientWidth - a.clientWidth)[0];
+    const { displayName, avatar, creatorId } = await ask('counters');
     return {
-      time: video?.currentTime ?? 0,
-      height: video?.videoHeight ?? 0,
-      muted: video?.muted ?? true,
+      'page scripts': await ask('hooked'),
+      [owner + ' name']: Boolean(displayName),
+      [owner + ' picture']: Boolean(avatar),
+      ...(owner === 'creator' && { 'creator ID': Boolean(creatorId) }),
     };
-  });
+  }, owner);
+}
 
-async function waitForPlayback(page, timeoutMs = 25_000) {
-  const deadline = Date.now() + timeoutMs;
+async function hasHookedWorker(page, probe, arg) {
+  const workers = page.workers().map((player) => player.evaluate(probe, arg).catch(() => false));
+  return (await Promise.all(workers)).includes(true);
+}
+
+function observeTwitchToken(page, channel) {
+  let embedded;
+  let master = false;
+  page.on('request', (request) => {
+    // Backup token requests start after the primary master and can also use embed.
+    if (master) return;
+    const url = new URL(request.url());
+    const stream = streamFromUrl(url);
+    if (stream?.id === channel && !stream.pbp) master = true;
+    if (
+      embedded !== undefined ||
+      url.origin + url.pathname !== GQL_URL ||
+      request.method() !== 'POST'
+    )
+      return;
+    let body;
+    try {
+      body = request.postDataJSON();
+    } catch {
+      return;
+    }
+    for (const operation of Array.isArray(body) ? body : [body]) {
+      const vars = operation?.variables;
+      if (
+        typeof operation?.operationName === 'string' &&
+        operation.operationName.startsWith('PlaybackAccessToken') &&
+        vars?.isLive === true &&
+        vars.isVod !== true &&
+        typeof vars.login === 'string' &&
+        vars.login.toLowerCase() === channel &&
+        vars.playerType !== 'picture-by-picture'
+      ) {
+        embedded = vars.playerType === 'embed';
+        break;
+      }
+    }
+  });
+  return () => embedded === true && master;
+}
+
+function observeKickPlayback(page, channel) {
+  let matched = false;
+  page.on('response', async (response) => {
+    if (matched || !response.ok() || !isKickPlaybackEndpoint(new URL(response.url()))) return;
+    const body = await response.json().catch(() => null);
+    const session = body?.video_session ?? body?.data?.video_session;
+    if (
+      session?.video_stream_status === 'live' &&
+      typeof session.video_series === 'string' &&
+      normalizeKickChannelSlug(session.video_series) === channel
+    )
+      matched = true;
+  });
+  return () => matched;
+}
+
+function isKickPlayerWorker() {
+  if (location.protocol !== 'blob:') return false;
+  const hook = Function.prototype.toString.call(globalThis.fetch);
+  return (
+    hook.includes('blockLiveAds') &&
+    hook.includes('blockVodAds') &&
+    performance.getEntriesByType('resource').some(({ name }) => {
+      const url = new URL(name);
+      return /(?:^|\.)live-video\.net$/.test(url.hostname) && url.pathname.endsWith('.m3u8');
+    })
+  );
+}
+
+function observePlayback() {
+  if (window !== window.top) return;
+  let previous;
+  let time = 0;
+  let at = 0;
+  let played = 0;
+  window.readLiveVideo = () => {
+    const video = window.currentTwitchVideo
+      ? window.currentTwitchVideo()
+      : document.querySelector('#movie_player video.html5-main-video, video#video-player');
+    const now = performance.now();
+    const active = video && !video.paused && !video.ended && video.clientWidth && video.videoHeight;
+    if (active && video === previous && !video.seeking) {
+      // A seek or a replacement player's clock must not count as continuous playback.
+      played += Math.min(Math.max(0, video.currentTime - time), (now - at) / 1000);
+    }
+    previous = active ? video : undefined;
+    time = video?.currentTime ?? 0;
+    at = now;
+    return { played, height: active ? video.videoHeight : 0 };
+  };
+}
+
+const readVideo = (page) => page.evaluate(() => window.readLiveVideo());
+
+async function waitForPlayback(page) {
+  const start = await readVideo(page);
+  const deadline = Date.now() + 25_000;
   while (Date.now() < deadline) {
-    const { time } = await readVideo(page).catch(() => ({ time: 0 }));
-    if (time > 0.5) return;
     await delay(250);
+    if ((await readVideo(page)).played - start.played > 0.5) return;
   }
-  throw new Error('the video never started');
+  check(false, 'the video never started');
 }
 
 async function checkPlaysFor(page, seconds) {
   const before = await readVideo(page);
-  await delay(seconds * 1_000);
-  const after = await readVideo(page);
-  const played = after.time - before.time;
+  const end = Date.now() + seconds * 1_000;
+  let after;
+  do {
+    await delay(Math.min(500, end - Date.now()));
+    after = await readVideo(page);
+  } while (Date.now() < end);
+  const played = after.played - before.played;
   check(played >= seconds * 0.75, `played ${played.toFixed(1)} of ${seconds} seconds`);
   return after;
 }
 
-const readYouTube = (page) =>
-  page.evaluate(() => {
+function observeYouTube() {
+  if (window !== window.top) return;
+  const adClass = /(?:^|\s)ad-(?:showing|interrupting)(?:\s|$)/;
+  let sawAd = false;
+  const hasAds = (player, response) =>
+    adClass.test(player?.className) || Boolean(response?.adPlacements?.length);
+  const checkPlayer = (event) => {
+    const player = document.getElementById('movie_player');
+    if (player?.contains(event.target)) sawAd ||= hasAds(player, player.getPlayerResponse?.());
+  };
+  for (const event of ['playing', 'timeupdate'])
+    document.addEventListener(event, checkPlayer, true);
+  const observer = new window.MutationObserver((records) => {
+    for (const { target, oldValue } of records) {
+      if (target.id !== 'movie_player') continue;
+      // Two class changes can arrive in one batch after a short ad has already ended.
+      if (adClass.test(oldValue) || adClass.test(target.className)) {
+        sawAd = true;
+        observer.disconnect();
+        break;
+      }
+    }
+  });
+  observer.observe(document, {
+    subtree: true,
+    attributeFilter: ['class'],
+    attributeOldValue: true,
+  });
+  window.readYouTube = () => {
     const player = document.getElementById('movie_player');
     const response = player?.getPlayerResponse?.();
     return {
       pageVideo: new URLSearchParams(location.search).get('v'),
       video: response?.videoDetails?.videoId,
-      status: response?.playabilityStatus?.status,
-      hasAds: Boolean(response?.adPlacements?.length) || player.classList.contains('ad-showing'),
-      muted: player?.isMuted?.(),
+      playable: response?.playabilityStatus?.status === 'OK',
+      hasAds: sawAd || hasAds(player, response),
+      soundOn:
+        player?.isMuted?.() === false &&
+        player.querySelector('video.html5-main-video')?.muted === false,
     };
-  });
+  };
+}
 
-async function checkYouTubeVideo(page) {
+async function checkYouTubeVideo(page, expected) {
   await waitForPlayback(page);
-  const before = await readYouTube(page);
+  const read = () => page.evaluate(() => window.readYouTube());
+  const before = await read();
   // YouTube skips a broken playlist video after 5 seconds.
   await checkPlaysFor(page, 9);
-  const after = await readYouTube(page);
-  check(after.status === 'OK', `YouTube answered ${after.status}`);
-  check(!before.hasAds && !after.hasAds, 'an ad got through');
-  check(!after.muted, 'the video started muted');
-  check(after.pageVideo === before.pageVideo, 'the playlist skipped a video');
-  check(after.video === after.pageVideo, 'the player shows another video');
-  return after.pageVideo;
+  const after = await read();
+  check(after.playable, 'YouTube did not return playable status');
+  for (const sample of [before, after]) {
+    check(!sample.hasAds, 'an ad got through');
+    check(sample.soundOn, 'the video started muted or mute status was unavailable');
+    check(expected && sample.pageVideo === expected, 'the playlist skipped a video');
+    check(sample.video === expected, 'the player shows another video');
+  }
 }
 
 async function checkTwitchBreak(page, started) {
@@ -112,10 +224,12 @@ async function checkTwitchBreak(page, started) {
   const deadline = started + Math.max(15, watchSeconds) * 1000;
   const read = () => page.evaluate(() => window.readTwitchVideo());
   let report = await read();
+  const recovered = () => {
+    const { name } = report.phases.at(-1);
+    return name === 'before' || (name === 'after' && report.elapsed >= 10_000);
+  };
   while (Date.now() < deadline + 300_000) {
-    const phase = report.phases.at(-1);
-    if (phase.name === 'before' && Date.now() >= deadline) break;
-    if (phase.name === 'after' && report.elapsed >= 10_000) break;
+    if (Date.now() >= deadline && recovered()) break;
     await checkPlaysFor(page, 5);
     report = await read();
   }
@@ -129,56 +243,63 @@ async function checkTwitchBreak(page, started) {
   if (report.phases.length === 1) details.push('no Twitch break observed');
   const summary = details.join(' / ');
   const last = report.phases.at(-1);
-  check(
-    last.name !== 'during' && (last.name !== 'after' || report.elapsed >= 10_000),
-    `break observation timed out / ${summary}`,
-  );
-  check(last.heights.at(-1) >= MIN_HD_HEIGHT, `did not finish in HD / ${summary}`);
+  check(recovered(), `break observation timed out / ${summary}`);
+  for (const phase of report.phases) {
+    if (phase.name !== 'during') continue;
+    check(phase.playedHeight !== null, `no advancing video observed during a break / ${summary}`);
+    check(phase.playedHeight >= MIN_HD_HEIGHT, `break playback ended below HD / ${summary}`);
+  }
+  check(last.playedHeight >= MIN_HD_HEIGHT, `did not finish in HD / ${summary}`);
   return summary;
 }
 
-async function checkLiveChannel(page, channelUrl, twitch = false) {
-  check(channelUrl, 'no live channel found');
-  if (twitch) await page.addInitScript(observeTwitchVideo);
+async function watchLiveChannel(page, channelUrl) {
   await page.goto(channelUrl, { waitUntil: 'domcontentloaded' });
   await waitForPlayback(page);
   const started = Date.now();
   // Players start low and step up to full quality.
   await delay(5_000);
   const { height } = await checkPlaysFor(page, 10);
-  if (twitch) return checkTwitchBreak(page, started);
-  check(height >= MIN_HD_HEIGHT, `only reached ${height}p`);
-  return `${height}p`;
+  return { started, height };
 }
 
 const sites = {
   async YouTube(page, worker) {
-    const requested = [];
-    page.on('request', (request) => requested.push(request.url()));
+    await page.addInitScript(observeYouTube);
     await page.goto(YOUTUBE_MIX, { waitUntil: 'domcontentloaded' });
-    const first = await checkYouTubeVideo(page);
-    requested.length = 0;
+    const first = new URL(YOUTUBE_MIX).searchParams.get('v');
+    await checkYouTubeVideo(page, first);
+    let requested = false;
+    page.on('request', (request) => {
+      const url = new URL(request.url());
+      if (
+        isYouTubeHost(url.hostname) &&
+        /^\/youtubei\/v1\/(?:player|get_watch)$/.test(url.pathname)
+      ) {
+        requested = true;
+      }
+    });
     await page.evaluate(() => document.querySelector('.ytp-next-button').click());
-    await page.waitForFunction(
-      (id) => new URLSearchParams(location.search).get('v') !== id,
+    const next = await page.waitForFunction(
+      (id) => {
+        const current = new URLSearchParams(location.search).get('v');
+        return current !== id && current;
+      },
       first,
       { timeout: 10_000 },
     );
+    const expected = await next.jsonValue();
     await page.waitForFunction(
-      () =>
+      (id) =>
         document.getElementById('movie_player')?.getPlayerResponse?.()?.videoDetails?.videoId ===
-        new URLSearchParams(location.search).get('v'),
-      undefined,
+        id,
+      expected,
       { timeout: 10_000 },
     );
-    await checkYouTubeVideo(page);
-    const { hooked, displayName, avatar, creatorId } = await askExtension(page, worker);
+    await checkYouTubeVideo(page, expected);
     checkParts({
-      'page scripts': hooked,
-      'creator name': displayName,
-      'creator picture': avatar,
-      'creator ID': creatorId,
-      'video requests': requested.some((url) => /\/youtubei\/v1\/(?:player|get_watch)\b/.test(url)),
+      ...(await extensionParts(page, worker, 'creator')),
+      'video requests': requested,
       ...(await page.evaluate(() => {
         const player = document.getElementById('movie_player');
         const stats = player.getStatsForNerds?.();
@@ -198,23 +319,26 @@ const sites = {
     return 'two mix videos, no ads, no skips, sound on, all parts found';
   },
   async Twitch(page, worker) {
-    const playerTypes = [];
-    page.on('request', (request) => {
-      if (!request.url().startsWith('https://gql.twitch.tv/gql')) return;
-      const [, type] = /"playerType":"(\w+)"/.exec(request.postData() ?? '') ?? [];
-      if (type) playerTypes.push(type);
-    });
     await page.goto('https://www.twitch.tv/directory/all', { waitUntil: 'domcontentloaded' });
     const card = page.locator('a[data-a-target="preview-card-image-link"]').first();
     await card.waitFor({ timeout: 20_000 });
-    const summary = await checkLiveChannel(page, await card.evaluate((link) => link.href), true);
-    const { hooked, displayName, avatar } = await askExtension(page, worker);
+    const url = await card.evaluate((link) => link.href);
+    const channel = channelFromUrl(url);
+    check(channel, 'no live channel found');
+    await page.goto('about:blank');
+    const tokenRequested = observeTwitchToken(page, channel);
+    await page.addInitScript(observeTwitchVideo);
+    const { started } = await watchLiveChannel(page, url);
+    const summary = await checkTwitchBreak(page, started);
+    check(channelFromUrl(page.url()) === channel, 'the channel changed during playback');
     checkParts({
-      'page scripts': hooked,
-      'channel name': displayName,
-      'channel picture': avatar,
-      'stream token request': playerTypes.includes('embed'),
-      'player worker': await hasHookedWorker(page),
+      ...(await extensionParts(page, worker)),
+      'stream token request': tokenRequested(),
+      'player worker': await hasHookedWorker(
+        page,
+        (sentinel) => globalThis[Symbol.for(sentinel)] === true,
+        WORKER_SENTINEL,
+      ),
       'player element': await page.evaluate(
         () => document.querySelector('[data-a-target="video-player"], .video-player') !== null,
       ),
@@ -222,8 +346,6 @@ const sites = {
     return `${summary}, all parts found`;
   },
   async Kick(page, worker) {
-    const requested = [];
-    page.on('request', (request) => requested.push(request.url()));
     await page.goto('https://kick.com/browse', { waitUntil: 'domcontentloaded' });
     const channel = await page.waitForFunction(
       () =>
@@ -236,15 +358,18 @@ const sites = {
       undefined,
       { timeout: 20_000 },
     );
-    const summary = await checkLiveChannel(page, await channel.jsonValue());
-    const { hooked, displayName, avatar } = await askExtension(page, worker);
+    const url = await channel.jsonValue();
+    const slug = kickChannelFromUrl(url);
+    check(slug, 'no live channel found');
+    await page.goto('about:blank');
+    const playbackRequested = observeKickPlayback(page, slug);
+    const { height } = await watchLiveChannel(page, url);
+    check(height >= MIN_HD_HEIGHT, `only reached ${height}p`);
+    check(kickChannelFromUrl(page.url()) === slug, 'the channel changed during playback');
     checkParts({
-      'page scripts': hooked,
-      'channel name': displayName,
-      'channel picture': avatar,
-      'stream request': requested.some((url) => /\/api\/v1\/stream\/[^/]+\/playback/.test(url)),
-      // Kick loads its player worker by address, and the extension's version is a Blob.
-      'player worker': page.workers().some((player) => player.url().startsWith('blob:')),
+      ...(await extensionParts(page, worker)),
+      'stream request': playbackRequested(),
+      'player worker': await hasHookedWorker(page, isKickPlayerWorker),
       ...(await page.evaluate(() => ({
         'React tree': [document, document.documentElement, document.body].some((node) =>
           Object.keys(node).some((key) => key.startsWith('__reactContainer$')),
@@ -253,12 +378,12 @@ const sites = {
         'chat messages': document.getElementById('chatroom-messages') !== null,
       }))),
     });
-    return `${summary}, all parts found`;
+    return `${height}p, all parts found`;
   },
 };
 
-async function runSite(run) {
-  const context = await chromium.launchPersistentContext('', {
+function launchBrowser() {
+  return chromium.launchPersistentContext('', {
     headless: false,
     viewport: null,
     ignoreDefaultArgs: ['--enable-automation'],
@@ -275,36 +400,65 @@ async function runSite(run) {
       '--load-extension=' + directory,
     ],
   });
-  try {
-    const worker = context.serviceWorkers()[0] ?? (await context.waitForEvent('serviceworker'));
-    for (let i = 0; i < 50; i++) {
-      const count = await worker.evaluate(
-        async () => (await chrome.scripting.getRegisteredContentScripts()).length,
-      );
-      if (count > 0) break;
-      await delay(100);
-    }
-    return await run(await context.newPage(), worker);
-  } finally {
-    await context.close();
-  }
 }
 
-const results = await Promise.all(
-  Object.entries(sites).map(async ([name, run]) => {
-    let failure;
-    for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
+async function runSite([name, run]) {
+  const details = [];
+  let ok = false;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    let context;
+    let stage = 'browser launch';
+    let retry = false;
+    try {
+      context = await launchBrowser();
+      stage = 'extension startup';
+      const worker =
+        context.serviceWorkers()[0] ??
+        (await context.waitForEvent('serviceworker', { timeout: 15_000 }));
+      stage = 'content script registration';
+      const ready = await worker.evaluate(async (site) => {
+        for (let i = 0; i < 50; i++) {
+          const scripts = await chrome.scripting.getRegisteredContentScripts();
+          if (
+            ['bridge', 'page'].every((part) =>
+              scripts.some((script) => script.js?.includes(`content/${site}-${part}.js`)),
+            )
+          )
+            return true;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        return false;
+      }, name.toLowerCase());
+      check(ready, 'content scripts were not registered');
+      stage = 'site check';
+      const page = await context.newPage();
+      await page.addInitScript(observePlayback);
+      details.push(await run(page, worker));
+      ok = true;
+    } catch (error) {
+      const timeout = error instanceof errors.TimeoutError;
+      retry =
+        attempt === 1 && timeout && (stage === 'browser launch' || stage === 'extension startup');
+      // Playwright errors can include URLs, page text and request data.
+      const reason =
+        error instanceof AssertionError
+          ? error.message
+          : `${stage} ${timeout ? 'timed out' : 'failed'}`;
+      details.push(`attempt ${attempt}: ${reason}`);
+    } finally {
       try {
-        return [name, true, await runSite(run)];
-      } catch (error) {
-        failure = String(error?.message ?? error)
-          .split('\n')[0]
-          .replace(/https?:\S+/g, 'the page');
+        await context?.close();
+      } catch {
+        details.push('browser cleanup failed');
+        ok = retry = false;
       }
     }
-    return [name, false, failure];
-  }),
-);
+    if (!retry) break;
+  }
+  return [name, ok, details.join(' / ')];
+}
+
+const results = await Promise.all(Object.entries(sites).map(runSite));
 for (const [name, ok, detail] of results)
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}: ${detail}`);
 console.log('SKIP  Peacock: needs an account');

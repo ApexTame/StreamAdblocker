@@ -1,5 +1,6 @@
+import { asRecord } from '../../../shared/record.ts';
 import { getKickRoute, normalizeKickChannelSlug } from '../channel.ts';
-import { asRecord, type KickAdKind, type KickPolicy } from '../playback/types.ts';
+import type { KickAdKind, KickPolicy } from '../playback/types.ts';
 import { patchReactRenderer, watchReactComponents, type ReactFiber } from './reactHook.ts';
 
 interface BannerErrorBoundary {
@@ -188,7 +189,6 @@ export function startKickNativeBlocker(
       return { key: `${kind}:${channel}`, data: { kind, channel } };
     },
     hook: (fiber, placement) => {
-      let suppressed = false;
       const restoreRenderer = patchReactRenderer(
         fiber,
         (original) =>
@@ -196,22 +196,18 @@ export function startKickNativeBlocker(
             const config = asRecord(props.config);
             const channel = config ? resolvePlacementChannel(config, page) : placement.channel;
             const shouldBlock = active && policy(channel)[placement.kind] && props.enabled === true;
-            suppressed ||= shouldBlock;
             // Preserve hook order and Kick's native SDK cleanup across toggle changes and SPA reuse.
             return original.call(this, shouldBlock ? { ...props, enabled: false } : props);
           },
       );
 
-      if (policy(placement.channel)[placement.kind]) {
-        suppressed = true;
-        if (teardownNativeAdPlayer(fiber, true)) {
-          onBlocked(placement.kind, placement.channel);
-        }
+      if (teardownNativeAdPlayer(fiber, true)) {
+        onBlocked(placement.kind, placement.channel);
       }
 
       return () => {
         restoreRenderer();
-        if (suppressed) teardownNativeAdPlayer(fiber, false);
+        teardownNativeAdPlayer(fiber, false);
       };
     },
   });
@@ -223,9 +219,7 @@ export function startKickNativeBlocker(
     document: page.document,
     filter: 'class',
     identify: (fiber) => {
-      if (!fiber.memoizedProps || !fiber.stateNode || typeof fiber.stateNode !== 'object') {
-        return null;
-      }
+      if (!fiber.memoizedProps) return null;
       const instance = asRecord(fiber.stateNode);
       if (typeof instance?.render !== 'function' || typeof instance.forceUpdate !== 'function') {
         return null;

@@ -1,4 +1,11 @@
-import { createLiveAdSource } from '../../../api/Kick/liveSource.ts';
+import {
+  createLiveChannelLookup,
+  fetchMaster,
+  isCleanMaster,
+  isTrustedLivePlaylistUrl,
+} from '../../../api/Kick/liveSource.ts';
+import { addBounded, setBounded } from '../../../shared/bounded.ts';
+import { asRecord } from '../../../shared/record.ts';
 import { rewriteKickAds } from '../playback/playlist.ts';
 import {
   KICK_AD_DOMAINS,
@@ -27,48 +34,48 @@ delete scope.__TA_KICK_INIT__;
 if (initConfig) {
   const { entry, settings: initialSettings, isModule } = initConfig;
   const nativeFetch = scope.fetch.bind(scope);
-  const resolveLiveSource = createLiveAdSource(nativeFetch);
+  const lookup = createLiveChannelLookup(nativeFetch);
 
-  const state = { settings: initialSettings, revision: 0, ready: false };
+  const state = { settings: initialSettings, ready: false };
   const pendingMessages: MessageEventInit[] = [];
   const reportedIds = new Set<string>();
   const separateAudioPaths = new Set<string>();
-  const liveMediaPaths = new Set<string>();
+  const liveMediaPaths = new Map<string, string>();
+  let channelCheck: { path: Promise<string | undefined>; expiresAt: number } | undefined;
   let cancellation = new AbortController();
 
-  const normalizeMediaPath = (address: string, base: string): string => {
-    const url = new URL(address, base);
-    return `${url.origin}${url.pathname}`;
-  };
-
-  const addBounded = (set: Set<string>, value: string, limit: number): void => {
-    set.add(value);
-    if (set.size > limit) {
-      const oldest = set.values().next().value;
-      if (oldest !== undefined) set.delete(oldest);
+  const channelMaster = (refresh = false): Promise<string | undefined> => {
+    if (!channelCheck || refresh || Date.now() >= channelCheck.expiresAt) {
+      const path = lookup(state.settings.channel, cancellation.signal, (url) => url.pathname);
+      channelCheck = { path, expiresAt: Infinity };
+      void path.then((result) => {
+        if (!result && channelCheck?.path === path) channelCheck.expiresAt = Date.now() + 30_000;
+      });
     }
+    return channelCheck.path;
   };
 
-  const collectPlaylistReferences = (body: string): string[] => {
-    const references: string[] = [];
+  const mediaPath = (url: URL): string => url.origin + url.pathname;
+
+  const recordTracks = (body: string, base: string, masterPath?: string): void => {
+    const separate = /#EXT-X-MEDIA:[^\n]*\bTYPE=AUDIO\b|#EXT-X-STREAM-INF:[^\n]*\bAUDIO=/u.test(
+      body,
+    );
+    if (!masterPath && !separate) return;
+
+    const record = (reference: string): void => {
+      const path = mediaPath(new URL(reference, base));
+      if (masterPath) setBounded(liveMediaPaths, path, masterPath, 256);
+      if (separate) addBounded(separateAudioPaths, path, 256);
+    };
     for (const line of body.split('\n')) {
       const text = line.trim();
       if (!text) continue;
-      if (text.startsWith('#')) {
-        for (const match of text.matchAll(/\bURI="([^"]+)"/gu)) {
-          if (match[1]) references.push(match[1]);
-        }
-      } else {
-        references.push(text);
+      if (!text.startsWith('#')) record(text);
+      else if (/^#EXT-X-(?:MEDIA|I-FRAME-STREAM-INF):/u.test(text)) {
+        const uri = /\bURI="([^"]+)"/u.exec(text)?.[1];
+        if (uri) record(uri);
       }
-    }
-    return references;
-  };
-
-  const recordSeparateAudioTracks = (body: string, base: string): void => {
-    if (!/#EXT-X-MEDIA:[^\n]*\bTYPE=AUDIO\b|#EXT-X-STREAM-INF:[^\n]*\bAUDIO=/u.test(body)) return;
-    for (const reference of collectPlaylistReferences(body)) {
-      addBounded(separateAudioPaths, normalizeMediaPath(reference, base), 256);
     }
   };
 
@@ -80,85 +87,73 @@ if (initConfig) {
       /^\/v1\/(?:master|manifest)\/[^/]+\/production-kick-vod/u.test(url.pathname));
 
   const isValidSettings = (value: unknown): value is KickWorkerSettings => {
-    if (!value || typeof value !== 'object') return false;
-    const next = value as Partial<KickWorkerSettings>;
+    const next = asRecord(value);
+    if (!next) return false;
     return (
       typeof next.blockLiveAds === 'boolean' &&
       typeof next.blockVodAds === 'boolean' &&
-      typeof next.liveChannel === 'string' &&
-      (next.liveChannel === '' || /^[a-z0-9_-]{1,100}$/u.test(next.liveChannel)) &&
       typeof next.channel === 'string' &&
-      next.channel.length <= 100 &&
-      Array.isArray(next.whitelist) &&
-      next.whitelist.length <= 100 &&
-      next.whitelist.every(
-        (channel) => typeof channel === 'string' && /^[a-z0-9_-]{1,100}$/u.test(channel),
-      )
+      (next.channel === '' ? !next.blockLiveAds : /^[a-z0-9_-]{1,100}$/u.test(next.channel))
     );
   };
 
   scope.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    const { settings, revision } = state;
+    const { settings } = state;
     const activeSignal = cancellation.signal;
     const url = new URL(input instanceof Request ? input.url : String(input), entry);
     const response = await nativeFetch(input instanceof Request ? input : url.href, init);
 
-    if (
-      (!settings.blockLiveAds && !settings.blockVodAds) ||
-      !response.ok ||
-      !/\.m3u8$/iu.test(url.pathname)
-    ) {
+    if (activeSignal.aborted || !response.ok || !/\.m3u8$/iu.test(url.pathname)) {
       return response;
     }
 
     try {
+      const isLivePlaylist = settings.channel && isTrustedLivePlaylistUrl(url);
+      const isVodPlaylist = settings.blockVodAds && isVodPlaylistUrl(url);
+      if (!isLivePlaylist && !isVodPlaylist) return response;
+      const path = mediaPath(url);
+      if (isLivePlaylist && !settings.blockLiveAds && liveMediaPaths.has(path)) return response;
+      const callerSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+      const stale = () => callerSignal?.aborted || activeSignal.aborted;
       const body = await response.clone().text();
       const source = response.url || url.href;
-      const whitelisted = settings.whitelist.includes(settings.channel);
+      if (stale()) return response;
 
-      const canBlockLive =
-        settings.blockLiveAds &&
-        !whitelisted &&
-        Boolean(settings.liveChannel) &&
-        settings.liveChannel === settings.channel &&
-        /(?:^|\.)live-video\.net$/u.test(url.hostname);
-
-      let isLiveMedia = canBlockLive && liveMediaPaths.has(normalizeMediaPath(url.href, entry));
-      let workingBody = body;
-
-      if (
-        canBlockLive &&
-        body.includes('#EXT-X-STREAM-INF:') &&
-        /#EXT-X-CUE-OUT|stitched-ad/iu.test(body)
-      ) {
-        const cleanMaster = await resolveLiveSource(settings.liveChannel, activeSignal);
-        // Match the IVS channel path so another player's stream is never substituted.
-        if (cleanMaster && new URL(cleanMaster.address).pathname === url.pathname) {
-          workingBody = cleanMaster.playlist;
-          isLiveMedia = true;
-          for (const reference of collectPlaylistReferences(workingBody)) {
-            addBounded(liveMediaPaths, normalizeMediaPath(reference, cleanMaster.address), 256);
-          }
+      if (body.includes('#EXT-X-STREAM-INF:')) {
+        if (isVodPlaylist) {
+          recordTracks(body, source);
+          return response;
         }
+        const base = new URL(source);
+        if (!isTrustedLivePlaylistUrl(base) || base.pathname !== url.pathname) return response;
+
+        // IVS can keep fetching the same media paths across a pause without reloading the master.
+        if (!settings.blockLiveAds || isCleanMaster(body)) {
+          recordTracks(body, source, url.pathname);
+          if (settings.blockLiveAds) void channelMaster(true);
+          return response;
+        }
+        const signal = callerSignal ? AbortSignal.any([callerSignal, activeSignal]) : activeSignal;
+        const master = await lookup(settings.channel, signal, (address, deadline) =>
+          address.pathname === url.pathname
+            ? fetchMaster(address, nativeFetch, deadline)
+            : undefined,
+        );
+        if (stale() || !master || new URL(master.address).pathname !== url.pathname)
+          return response;
+        recordTracks(master.playlist, master.address, url.pathname);
+        channelCheck = { path: Promise.resolve(url.pathname), expiresAt: Infinity };
+        return replaceResponseBody(response, master.playlist, 'application/vnd.apple.mpegurl');
       }
 
-      recordSeparateAudioTracks(workingBody, source);
-
-      const isVodPlaylist = settings.blockVodAds && !whitelisted && isVodPlaylistUrl(url);
+      const masterPath = isLivePlaylist && settings.blockLiveAds && liveMediaPaths.get(path);
+      if (!isVodPlaylist && !masterPath) return response;
       const preserveTimeline =
-        separateAudioPaths.has(normalizeMediaPath(url.href, entry)) ||
-        separateAudioPaths.has(normalizeMediaPath(source, entry));
-
-      const adResult =
-        isVodPlaylist || isLiveMedia
-          ? rewriteKickAds(workingBody, source, KICK_AD_DOMAINS, preserveTimeline)
-          : { playlist: workingBody, segments: [] };
-
-      const callerSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
-      if (callerSignal?.aborted || revision !== state.revision) return response;
-
+        separateAudioPaths.has(path) ||
+        (source !== url.href && separateAudioPaths.has(mediaPath(new URL(source, entry))));
+      const adResult = rewriteKickAds(body, source, KICK_AD_DOMAINS, preserveTimeline);
       if (adResult.playlist === body) return response;
-
+      if (masterPath && ((await channelMaster()) !== masterPath || stale())) return response;
       const replacement = replaceResponseBody(
         response,
         adResult.playlist,
@@ -183,13 +178,17 @@ if (initConfig) {
   };
 
   scope.addEventListener('message', (event: MessageEvent<unknown>) => {
-    const message = event.data as { name?: string; settings?: unknown } | null;
+    const message = asRecord(event.data);
     if (message?.name === KICK_WORKER_PROTOCOL) {
       event.stopImmediatePropagation();
       if (!isValidSettings(message.settings)) return;
+      if (message.routeChanged === true || message.settings.channel !== state.settings.channel) {
+        liveMediaPaths.clear();
+        separateAudioPaths.clear();
+        reportedIds.clear();
+      }
       state.settings = message.settings;
-      state.revision += 1;
-      liveMediaPaths.clear();
+      channelCheck = undefined;
       cancellation.abort();
       cancellation = new AbortController();
       return;

@@ -1,4 +1,5 @@
 import { isYouTubeCreatorId } from '../../platforms/YouTube/channel.ts';
+import { asRecord } from '../../shared/record.ts';
 
 export interface YouTubeVideoProfile {
   id: string;
@@ -7,12 +8,6 @@ export interface YouTubeVideoProfile {
 }
 
 const MAX_DISPLAY_NAME = 100;
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
 
 function normalizeName(raw: unknown, maxLength = MAX_DISPLAY_NAME): string | undefined {
   if (typeof raw !== 'string') return undefined;
@@ -34,13 +29,14 @@ export function cleanYouTubeTabTitle(
   return normalizeName(cleaned, maxLength);
 }
 
-// Passively reads videoId and author from YouTube player/get_watch payloads without extra requests.
 export function extractYouTubePlayerProfile(payload: unknown): YouTubeVideoProfile | undefined {
   const fromEntry = (entry: unknown): YouTubeVideoProfile | undefined => {
     const rec = asRecord(entry);
     if (!rec) return undefined;
-    const details =
-      asRecord(rec.videoDetails) ?? asRecord(asRecord(rec.playerResponse)?.videoDetails);
+    const watch = asRecord(asRecord(rec.endpoint)?.watchEndpoint);
+    const prefetched = asRecord(watch?.unserializedPrefetchData);
+    const player = asRecord(rec.playerResponse) ?? asRecord(prefetched?.playerResponse);
+    const details = asRecord(rec.videoDetails) ?? asRecord(player?.videoDetails);
     const id = typeof details?.videoId === 'string' ? details.videoId.trim() : '';
     if (!id || !/^[a-zA-Z0-9_-]{6,32}$/.test(id)) return undefined;
     const displayName = normalizeName(details?.author);

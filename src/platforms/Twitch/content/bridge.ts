@@ -1,16 +1,16 @@
+import { fetchTwitchChannelProfile } from '../../../api/Twitch/profile.ts';
+import { addBounded } from '../../../shared/bounded.ts';
+import { createChannelProfiles, type ChannelProfile } from '../../../shared/channelProfiles.ts';
 import {
-  fetchTwitchChannelProfile,
-  type TwitchChannelProfile,
-} from '../../../api/Twitch/profile.ts';
-import { addBounded, setBounded } from '../../../shared/bounded.ts';
-import {
+  allowChannelRequests,
   createSettingsWatcher,
   reportTabBadge,
   serveStatus,
   watchNavigation,
 } from '../../../shared/bridge.ts';
+import { isRecord } from '../../../shared/record.ts';
 import { isActivity, isAdBlockedEvent } from '../../../shared/types.ts';
-import { channelFromUrl, isTrustedAvatarUrl } from '../channel.ts';
+import { channelFromUrl, isChannelName, isTrustedAvatarUrl } from '../channel.ts';
 
 interface ChannelStats {
   channel: string | undefined;
@@ -27,47 +27,25 @@ const fresh = (channel?: string): ChannelStats => ({
 let stats: ChannelStats = fresh(channelFromUrl(location.href));
 
 const subscribedChannels = new Set<string>();
-const gqlProfiles = new Map<string, TwitchChannelProfile>();
-const profileRequests = new Map<string, Promise<TwitchChannelProfile | undefined>>();
+let allowedChannels: readonly string[] = [];
+let videoDisabled = false;
+const profiles = createChannelProfiles({
+  current: () => stats.channel,
+  load: (channel) => fetchTwitchChannelProfile(fetch, channel, AbortSignal.timeout(2_500)),
+  limit: 128,
+  retryMs: 60_000,
+});
 
 const isSubscribed = (channel?: string) => Boolean(channel && subscribedChannels.has(channel));
 
-function cacheProfile(channel: string, profile: TwitchChannelProfile): void {
-  const prev = gqlProfiles.get(channel);
-  const avatar = profile.avatar ?? prev?.avatar;
-  const displayName = profile.displayName ?? prev?.displayName;
-  setBounded(
-    gqlProfiles,
-    channel,
-    { ...(avatar ? { avatar } : {}), ...(displayName ? { displayName } : {}) },
-    128,
-    stats.channel,
-  );
-}
-
-function fetchProfile(channel: string): Promise<TwitchChannelProfile | undefined> {
-  const cached = gqlProfiles.get(channel);
-  if (cached?.avatar && cached.displayName) return Promise.resolve(cached);
-
-  const pending = profileRequests.get(channel);
-  if (pending) return pending;
-
-  const request = fetchTwitchChannelProfile(fetch, channel, AbortSignal.timeout(2_500))
-    .then((profile) => {
-      if (profile) cacheProfile(channel, profile);
-      return profile;
-    })
-    .catch(() => undefined)
-    .finally(() => {
-      profileRequests.delete(channel);
-    });
-
-  profileRequests.set(channel, request);
-  return request;
+function channelAllowed(): boolean {
+  const { channel } = stats;
+  return isSubscribed(channel) || Boolean(channel && allowedChannels.includes(channel));
 }
 
 function reportBadge(delta = 0): void {
   const subscribed = isSubscribed(stats.channel);
+  allowChannelRequests(channelAllowed());
   reportTabBadge({
     blocked: subscribed ? 0 : stats.blocked,
     delta: subscribed ? 0 : delta,
@@ -88,9 +66,7 @@ function syncChannel(checkDom = false): string | undefined {
   if (changed || checkDom) {
     detectDomSubscribed(channel);
   }
-  if (channel && !gqlProfiles.get(channel)?.avatar) {
-    void fetchProfile(channel);
-  }
+  void profiles.refresh();
   return channel;
 }
 
@@ -106,7 +82,7 @@ function detectDomSubscribed(channel?: string): boolean {
       .querySelector('[data-a-target="channel-info-content"] h1, .channel-info-content h1')
       ?.textContent?.trim()
       .toLowerCase();
-    const displayName = gqlProfiles.get(channel)?.displayName?.toLowerCase();
+    const displayName = profiles.get(channel)?.displayName?.toLowerCase();
     if (!heading || heading === channel || heading === displayName) {
       addBounded(subscribedChannels, channel, 128, stats.channel);
       stats = fresh(channel);
@@ -121,8 +97,17 @@ function detectDomSubscribed(channel?: string): boolean {
 const settingsWatcher = createSettingsWatcher(
   'twitch',
   (settings, paused) => {
-    syncChannel();
+    allowedChannels = settings.whitelist;
     const active = settings.platforms.twitch;
+    videoDisabled = paused || !active || !settings.stream;
+    syncChannel();
+    const allowed = channelAllowed();
+    if ((videoDisabled || allowed) && stats.state === 'blocking') {
+      stats.state = 'ready';
+      reportBadge();
+    } else {
+      allowChannelRequests(allowed);
+    }
     window.postMessage(
       {
         twitchAdblockerSettings: {
@@ -153,12 +138,7 @@ window.addEventListener('message', (event) => {
   }
 
   const profile = event.data.twitchAdblockerProfile;
-  if (
-    profile &&
-    typeof profile === 'object' &&
-    typeof profile.channel === 'string' &&
-    /^\w{1,25}$/.test(profile.channel)
-  ) {
+  if (isRecord(profile) && isChannelName(profile.channel)) {
     const channel = profile.channel.toLowerCase();
     const avatar =
       typeof profile.avatar === 'string' && isTrustedAvatarUrl(profile.avatar)
@@ -167,19 +147,14 @@ window.addEventListener('message', (event) => {
     const trimmedName = typeof profile.displayName === 'string' ? profile.displayName.trim() : '';
     const displayName =
       trimmedName.length > 0 && trimmedName.length <= 50 ? trimmedName : undefined;
-    cacheProfile(channel, {
-      ...(avatar ? { avatar } : {}),
-      ...(displayName ? { displayName } : {}),
-    });
+    profiles.merge(channel, avatar, displayName);
     return;
   }
 
   const subStatus = event.data.twitchAdblockerSubStatus;
   if (
-    subStatus &&
-    typeof subStatus === 'object' &&
-    typeof subStatus.channel === 'string' &&
-    /^\w{1,25}$/.test(subStatus.channel) &&
+    isRecord(subStatus) &&
+    isChannelName(subStatus.channel) &&
     typeof subStatus.subscribed === 'boolean'
   ) {
     const channel = subStatus.channel.toLowerCase();
@@ -199,7 +174,7 @@ window.addEventListener('message', (event) => {
   if (isAdBlockedEvent(adBlocked)) {
     const channel = syncChannel();
     if (adBlocked.id && channel && adBlocked.id !== channel) return;
-    if (isSubscribed(channel)) return;
+    if (videoDisabled || channelAllowed()) return;
     stats.blocked++;
     reportBadge(1);
     return;
@@ -210,7 +185,7 @@ window.addEventListener('message', (event) => {
   const channel = syncChannel();
   if (!channel || activity.id !== channel) return;
   // The page repeats its state with every playlist, and only a change is worth a report.
-  if (isSubscribed(channel)) return;
+  if (videoDisabled || channelAllowed()) return;
   const state = activity.state === 'blocking' ? 'blocking' : 'ready';
   if (stats.state === state) return;
   stats.state = state;
@@ -218,10 +193,10 @@ window.addEventListener('message', (event) => {
   reportBadge(state === 'blocking' ? 1 : 0);
 });
 
-function readChannelProfile(channel?: string): TwitchChannelProfile {
+function readChannelProfile(channel?: string): ChannelProfile {
   if (!channel) return {};
 
-  const cached = gqlProfiles.get(channel);
+  const cached = profiles.get(channel);
   let avatar = cached?.avatar;
   let displayName = cached?.displayName;
 
@@ -281,17 +256,7 @@ function readChannelProfile(channel?: string): TwitchChannelProfile {
     }
   }
 
-  const profile: TwitchChannelProfile = {
-    ...(avatar ? { avatar } : {}),
-    ...(displayName ? { displayName } : {}),
-  };
-  if (
-    (profile.avatar && profile.avatar !== cached?.avatar) ||
-    (profile.displayName && profile.displayName !== cached?.displayName)
-  ) {
-    cacheProfile(channel, profile);
-  }
-  return profile;
+  return profiles.merge(channel, avatar, displayName);
 }
 
 serveStatus(
@@ -313,8 +278,5 @@ serveStatus(
     };
   },
   settingsWatcher.hooked,
-  () => {
-    const { channel } = stats;
-    return channel && !gqlProfiles.get(channel)?.avatar ? fetchProfile(channel) : undefined;
-  },
+  profiles.refresh,
 );

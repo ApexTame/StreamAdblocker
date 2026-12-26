@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { classifyYouTubeRequest, isYouTubeFeedApiUrl } from '../src/api/YouTube/endpoints.ts';
+import { classifyYouTubeRequest } from '../src/api/YouTube/endpoints.ts';
 import { compilePruneRules, pruneCompiledRules } from '../src/api/YouTube/objectPrune.ts';
 import { withNoAdsRequest } from '../src/api/YouTube/playerRequest.ts';
 import {
@@ -13,8 +13,6 @@ import {
   pruneYouTubeDynamicObject,
   pruneYouTubeFeedPayload,
   pruneYouTubeParsedText,
-  pruneYouTubePlayerPayload,
-  pruneYouTubeShortsPayload,
   rewriteYouTubeJsonText,
 } from '../src/api/YouTube/prune.ts';
 import { createJsonObjectRewriter } from '../src/api/YouTube/watchStream.ts';
@@ -23,6 +21,10 @@ import {
   isYouTubeUrl,
   youtubeIdFromUrl,
 } from '../src/platforms/YouTube/channel.ts';
+import rules from '../src/platforms/YouTube/videoRules.json' with { type: 'json' };
+
+const WATCH_URL = 'https://www.youtube.com/youtubei/v1/get_watch';
+const videoOnly = { video: true, banners: false };
 
 test('YouTube URL, video ID, and avatar host helpers match valid surfaces safely', () => {
   assert.equal(isYouTubeUrl('https://www.youtube.com/watch?v=dQw4w9WgXcQ'), true);
@@ -30,6 +32,8 @@ test('YouTube URL, video ID, and avatar host helpers match valid surfaces safely
   assert.equal(isYouTubeUrl('https://music.youtube.com/watch?v=abcDEF12345'), true);
   assert.equal(isYouTubeUrl('https://www.youtube-nocookie.com/embed/abcDEF12345'), true);
   assert.equal(isYouTubeUrl('https://www.twitch.tv/demo'), false);
+  assert.equal(isYouTubeUrl('http://www.youtube.com/watch?v=abcDEF12345'), false);
+  assert.equal(isYouTubeUrl('https://bad.youtube.com/'), false);
 
   assert.equal(youtubeIdFromUrl('https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=12'), 'dQw4w9WgXcQ');
   assert.equal(youtubeIdFromUrl('https://www.youtube.com/shorts/abcDEF12345'), 'abcDEF12345');
@@ -50,19 +54,48 @@ test('YouTube endpoint classifiers separate player, Shorts, feed, and ad-only en
     'https://www.youtube.com/youtubei/v1/player?key=abc': 'player',
     'https://www.youtube.com/youtubei/v1/get_watch': 'watch',
     'https://www.youtube.com/youtubei/v1/browse': 'feed',
+    'https://www.youtube.com/youtubei/v1/next?key=abc': 'feed',
     'https://www.youtube.com/youtubei/v1/reel/reel_watch_sequence?key=abc': 'shorts',
     'https://www.youtube.com/pagead/adview?ai=1': 'ad',
     'https://www.youtube.com/api/stats/ads?ns=yt': 'ad',
     'https://googleads.g.doubleclick.net/pagead/ads': 'ad',
-    'https://rr1---sn-demo.googlevideo.com/initplayback?source=youtube&oad=1': 'ad',
+    'https://www.youtube.com/get_midroll_info': 'videoAd',
+    'https://rr1---sn-demo.googlevideo.com/initplayback?source=youtube&oad=1': 'videoAd',
     // Real playback and watchtime stats must never be treated as ad-only requests.
     'https://rr1---sn-demo.googlevideo.com/videoplayback?expire=123': 'none',
     'https://www.youtube.com/api/stats/watchtime?ns=yt': 'none',
+    'https://www.youtube.com/api/stats/qoe': 'none',
+    'https://www.youtube.com/api/stats/playback': 'none',
+    'https://jnn-pa.googleapis.com/': 'none',
   };
   for (const [url, kind] of Object.entries(kinds)) {
     assert.equal(classifyYouTubeRequest(url), kind, url);
   }
-  assert.equal(isYouTubeFeedApiUrl('https://www.youtube.com/youtubei/v1/next?key=abc'), true);
+});
+
+test('YouTube initplayback rule and request hook only match an exact oad parameter', () => {
+  const rule = rules.find(({ id }) => id === 106)?.condition;
+  assert.ok(rule?.regexFilter);
+  assert.deepEqual(rule.requestDomains, ['googlevideo.com']);
+  assert.equal(rule.isUrlFilterCaseSensitive, true);
+  const filter = new RegExp(rule.regexFilter);
+  for (const [query, blocked] of Object.entries({
+    'oad=1': true,
+    'x=1&oad=0&y=2': true,
+    'x&oad': true,
+    'oad&x=1': true,
+    'load=1': false,
+    'x=1&preload=2': false,
+    'x=oad=1': false,
+    'x=?oad=1': false,
+    'OAD=1': false,
+    'oads=1': false,
+  })) {
+    const url = 'https://demo.googlevideo.com/initplayback?' + query;
+    assert.equal(filter.test(url), blocked, query);
+    assert.equal(classifyYouTubeRequest(url) === 'videoAd', blocked, query);
+  }
+  assert.equal(filter.test('https://demo.googlevideo.com/videoplayback?oad=1'), false);
 });
 
 test('prune rules support dot, [], [-], required paths, and matchValue', () => {
@@ -91,7 +124,7 @@ test('prune rules support dot, [], [-], required paths, and matchValue', () => {
   assert.deepEqual(payload.items, [{ id: 'keep', flags: { ad: false } }]);
 });
 
-test('pruneYouTubePlayerPayload strips ad keys while preserving heartbeat params and the signed enforcement message', () => {
+test('player pruning preserves heartbeat params and the signed enforcement message', () => {
   const payload = {
     videoDetails: { videoId: 'dQw4w9WgXcQ', title: 'Demo Video' },
     adPlacements: [{ adPlacementRenderer: { config: {} } }],
@@ -107,9 +140,10 @@ test('pruneYouTubePlayerPayload strips ad keys while preserving heartbeat params
     streamingData: { formats: [{ itag: 22 }] },
   };
 
-  const result = pruneYouTubePlayerPayload(payload);
-  assert.equal(result.changed, true);
-  assert.equal(result.prunedCount, 4);
+  assert.deepEqual(pruneYouTubeDynamicObject(payload, videoOnly), {
+    source: 'video',
+    prunedCount: 4,
+  });
   assert.equal('adPlacements' in payload, false);
   assert.equal('playerAds' in payload, false);
   assert.equal('adSlots' in payload, false);
@@ -120,23 +154,12 @@ test('pruneYouTubePlayerPayload strips ad keys while preserving heartbeat params
   });
   assert.deepEqual(payload.streamingData, { formats: [{ itag: 22 }] });
 
+  const playerResponse = { adPlacements: [{ id: 'pf1' }], streamingData: { formats: [] } };
   const prefetch = {
-    endpoint: {
-      watchEndpoint: {
-        unserializedPrefetchData: {
-          playerResponse: {
-            adPlacements: [{ id: 'pf1' }],
-            streamingData: { formats: [] },
-          },
-        },
-      },
-    },
+    endpoint: { watchEndpoint: { unserializedPrefetchData: { playerResponse } } },
   };
-  assert.equal(pruneYouTubePlayerPayload(prefetch).changed, true);
-  assert.equal(
-    'adPlacements' in prefetch.endpoint.watchEndpoint.unserializedPrefetchData.playerResponse,
-    false,
-  );
+  assert.equal(pruneYouTubeDynamicObject(prefetch, videoOnly).prunedCount, 1);
+  assert.deepEqual(playerResponse, { streamingData: { formats: [] } });
 });
 
 test('refused videos stay on screen while other unplayable videos still skip', () => {
@@ -153,11 +176,7 @@ test('refused videos stay on screen while other unplayable videos still skip', (
     },
   });
   const rewrite = (payload: unknown) =>
-    rewriteYouTubeJsonText(
-      JSON.stringify(payload),
-      'https://www.youtube.com/youtubei/v1/get_watch',
-      { video: true, banners: false },
-    );
+    rewriteYouTubeJsonText(JSON.stringify(payload), WATCH_URL, videoOnly);
   const adblockHelp = 'https://support.google.com/youtube/answer/3037019';
   const kept = rewrite({ playerResponse: refused(adblockHelp) });
   assert.equal(kept?.prunedCount, 0);
@@ -168,7 +187,6 @@ test('refused videos stay on screen while other unplayable videos still skip', (
 });
 
 test('videos requested without ads start with sound, while hover previews stay muted', () => {
-  const url = 'https://www.youtube.com/youtubei/v1/get_watch';
   const payload = JSON.stringify([
     {
       playerResponse: {
@@ -179,7 +197,7 @@ test('videos requested without ads start with sound, while hover previews stay m
     },
   ]);
   const options = { video: true, banners: true };
-  const restored = rewriteYouTubeJsonText(payload, url, {
+  const restored = rewriteYouTubeJsonText(payload, WATCH_URL, {
     ...options,
     adFreeVideos: new Set(['dQw4w9WgXcQ']),
   });
@@ -187,7 +205,7 @@ test('videos requested without ads start with sound, while hover previews stay m
   const [{ playerResponse }] = JSON.parse(restored.text);
   assert.deepEqual(playerResponse.playerConfig.audioConfig, { loudnessDb: 6 });
   assert.equal(
-    rewriteYouTubeJsonText(payload, url, { ...options, adFreeVideos: new Set() }),
+    rewriteYouTubeJsonText(payload, WATCH_URL, { ...options, adFreeVideos: new Set() }),
     undefined,
   );
 
@@ -200,13 +218,72 @@ test('videos requested without ads start with sound, while hover previews stay m
   assert.equal(withNoAdsRequest(preview), preview);
 });
 
-test('allowed creators keep their player ads', () => {
-  const payload = { playerResponse: { adPlacements: [{ id: 1 }] } };
-  const url = 'https://www.youtube.com/youtubei/v1/get_watch';
-  const options = { video: true, banners: true, allowsAds: () => true };
-  assert.equal(rewriteYouTubeJsonText(JSON.stringify(payload), url, options), undefined);
-  assert.equal(pruneYouTubeDynamicObject(payload, options, url).prunedCount, 0);
-  assert.deepEqual(payload.playerResponse.adPlacements, [{ id: 1 }]);
+const allowedCreator = 'UC' + 'a'.repeat(22);
+const allowedOptions = {
+  video: true,
+  banners: true,
+  allowsAds: (payload: unknown) =>
+    extractYouTubePlayerProfile(payload)?.creatorId === allowedCreator,
+  adFreeVideos: new Set(['abcDEF12345']),
+};
+
+function playerWithAds(channelId = allowedCreator) {
+  return {
+    videoDetails: { videoId: 'abcDEF12345', channelId },
+    playerConfig: { audioConfig: { muteOnStart: true } },
+    adPlacements: [{ adSlotRenderer: { id: 'placement' } }],
+    playerAds: [{ adSlotRenderer: { id: 'player' } }],
+    adSlots: [{ adSlotRenderer: { id: 'slot' } }],
+  };
+}
+
+test('banner filtering preserves player fields in mixed network and page-made payloads', () => {
+  const playerResponse = playerWithAds();
+  const contents = [{ adSlotRenderer: {} }, { videoRenderer: { id: 'clean' } }];
+  const expectedFeed = { contents: [{ videoRenderer: { id: 'clean' } }] };
+  for (const protectedData of [
+    playerResponse,
+    { playerResponse },
+    { endpoint: { watchEndpoint: { unserializedPrefetchData: { playerResponse } } } },
+    { ...playerResponse, entries: [{ adSlotRenderer: {} }] },
+  ]) {
+    const mixed = { ...protectedData, response: { contents, adSlots: [{ adSlotRenderer: {} }] } };
+    const expected = { ...protectedData, response: expectedFeed };
+    for (const options of [allowedOptions, { video: false, banners: true }]) {
+      const payload = structuredClone(mixed);
+      assert.equal(rewriteYouTubeJsonText(JSON.stringify(payload), WATCH_URL, options), undefined);
+      assert.deepEqual(pruneYouTubeDynamicObject(payload, options, WATCH_URL), {
+        source: 'banners',
+        prunedCount: 2,
+      });
+      assert.deepEqual(payload, expected);
+    }
+    const parsed = structuredClone([mixed]);
+    assert.equal(pruneYouTubeParsedText(parsed, { video: true, banners: true }).prunedCount, 2);
+    assert.deepEqual(parsed, [expected]);
+  }
+});
+
+test('each video in a batch follows its own creator allowance', () => {
+  const other = playerWithAds('UC' + 'b'.repeat(22));
+  const batch = [{ playerResponse: playerWithAds() }, { playerResponse: other }];
+  const expected = [
+    { playerResponse: playerWithAds() },
+    {
+      playerResponse: {
+        videoDetails: { ...other.videoDetails },
+        playerConfig: { audioConfig: {} },
+      },
+    },
+  ];
+  const rewritten = rewriteYouTubeJsonText(JSON.stringify(batch), WATCH_URL, allowedOptions);
+  assert.equal(rewritten?.prunedCount, 3);
+  assert.deepEqual(JSON.parse(rewritten.text), expected);
+  assert.deepEqual(pruneYouTubeDynamicObject(batch, allowedOptions, WATCH_URL), {
+    prunedCount: 3,
+    source: 'video',
+  });
+  assert.deepEqual(batch, expected);
 });
 
 test('isAntiAdblockPlayabilityError identifies answer/3037019 errors and ignores real captchas', () => {
@@ -262,7 +339,7 @@ test('isAntiAdblockPlayabilityError identifies answer/3037019 errors and ignores
   assert.equal(isAntiAdblockPlayabilityError(captchaError), false);
 });
 
-test('pruneYouTubeShortsPayload removes only ad entries from reel_watch_sequence', () => {
+test('Shorts pruning removes only ad entries from reel_watch_sequence', () => {
   const payload = {
     entries: [
       { command: { reelWatchEndpoint: { videoId: 'real1' } } },
@@ -271,12 +348,14 @@ test('pruneYouTubeShortsPayload removes only ad entries from reel_watch_sequence
     ],
   };
 
-  const result = pruneYouTubeShortsPayload(payload);
-  assert.equal(result.changed, true);
-  assert.equal(result.prunedCount, 1);
-  assert.equal(payload.entries.length, 2);
-  assert.equal(payload.entries[0]?.command.reelWatchEndpoint.videoId, 'real1');
-  assert.equal(payload.entries[1]?.command.reelWatchEndpoint.videoId, 'real2');
+  assert.deepEqual(pruneYouTubeDynamicObject(payload, videoOnly), {
+    source: 'video',
+    prunedCount: 1,
+  });
+  assert.deepEqual(
+    payload.entries.map(({ command }) => command.reelWatchEndpoint.videoId),
+    ['real1', 'real2'],
+  );
 });
 
 test('pruneYouTubeFeedPayload strips sponsored cards and ad engagement panels while keeping normal items', () => {
@@ -296,36 +375,13 @@ test('pruneYouTubeFeedPayload strips sponsored cards and ad engagement panels wh
   const result = pruneYouTubeFeedPayload(payload);
   assert.equal(result.changed, true);
   assert.equal(result.prunedCount, 4);
-  assert.equal(payload.contents.length, 1);
-  assert.equal(payload.engagementPanels.length, 1);
+  assert.deepEqual(payload.contents, [
+    { richItemRenderer: { content: { videoRenderer: { videoId: 'ok1' } } } },
+  ]);
+  assert.deepEqual(payload.engagementPanels, [
+    { engagementPanelSectionListRenderer: { targetId: 'engagement-panel-comments' } },
+  ]);
   assert.equal('companionSlots' in payload, false);
-});
-
-test('pruneYouTubeDynamicObject cleans arbitrary endpoints and respects toggle flags', () => {
-  const unlistedPayload = {
-    adPlacements: [{ id: 'dyn1' }],
-    auxiliaryUi: { messageRenderers: { bkaEnforcementMessageViewModel: { active: true } } },
-    streamingData: { formats: [{ itag: 18 }] },
-  };
-  const outcome = pruneYouTubeDynamicObject(
-    unlistedPayload,
-    { video: true, banners: true },
-    'https://www.youtube.com/youtubei/v1/future_endpoint',
-  );
-  assert.equal(outcome.source, 'video');
-  assert.equal(outcome.quality, 'Video');
-  assert.equal(outcome.prunedCount, 1);
-  assert.equal('adPlacements' in unlistedPayload, false);
-  assert.deepEqual(unlistedPayload.auxiliaryUi.messageRenderers, {
-    bkaEnforcementMessageViewModel: { active: true },
-  });
-
-  const feedOnly = {
-    contents: [{ promotedVideoRenderer: { id: 'p1' } }, { videoRenderer: { id: 'v1' } }],
-  };
-  const feedOutcome = pruneYouTubeDynamicObject(feedOnly, { video: false, banners: true });
-  assert.equal(feedOutcome.source, 'banners');
-  assert.equal(feedOnly.contents.length, 1);
 });
 
 test('page-made JSON keeps player ad keys while renamed API responses are still pruned', () => {
@@ -340,7 +396,7 @@ test('page-made JSON keeps player ad keys while renamed API responses are still 
   const feed = { contents: [{ promotedVideoRenderer: {} }, { videoRenderer: {} }] };
   assert.equal(pruneYouTubeParsedText(feed, { video: true, banners: false }).changed, false);
   assert.equal(pruneYouTubeParsedText(feed, options).changed, true);
-  assert.equal(feed.contents.length, 1);
+  assert.deepEqual(feed.contents, [{ videoRenderer: {} }]);
 
   // YouTube reads search pages and the watch page's second half this way.
   for (const key of ['onResponseReceivedCommands', 'watchNextResponse', 'continuationContents']) {
@@ -354,6 +410,11 @@ test('page-made JSON keeps player ad keys while renamed API responses are still 
   assert.equal(classifyYouTubeRequest(renamed), 'api');
   const rewritten = rewriteYouTubeJsonText(JSON.stringify(player), renamed, options);
   assert.equal(rewritten?.text, '{}');
+  assert.deepEqual(pruneYouTubeDynamicObject(player, options, renamed), {
+    source: 'video',
+    prunedCount: 3,
+  });
+  assert.deepEqual(player, {});
 });
 
 test('withNoAdsRequest tags only player requests and keeps existing params', () => {
@@ -402,7 +463,7 @@ test('rewriteYouTubeJsonText handles XSSI prefixes and leaves feeds to the parse
       },
     ]);
 
-  const rewritten = rewriteYouTubeJsonText(raw, 'https://www.youtube.com/youtubei/v1/get_watch', {
+  const rewritten = rewriteYouTubeJsonText(raw, WATCH_URL, {
     video: true,
     banners: true,
   });
@@ -414,14 +475,6 @@ test('rewriteYouTubeJsonText handles XSSI prefixes and leaves feeds to the parse
   }>;
   assert.equal('adPlacements' in parsed[0]!.playerResponse, false);
   assert.equal(parsed[0]!.response.contents.length, 2);
-
-  assert.equal(
-    rewriteYouTubeJsonText(raw, 'https://www.youtube.com/youtubei/v1/get_watch', {
-      video: false,
-      banners: false,
-    }),
-    undefined,
-  );
 });
 
 test('YouTube profile helpers extract creator names from player payloads, oEmbed, and long tab titles', async () => {
@@ -438,23 +491,23 @@ test('YouTube profile helpers extract creator names from player payloads, oEmbed
     { id: 'dQw4w9WgXcQ', displayName: 'Rick Astley' },
   );
 
-  const longTitle =
-    '(2) The Amazing Spider-Man (2012) | First Time Watching | The Spider-Man Nobody Talks About Enough 🕷️ - YouTube';
-  const cleaned = cleanYouTubeTabTitle(longTitle);
-  assert.ok(cleaned);
-  assert.ok(cleaned.length <= 100);
-  assert.ok(cleaned.startsWith('The Amazing Spider-Man (2012)'));
+  const title = 'A'.repeat(99) + 'BC';
+  assert.equal(cleanYouTubeTabTitle(`(2) ${title} - YouTube`), 'A'.repeat(99) + '…');
+  assert.equal(cleanYouTubeTabTitle(title.slice(0, 100)), title.slice(0, 100));
   assert.equal(cleanYouTubeTabTitle('YouTube'), undefined);
 
-  const oembed = await fetchYouTubeOembedProfile(async (input) => {
-    const url = String(input);
-    assert.ok(url.startsWith('https://www.youtube.com/oembed?'));
-    return new Response(JSON.stringify({ author_name: 'Flix n Feels' }), { status: 200 });
+  const oembed = await fetchYouTubeOembedProfile(async (input, init) => {
+    const url = new URL(String(input));
+    assert.equal(url.origin + url.pathname, 'https://www.youtube.com/oembed');
+    assert.deepEqual(Object.fromEntries(url.searchParams), {
+      url: 'https://www.youtube.com/watch?v=EPAAAM9i6ug',
+      format: 'json',
+    });
+    assert.equal(init?.credentials, 'omit');
+    return Response.json({ author_name: 'Flix n Feels' });
   }, 'EPAAAM9i6ug');
   assert.deepEqual(oembed, { displayName: 'Flix n Feels' });
 });
-
-const WATCH_URL = 'https://www.youtube.com/youtubei/v1/get_watch';
 
 function streamWatch(body: string, chunkSize: number): string[] {
   const bytes = new TextEncoder().encode(body);
@@ -511,10 +564,10 @@ test('streamed get_watch bodies pass through unchanged without ads or when malfo
 test('streamed get_watch objects are released before the next one arrives', () => {
   const rewriter = createJsonObjectRewriter(() => undefined);
   const encode = (text: string) => new TextEncoder().encode(text);
-  const decode = (parts: Uint8Array[]) => parts.map((part) => new TextDecoder().decode(part));
+  const decode = (parts: Uint8Array[]) => Buffer.concat(parts).toString();
 
-  assert.deepEqual(decode(rewriter.push(encode('[{"first":'))), ['[']);
-  assert.deepEqual(decode(rewriter.push(encode('1},\r\n{"sec'))), ['{"first":1}', ',\r\n']);
-  assert.deepEqual(decode(rewriter.push(encode('ond":2}]'))), ['{"second":2}', ']']);
+  assert.equal(decode(rewriter.push(encode('[{"first":'))), '[');
+  assert.equal(decode(rewriter.push(encode('1},\r\n{"sec'))), '{"first":1},\r\n');
+  assert.equal(decode(rewriter.push(encode('ond":2}]'))), '{"second":2}]');
   assert.deepEqual(rewriter.flush(), []);
 });

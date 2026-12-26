@@ -1,12 +1,14 @@
 import { cleanYouTubeTabTitle } from '../../../api/YouTube/profile.ts';
 import { setBounded } from '../../../shared/bounded.ts';
 import {
+  allowChannelRequests,
   createSettingsWatcher,
   createTabTracker,
   reportTabBadge,
   serveStatus,
   watchNavigation,
 } from '../../../shared/bridge.ts';
+import { isRecord } from '../../../shared/record.ts';
 import { isActivity } from '../../../shared/types.ts';
 import { isTrustedYouTubeAvatarUrl, isYouTubeCreatorId, youtubeIdFromUrl } from '../channel.ts';
 
@@ -38,12 +40,12 @@ const tracker = createTabTracker(
   () => youtubeIdFromUrl(location.href),
   ({ channel, blocked, state }, delta) => {
     const creatorId = channel ? knownCreators.get(channel) : undefined;
+    allowChannelRequests(creatorId !== undefined && allowedCreators.includes(creatorId));
     reportTabBadge({
       blocked,
       delta,
       state,
       creatorId,
-      allowRequests: creatorId !== undefined && allowedCreators.includes(creatorId),
     });
   },
 );
@@ -82,7 +84,7 @@ watchNavigation(tracker.sync, tracker.report);
 document.addEventListener('yt-navigate-finish', tracker.sync);
 
 window.addEventListener('message', (event) => {
-  if (event.source !== window || event.origin !== location.origin || !event.data) return;
+  if (event.source !== window || event.origin !== location.origin || !isRecord(event.data)) return;
 
   if (event.data.youtubeAdblockerGetSettings === true) {
     settingsWatcher.pushCached();
@@ -91,8 +93,7 @@ window.addEventListener('message', (event) => {
 
   const profile = event.data.youtubeAdblockerProfile;
   if (
-    profile &&
-    typeof profile === 'object' &&
+    isRecord(profile) &&
     typeof profile.id === 'string' &&
     /^[a-zA-Z0-9_-]{6,32}$/.test(profile.id)
   ) {
@@ -104,7 +105,7 @@ window.addEventListener('message', (event) => {
     if (isYouTubeCreatorId(profile.creatorId)) {
       const isNew = knownCreators.get(profile.id) !== profile.creatorId;
       setBounded(knownCreators, profile.id, profile.creatorId, 64, channel);
-      if (isNew && profile.id === channel && allowedCreators.includes(profile.creatorId)) {
+      if (isNew && profile.id === channel) {
         tracker.report();
       }
     }
@@ -112,8 +113,13 @@ window.addEventListener('message', (event) => {
   }
 
   const activity = event.data.youtubeAdblockerActivity;
-  if (!isActivity(activity)) return;
-  tracker.sync();
+  if (
+    !isActivity(activity) ||
+    activity.state !== 'blocking' ||
+    (activity.source !== 'video' && activity.source !== 'banners') ||
+    activity.id !== (tracker.sync() ?? 'youtube')
+  )
+    return;
   tracker.record(activity);
 });
 

@@ -31,7 +31,3 @@ export async function updateTabBadge(
     // Tab may have closed while updating the toolbar badge.
   }
 }
-
-export async function clearTabBadge(tabId: number): Promise<void> {
-  await updateTabBadge(tabId, 0, 'ready');
-}

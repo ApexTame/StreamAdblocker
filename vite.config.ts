@@ -100,6 +100,7 @@ function extensionFilesPlugin(target: BrowserTarget): Plugin {
         'assets/OFL.txt': await readFile(r('src/assets/fonts/OFL.txt')),
         'rules/twitch.json': await readFile(r('src/platforms/Twitch/rules.json')),
         'rules/youtube.json': await readFile(r('src/platforms/YouTube/rules.json')),
+        'rules/youtube-video.json': await readFile(r('src/platforms/YouTube/videoRules.json')),
       };
 
       for (const [size, fileName] of Object.entries(manifest.icons)) {

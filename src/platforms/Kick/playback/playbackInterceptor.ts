@@ -1,13 +1,14 @@
 import { extractKickChannelProfile, type KickChannelProfile } from '../../../api/Kick/channel.ts';
 import { createLiveAdSource } from '../../../api/Kick/liveSource.ts';
 import { createVodAdSource, inspectVodAdSegments } from '../../../api/Kick/vodSource.ts';
+import { asRecord } from '../../../shared/record.ts';
 import { getKickRoute, normalizeKickChannelSlug } from '../channel.ts';
-import { asRecord, replaceResponseBody, type BlockedAdSegment, type KickPolicy } from './types.ts';
+import { replaceResponseBody, type KickPolicy } from './types.ts';
 
 export interface PlaybackInterceptorOptions {
   policy: (channel: string) => KickPolicy;
   signal: () => AbortSignal;
-  onSegments: (kind: 'live' | 'vod', channel: string, segments: BlockedAdSegment[]) => void;
+  onVodBlocked: (channel: string) => void;
   onProfile?: (profile: KickChannelProfile) => void;
 }
 
@@ -109,13 +110,15 @@ export function installKickPlaybackInterceptor(
     const activeSignal = options.signal();
     const requestPath = page.location.pathname;
     const callerSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
-    const rewriteSignal = AbortSignal.any([
-      activeSignal,
-      AbortSignal.timeout(PLAYBACK_REWRITE_TIMEOUT_MS),
-      ...(callerSignal ? [callerSignal] : []),
-    ]);
+    const deadline = (ms: number) =>
+      AbortSignal.any([
+        activeSignal,
+        AbortSignal.timeout(ms),
+        ...(callerSignal ? [callerSignal] : []),
+      ]);
+    const rewriteSignal = deadline(PLAYBACK_REWRITE_TIMEOUT_MS);
+    const stillCurrent = () => !activeSignal.aborted && requestPath === page.location.pathname;
 
-    // Pre-fetch the clean live master in parallel with Kick's playback request to cut rewrite latency in half.
     const routeChannel = route.channelSlug.toLowerCase();
     const prefetchedLive =
       route.kind === 'channel' && routePolicy.live && routeChannel
@@ -125,8 +128,9 @@ export function installKickPlaybackInterceptor(
     const response = await nativeFetch(input, init);
     if (!response.ok || activeSignal.aborted) return response;
 
-    const rewritePlaybackResponse = async (): Promise<Response> => {
-      try {
+    // A stalled response body or source lookup must not delay player startup indefinitely.
+    return raceWithAbort(
+      async () => {
         const envelope = asRecord(await response.clone().json());
         const payload = asRecord(envelope?.video_session) ? envelope : asRecord(envelope?.data);
         const session = asRecord(payload?.video_session);
@@ -166,7 +170,7 @@ export function installKickPlaybackInterceptor(
         if (
           !cleanSource ||
           rewriteSignal.aborted ||
-          requestPath !== page.location.pathname ||
+          !stillCurrent() ||
           !options.policy(channel)[kind]
         ) {
           return response;
@@ -188,35 +192,26 @@ export function installKickPlaybackInterceptor(
           previousSource !== cleanSource
         ) {
           // Count only confirmed ad segments present in the replaced manifest, not disabled SDK flags.
-          if (vodResult?.inspectedSegments !== undefined) {
-            options.onSegments('vod', channel, vodResult.inspectedSegments);
+          if (vodResult?.inspectedSegments) {
+            if (vodResult.inspectedSegments.length) options.onVodBlocked(channel);
           } else {
-            const inspectSignal = AbortSignal.any([
-              activeSignal,
-              AbortSignal.timeout(VOD_SEGMENT_INSPECT_TIMEOUT_MS),
-              ...(callerSignal ? [callerSignal] : []),
-            ]);
-            inspectVodAdSegments(previousSource, nativeFetch, inspectSignal)
+            inspectVodAdSegments(
+              previousSource,
+              nativeFetch,
+              deadline(VOD_SEGMENT_INSPECT_TIMEOUT_MS),
+            )
               .then((segments) => {
-                if (
-                  !activeSignal.aborted &&
-                  requestPath === page.location.pathname &&
-                  options.policy(channel).vod
-                ) {
-                  options.onSegments('vod', channel, segments);
-                }
+                if (segments.length && stillCurrent() && options.policy(channel).vod)
+                  options.onVodBlocked(channel);
               })
               .catch(() => undefined);
           }
         }
 
         return replaceResponseBody(response, nextJson, 'application/json');
-      } catch {
-        return response;
-      }
-    };
-
-    // Never allow a stalled response read or source lookup to block Kick's player startup.
-    return raceWithAbort(rewritePlaybackResponse, response, rewriteSignal);
+      },
+      response,
+      rewriteSignal,
+    );
   };
 }

@@ -5,7 +5,6 @@
     "condition": {
       "initiatorDomains": ["twitch.tv"],
       "requestDomains": [
-        "edge.ads.twitch.tv",
         "ads.twitch.tv",
         "ads.ttvnw.net",
         "twitchads.com",

@@ -3,16 +3,14 @@ import {
   classifyPeacockPlayoutUrl,
   isPeacockBrowserConfigUrl,
   type PeacockAdEndpointKind,
+  type PeacockPlayoutKind,
 } from '../../../api/Peacock/endpoints.ts';
 import {
   rewritePeacockBrowserConfig,
   rewritePeacockPlayout,
 } from '../../../api/Peacock/playout.ts';
-import {
-  shouldBlockPeacockKind,
-  type PeacockBlockEvent,
-  type PeacockRuntimeConfig,
-} from './types.ts';
+import { dispatchXhrEvents, overrideXhr } from '../../../shared/xhr.ts';
+import type { PeacockHookContext } from './types.ts';
 
 const EMPTY_VMAP =
   '<?xml version="1.0" encoding="UTF-8"?><vmap:VMAP xmlns:vmap="http://www.iab.net/videosuite/vmap" version="1.0"/>';
@@ -21,19 +19,10 @@ const PEACOCK_RELEVANT_URL_RE =
 const textDecoder = new TextDecoder();
 const textEncoder = new TextEncoder();
 
-interface NetworkHookContext {
-  getConfig: () => PeacockRuntimeConfig;
-  onBlocked: (event: PeacockBlockEvent) => void;
-}
-
 function getRequestUrl(input: RequestInfo | URL): string {
   if (typeof input === 'string') return input;
   if (input instanceof URL) return input.href;
   return input.url;
-}
-
-function activeBlocking(config: PeacockRuntimeConfig): boolean {
-  return config.vod || config.live;
 }
 
 function adResponseSpec(kind: PeacockAdEndpointKind): {
@@ -78,53 +67,138 @@ function encodeXhrValue(text: string, responseType: XMLHttpRequestResponseType):
   return text;
 }
 
-function installSyntheticXhr(
-  xhr: XMLHttpRequest,
-  url: string,
-  spec: { status: number; statusText: string; body: string; contentType: string },
-): void {
-  const makeResponse = () => {
-    if (xhr.responseType === 'arraybuffer') {
-      return textEncoder.encode(spec.body).buffer;
+type Rewrite = (text: string) => string | undefined;
+
+interface AdResponse {
+  spec: ReturnType<typeof adResponseSpec>;
+  source: PeacockPlayoutKind | undefined;
+}
+
+// OVP and SDK prefetch may concern a different title. Only trust active playback.
+function activeKind(ctx: PeacockHookContext): PeacockPlayoutKind | undefined {
+  const session = ctx.session?.href === globalThis.location?.href ? ctx.session?.kind : undefined;
+  const route = /^\/watch\/playback\/([^/]+)/i
+    .exec(globalThis.location?.pathname)?.[1]
+    ?.toLowerCase();
+  const kind = route === 'event' ? 'live' : route;
+  if (kind !== 'vod' && kind !== 'live') return session;
+  return session && session !== kind ? undefined : kind;
+}
+
+function intercept(ctx: PeacockHookContext, url: string): Rewrite | AdResponse | undefined {
+  if (!PEACOCK_RELEVANT_URL_RE.test(url)) return;
+  const config = ctx.getConfig();
+  if (!config.vod && !config.live) return;
+  const href = globalThis.location?.href;
+  const ad = classifyPeacockAdUrl(url);
+  if (ad) {
+    const source = activeKind(ctx);
+    if (source ? config[source] : config.vod && config.live) {
+      return { spec: adResponseSpec(ad), source };
     }
-    if (xhr.responseType === 'json') {
-      return null;
+    return;
+  }
+
+  const kind = classifyPeacockPlayoutUrl(url);
+  if (kind && config[kind]) {
+    return (text) => {
+      if (globalThis.location?.href !== href || !ctx.getConfig()[kind]) return;
+      const result = rewritePeacockPlayout(text);
+      if (!result.blocked) return;
+      ctx.onBlocked({ source: kind });
+      return result.text;
+    };
+  }
+  if (config.vod && config.live && isPeacockBrowserConfigUrl(url)) {
+    return (text) => {
+      const current = ctx.getConfig();
+      if (!current.vod || !current.live) return;
+      const result = rewritePeacockBrowserConfig(text);
+      if (result.modified) return result.text;
+    };
+  }
+}
+
+function replaceBody(response: Response, text: string): Response {
+  const headers = new Headers(response.headers);
+  for (const name of [
+    'content-length',
+    'content-encoding',
+    'content-range',
+    'etag',
+    'last-modified',
+    'content-md5',
+    'digest',
+    'content-digest',
+    'repr-digest',
+  ]) {
+    headers.delete(name);
+  }
+  const rebuilt = new Response(text, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+  const { url, type, redirected } = response;
+  function preserveMetadata(target: Response): Response {
+    return Object.defineProperties(target, {
+      url: { value: url },
+      type: { value: type },
+      redirected: { value: redirected },
+      clone: { value: () => preserveMetadata(Response.prototype.clone.call(target)) },
+    });
+  }
+  return preserveMetadata(rebuilt);
+}
+
+interface XhrRequest {
+  url: string;
+  sync: boolean;
+  restore?: () => void;
+}
+
+function rewriteXhr(xhr: XMLHttpRequest, request: XhrRequest, rewrite: Rewrite): void {
+  const rawResponse = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, 'response')?.get;
+  const rawText = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, 'responseText')?.get;
+  if (!rawResponse || !rawText) return;
+  let processed = false;
+  let value: unknown;
+  const read = (): unknown => {
+    if (
+      !processed &&
+      xhr.readyState === XMLHttpRequest.DONE &&
+      xhr.status >= 200 &&
+      xhr.status < 300
+    ) {
+      processed = true;
+      const { responseType } = xhr;
+      const text = decodeXhrText(rawResponse.call(xhr), responseType);
+      const updated = text && rewrite(text);
+      if (updated) value = encodeXhrValue(updated, responseType);
     }
-    return spec.body;
+    return value;
   };
 
-  Object.defineProperties(xhr, {
-    readyState: { configurable: true, get: () => XMLHttpRequest.DONE },
-    status: { configurable: true, get: () => spec.status },
-    statusText: { configurable: true, get: () => spec.statusText },
-    responseURL: { configurable: true, get: () => url },
-    response: { configurable: true, get: makeResponse },
-    responseText: { configurable: true, get: () => spec.body },
-  });
-
-  xhr.getAllResponseHeaders = () => `content-type: ${spec.contentType}\r\n`;
-  xhr.getResponseHeader = (name: string) =>
-    name.toLowerCase() === 'content-type' ? spec.contentType : null;
-
-  queueMicrotask(() => {
-    xhr.dispatchEvent(new Event('readystatechange'));
-    xhr.dispatchEvent(new ProgressEvent('load'));
-    xhr.dispatchEvent(new ProgressEvent('loadend'));
+  request.restore = overrideXhr(xhr, {
+    response: { get: () => read() ?? rawResponse.call(xhr) },
+    responseText: {
+      get() {
+        if (xhr.responseType && xhr.responseType !== 'text') return rawText.call(xhr);
+        return read() ?? rawText.call(xhr);
+      },
+    },
   });
 }
 
-export function installPeacockNetworkHook(ctx: NetworkHookContext): void {
+export function installPeacockNetworkHook(ctx: PeacockHookContext): void {
   const nativeFetch = window.fetch.bind(window);
 
   window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    const url = getRequestUrl(input);
-    if (!PEACOCK_RELEVANT_URL_RE.test(url)) return nativeFetch(input, init);
-    const config = ctx.getConfig();
-
-    const adKind = classifyPeacockAdUrl(url);
-    if (adKind && activeBlocking(config)) {
-      const spec = adResponseSpec(adKind);
-      ctx.onBlocked({ source: config.vod ? 'vod' : 'live', quality: 'HD' });
+    const plan = intercept(ctx, getRequestUrl(input));
+    if (!plan) return nativeFetch(input, init);
+    if (typeof plan !== 'function') {
+      const { spec, source } = plan;
+      if (source) ctx.onBlocked({ source });
       return new Response(spec.status === 204 ? null : spec.body, {
         status: spec.status,
         statusText: spec.statusText,
@@ -132,55 +206,24 @@ export function installPeacockNetworkHook(ctx: NetworkHookContext): void {
       });
     }
 
-    const playoutKind = classifyPeacockPlayoutUrl(url);
-    const isBrowserConfig = isPeacockBrowserConfigUrl(url);
-
     const response = await nativeFetch(input, init);
     if (!response.ok) return response;
-
-    if (playoutKind && shouldBlockPeacockKind(config, playoutKind)) {
-      const text = await response.clone().text();
-      const rewritten = rewritePeacockPlayout(text, { blockAds: true });
-      if (rewritten.blocked) {
-        ctx.onBlocked({ source: playoutKind, quality: 'HD' });
-        const headers = new Headers(response.headers);
-        headers.delete('content-length');
-        return new Response(rewritten.text, {
-          status: response.status,
-          statusText: response.statusText,
-          headers,
-        });
-      }
-      return response;
-    }
-
-    if (isBrowserConfig && config.vod && config.live) {
-      const text = await response.clone().text();
-      const rewritten = rewritePeacockBrowserConfig(text);
-      if (rewritten.modified) {
-        const headers = new Headers(response.headers);
-        headers.delete('content-length');
-        return new Response(rewritten.text, {
-          status: response.status,
-          statusText: response.statusText,
-          headers,
-        });
-      }
-    }
-
-    return response;
+    const text = plan(await response.clone().text());
+    return text === undefined ? response : replaceBody(response, text);
   };
 
-  // Peacock's CoreVideoSdk sends OVP playouts, browser-config, VAM, and MediaTailor over XHR
-  // with responseType = "arraybuffer".
-  const nativeOpen = XMLHttpRequest.prototype.open;
-  const nativeSend = XMLHttpRequest.prototype.send;
-  const responseDesc = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, 'response');
-  const responseTextDesc = Object.getOwnPropertyDescriptor(
-    XMLHttpRequest.prototype,
-    'responseText',
-  );
-  const xhrUrls = new WeakMap<XMLHttpRequest, string>();
+  const { open, send, abort } = XMLHttpRequest.prototype;
+  const requests = new WeakMap<XMLHttpRequest, XhrRequest>();
+
+  function reset(xhr: XMLHttpRequest): void {
+    requests.get(xhr)?.restore?.();
+    requests.delete(xhr);
+  }
+
+  XMLHttpRequest.prototype.abort = function () {
+    reset(this);
+    return abort.call(this);
+  };
 
   XMLHttpRequest.prototype.open = function (
     method: string,
@@ -189,88 +232,51 @@ export function installPeacockNetworkHook(ctx: NetworkHookContext): void {
     username?: string | null,
     password?: string | null,
   ) {
-    xhrUrls.set(this, typeof url === 'string' ? url : url.href);
-    return nativeOpen.call(this, method, url, async ?? true, username, password);
+    reset(this);
+    const raw = typeof url === 'string' ? url : url.href;
+    if (PEACOCK_RELEVANT_URL_RE.test(raw)) requests.set(this, { url: raw, sync: async === false });
+    return open.call(this, method, url, async ?? true, username, password);
   };
 
   XMLHttpRequest.prototype.send = function (body?: Document | XMLHttpRequestBodyInit | null) {
-    const url = xhrUrls.get(this) ?? '';
-    if (!PEACOCK_RELEVANT_URL_RE.test(url)) return nativeSend.call(this, body);
-    const config = ctx.getConfig();
-
-    const adKind = classifyPeacockAdUrl(url);
-    if (adKind && activeBlocking(config)) {
-      const spec = adResponseSpec(adKind);
-      ctx.onBlocked({ source: config.vod ? 'vod' : 'live', quality: 'HD' });
-      installSyntheticXhr(this, url, spec);
-      return;
+    const request = requests.get(this);
+    if (!request) return send.call(this, body);
+    if (request.restore) throw new DOMException('Request already sent', 'InvalidStateError');
+    const plan = intercept(ctx, request.url);
+    if (!plan) return send.call(this, body);
+    if (typeof plan === 'function') {
+      rewriteXhr(this, request, plan);
+      return send.call(this, body);
     }
 
-    const playoutKind = classifyPeacockPlayoutUrl(url);
-    const shouldRewritePlayout = Boolean(
-      playoutKind && shouldBlockPeacockKind(config, playoutKind),
-    );
-    const shouldRewriteConfig = isPeacockBrowserConfigUrl(url) && config.vod && config.live;
+    const { spec, source } = plan;
+    const response = encodeXhrValue(spec.body, this.responseType);
+    request.restore = overrideXhr(this, {
+      readyState: { value: XMLHttpRequest.DONE },
+      status: { value: spec.status },
+      statusText: { value: spec.statusText },
+      responseURL: { value: request.url },
+      response: { value: response },
+      ...((!this.responseType || this.responseType === 'text') && {
+        responseText: { value: spec.body },
+      }),
+      getAllResponseHeaders: {
+        value: () => `content-type: ${spec.contentType}\r\n`,
+      },
+      getResponseHeader: {
+        value: (name: string) => (name.toLowerCase() === 'content-type' ? spec.contentType : null),
+      },
+    });
 
-    if (
-      (shouldRewritePlayout || shouldRewriteConfig) &&
-      responseDesc?.get &&
-      responseTextDesc?.get
-    ) {
-      const rawResponseGet = responseDesc.get;
-      const rawTextGet = responseTextDesc.get;
-      let cachedText: string | undefined;
-      let processed = false;
-
-      const resolveRewritten = (xhr: XMLHttpRequest): string | undefined => {
-        if (processed) return cachedText;
-        if (xhr.readyState !== XMLHttpRequest.DONE || xhr.status < 200 || xhr.status >= 300) {
-          return undefined;
-        }
-        processed = true;
-        const raw =
-          xhr.responseType === '' || xhr.responseType === 'text'
-            ? rawTextGet.call(xhr)
-            : rawResponseGet.call(xhr);
-        const text = decodeXhrText(raw, xhr.responseType);
-        if (!text) return undefined;
-
-        if (shouldRewritePlayout && playoutKind) {
-          const rewritten = rewritePeacockPlayout(text, { blockAds: true });
-          if (rewritten.blocked) {
-            ctx.onBlocked({ source: playoutKind, quality: 'HD' });
-            cachedText = rewritten.text;
-          }
-        } else if (shouldRewriteConfig) {
-          const rewritten = rewritePeacockBrowserConfig(text);
-          if (rewritten.modified) {
-            cachedText = rewritten.text;
-          }
-        }
-        return cachedText;
-      };
-
-      Object.defineProperty(this, 'response', {
-        configurable: true,
-        get() {
-          const rewritten = resolveRewritten(this);
-          if (rewritten !== undefined) {
-            return encodeXhrValue(rewritten, this.responseType);
-          }
-          return rawResponseGet.call(this);
-        },
-      });
-
-      Object.defineProperty(this, 'responseText', {
-        configurable: true,
-        get() {
-          const rewritten = resolveRewritten(this);
-          if (rewritten !== undefined) return rewritten;
-          return rawTextGet.call(this);
-        },
-      });
-    }
-
-    return nativeSend.call(this, body);
+    const href = globalThis.location?.href;
+    const complete = () => {
+      if (requests.get(this) !== request) return;
+      if (source && href === globalThis.location?.href && ctx.getConfig()[source]) {
+        ctx.onBlocked({ source });
+      }
+      dispatchXhrEvents(this, () => requests.get(this) === request);
+    };
+    if (request.sync) complete();
+    else queueMicrotask(complete);
   };
 }

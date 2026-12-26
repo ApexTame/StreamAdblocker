@@ -1,20 +1,6 @@
-import {
-  playoutKindFromSessionType,
-  shouldBlockPeacockKind,
-  type PeacockBlockEvent,
-  type PeacockRuntimeConfig,
-} from './types.ts';
+import { playoutKindFromSessionType, type PeacockHookContext } from './types.ts';
 
 type AnyRecord = Record<string, unknown>;
-
-interface CvsdkLike {
-  CoreVideoSdk?: AnyRecord;
-}
-
-interface HookContext {
-  getConfig: () => PeacockRuntimeConfig;
-  onBlocked: (event: PeacockBlockEvent) => void;
-}
 
 function isRecord(value: unknown): value is AnyRecord {
   return (typeof value === 'object' || typeof value === 'function') && value !== null;
@@ -22,7 +8,7 @@ function isRecord(value: unknown): value is AnyRecord {
 
 const HOOKED_MARK = '__peacockAdblockerHooked';
 
-function patchPropositionExtensions(ext: unknown, ctx: HookContext): void {
+function patchPropositionExtensions(ext: unknown, ctx: PeacockHookContext): void {
   if (!isRecord(ext)) return;
   const existing = isRecord(ext.adsDisabled) ? ext.adsDisabled : {};
   const previousBrowser =
@@ -36,8 +22,8 @@ function patchPropositionExtensions(ext: unknown, ctx: HookContext): void {
     const config = ctx.getConfig();
     const item = isRecord(sessionItem) ? sessionItem : undefined;
     const kind = playoutKindFromSessionType(item?.type);
-    if (kind && shouldBlockPeacockKind(config, kind)) {
-      ctx.onBlocked({ source: kind, quality: 'HD' });
+    if (kind && config[kind]) {
+      ctx.onBlocked({ source: kind });
       return true;
     }
     return previousBrowser ? previousBrowser(sessionItem) : false;
@@ -50,15 +36,23 @@ function patchPropositionExtensions(ext: unknown, ctx: HookContext): void {
   };
 }
 
-function disableSessionAdInsertion(sessionItem: unknown, ctx: HookContext): void {
+function disableSessionAdInsertion(
+  sessionItem: unknown,
+  ctx: PeacockHookContext,
+  active = false,
+): void {
   if (!isRecord(sessionItem)) return;
   const kind = playoutKindFromSessionType(sessionItem.type);
-  if (!kind || !shouldBlockPeacockKind(ctx.getConfig(), kind)) return;
+  if (active) {
+    if (kind) ctx.session = { href: globalThis.location?.href ?? '', kind };
+    else delete ctx.session;
+  }
+  if (!kind || !ctx.getConfig()[kind]) return;
   const current = isRecord(sessionItem.adInsertion) ? sessionItem.adInsertion : {};
   sessionItem.adInsertion = { ...current, disabled: true };
 }
 
-function patchInitOptions(options: unknown, ctx: HookContext): void {
+function patchInitOptions(options: unknown, ctx: PeacockHookContext): void {
   const config = ctx.getConfig();
   // Only disable the global adInsertion addon at init time when both VOD and Live are blocked;
   // per-session adsDisabled.Browser handles selective VOD-only or Live-only blocking dynamically.
@@ -94,12 +88,11 @@ function wrapMethod(
   }
 }
 
-export function patchPeacockCvsdk(cvsdk: unknown, ctx: HookContext): void {
+export function patchPeacockCvsdk(cvsdk: unknown, ctx: PeacockHookContext): void {
   if (!isRecord(cvsdk)) return;
-  const sdk = (cvsdk as CvsdkLike).CoreVideoSdk;
+  const sdk = cvsdk.CoreVideoSdk;
   if (!isRecord(sdk)) return;
 
-  // Patch propositionExtensions if already registered, and wrap future registrations.
   patchPropositionExtensions(sdk.propositionExtensions, ctx);
   const proto = Object.getPrototypeOf(sdk) as AnyRecord | null;
   if (proto && isRecord(proto)) {
@@ -137,7 +130,7 @@ export function patchPeacockCvsdk(cvsdk: unknown, ctx: HookContext): void {
     if (isRecord(controller)) {
       for (const method of ['load', 'play', 'initialise']) {
         wrapMethod(controller, method, (origMethod, ctrlThis, ctrlArgs) => {
-          disableSessionAdInsertion(ctrlArgs[0], ctx);
+          disableSessionAdInsertion(ctrlArgs[0], ctx, true);
           return origMethod.apply(ctrlThis, ctrlArgs);
         });
       }
@@ -146,7 +139,7 @@ export function patchPeacockCvsdk(cvsdk: unknown, ctx: HookContext): void {
   });
 }
 
-export function installPeacockCvsdkHook(ctx: HookContext): void {
+export function installPeacockCvsdkHook(ctx: PeacockHookContext): void {
   const win = window as unknown as AnyRecord;
 
   if (win.CVSDK) {

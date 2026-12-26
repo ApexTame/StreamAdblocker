@@ -4,10 +4,12 @@ import { api } from '../shared/api.ts';
 import { setBounded } from '../shared/bounded.ts';
 import { parsePausedUntil } from '../shared/pause.ts';
 import type { PlatformId } from '../shared/platforms.ts';
+import { isRecord } from '../shared/record.ts';
 import {
   parseSettings,
   readPlatformTotals,
   readSettings,
+  sanitizeCount,
   settingsKey,
   writePlatformTotals,
   type PlatformTotals,
@@ -16,13 +18,14 @@ import {
 import { readAdCounts, type ProtectionState, type TabStatus } from '../shared/types.ts';
 import { channelFromUrl, platformFromUrl } from '../platforms/urls.ts';
 import { isYouTubeCreatorId } from '../platforms/YouTube/channel.ts';
-import { clearTabBadge, updateTabBadge } from './badge.ts';
-import { PLATFORM_HANDLERS, PLATFORM_REGISTRY, type PlatformHandler } from './registry.ts';
-import { setTabRequestsAllowed } from './tabRules.ts';
-
-function isSitePaused(settings: Settings, platform: PlatformId): boolean {
-  return parsePausedUntil(settings.pausedUntil[platform]) > 0;
-}
+import { updateTabBadge } from './badge.ts';
+import {
+  PLATFORM_HANDLERS,
+  PLATFORM_REGISTRY,
+  platformScripts,
+  type PlatformHandler,
+} from './registry.ts';
+import { applyRequestPauses, RESUME_ALARM, setChannelRequestsAllowed } from './tabRules.ts';
 
 function resolveProtectionState(
   platform: PlatformId,
@@ -36,7 +39,7 @@ function resolveProtectionState(
   if (!handler.isActive(settings, includeDisplay)) return 'off';
   if (subscribed && platform === 'twitch') return 'subscribed';
   if (handler.isWhitelisted(settings, channel)) return 'whitelisted';
-  if (isSitePaused(settings, platform)) return 'paused';
+  if (parsePausedUntil(settings.pausedUntil[platform])) return 'paused';
   return blocking ? 'blocking' : 'ready';
 }
 
@@ -50,28 +53,19 @@ function allowListKey(
   return isYouTubeCreatorId(creatorId) ? creatorId : undefined;
 }
 
-function sanitizeCount(raw: unknown): number {
-  return typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, Math.floor(raw)) : 0;
-}
-
-interface BrowserPlan {
-  scripts: { enabled: boolean; definition: chrome.scripting.RegisteredContentScript }[];
-  rulesets: Record<'display' | 'youtube_display', boolean>;
-}
-
-/** What the browser has to run on its own for these settings. */
-function planFor(settings: Settings): BrowserPlan {
+function planFor(settings: Settings) {
   const { platforms, youtube } = settings;
   return {
-    scripts: PLATFORM_HANDLERS.flatMap((handler) => handler.scripts(settings)),
+    scripts: PLATFORM_HANDLERS.flatMap((handler) => platformScripts(handler, settings)),
     rulesets: {
       display: platforms.twitch && settings.display,
       youtube_display: platforms.youtube && (youtube.video || youtube.banners),
+      youtube_video: platforms.youtube && youtube.video,
     },
   };
 }
 
-async function apply({ scripts, rulesets }: BrowserPlan) {
+async function apply({ scripts, rulesets }: ReturnType<typeof planFor>) {
   const existingIds = new Set(
     (await api.scripting.getRegisteredContentScripts()).map((script) => script.id),
   );
@@ -107,8 +101,7 @@ let cachedSettings: Settings | undefined;
 async function getSettingsCached(): Promise<Settings> {
   if (cachedSettings) return cachedSettings;
   const loaded = await readSettings();
-  cachedSettings = loaded;
-  return loaded;
+  return (cachedSettings ??= loaded);
 }
 
 let pending = Promise.resolve();
@@ -119,6 +112,7 @@ function refresh(settings?: Settings) {
       const previous = await getSettingsCached();
       if (!settings) {
         await apply(planFor(previous));
+        await applyRequestPauses(previous);
         await syncBadgesForSettings(previous, PLATFORM_HANDLERS);
         return;
       }
@@ -129,13 +123,18 @@ function refresh(settings?: Settings) {
       const plan = planFor(settings);
       const previousPlan = planFor(previous);
       const planChanged = JSON.stringify(plan) !== JSON.stringify(previousPlan);
+      const pausesChanged =
+        previous.pausedUntil.twitch !== settings.pausedUntil.twitch ||
+        previous.pausedUntil.youtube !== settings.pausedUntil.youtube;
       try {
+        if (pausesChanged) await applyRequestPauses(settings);
         if (planChanged) await apply(plan);
         cachedSettings = settings;
         await api.storage.local.set(settings);
         await syncBadgesForSettings(settings, changed);
       } catch (error) {
         cachedSettings = previous;
+        if (pausesChanged) await applyRequestPauses(previous);
         if (planChanged) await apply(previousPlan);
         throw error;
       }
@@ -150,7 +149,7 @@ let storedTotals: Promise<PlatformTotals> | undefined;
 let totalsTimer: ReturnType<typeof setTimeout> | undefined;
 
 function addTotalBlocked(platform: PlatformId, delta: number) {
-  if (!Number.isInteger(delta) || delta <= 0) return;
+  if (delta === 0) return;
   pendingDeltas.set(platform, (pendingDeltas.get(platform) ?? 0) + Math.min(delta, 50));
   totalsTimer ??= setTimeout(() => {
     totalsTimer = undefined;
@@ -176,21 +175,20 @@ async function writeTotals() {
 /** Adds the styles to a page that was opened while they were off. */
 async function insertBannerStyles(tabId: number, frameId: number, url: string) {
   const platform = platformFromUrl(url);
-  if (!platform) return;
-  const files = PLATFORM_REGISTRY[platform]
-    .scripts(await getSettingsCached())
-    .flatMap(({ enabled, definition }) => (enabled && definition.css) || []);
-  if (files.length === 0) return;
-  await api.scripting
-    .insertCSS({ target: { tabId, frameIds: [frameId] }, files })
-    .catch(() => undefined);
+  if (!platform) return false;
+  const files = platformScripts(PLATFORM_REGISTRY[platform], await getSettingsCached()).flatMap(
+    ({ enabled, definition }) => (enabled && definition.css) || [],
+  );
+  if (files.length === 0) return false;
+  await api.scripting.insertCSS({ target: { tabId, frameIds: [frameId] }, files });
+  return true;
 }
 
 async function syncBadgesForSettings(settings: Settings, handlers: readonly PlatformHandler[]) {
   try {
     const groups = await Promise.all(
       handlers.map(
-        async (handler) => [handler, await api.tabs.query({ url: handler.urlPattern })] as const,
+        async (handler) => [handler, await api.tabs.query({ url: handler.matches })] as const,
       ),
     );
 
@@ -201,7 +199,7 @@ async function syncBadgesForSettings(settings: Settings, handlers: readonly Plat
         const channel = channelFromUrl(handler.id, tab.url ?? '');
         if (!active || handler.isWhitelisted(settings, channel)) {
           bumpBadgeGen(tab.id);
-          await clearTabBadge(tab.id);
+          await updateTabBadge(tab.id, 0);
         } else {
           // Frozen tabs may never answer, so saving settings must not wait for them.
           void restoreTabBadge(tab.id, handler, settings, channel);
@@ -280,15 +278,15 @@ function bumpBadgeGen(tabId: number): number {
   return lastBadgeGen;
 }
 
-async function readTabCounters(tabId: number, channel: string | undefined) {
+async function readTabCounters(tabId: number, channel: string | undefined, gen: number) {
   const info = await api.tabs
     .sendMessage(tabId, { type: 'counters' }, { frameId: 0 })
     .catch(() => undefined);
   if (!info || info.channel !== channel) {
-    lastTabCounts.delete(tabId);
+    if (tabBadgeGen.get(tabId) === gen) lastTabCounts.delete(tabId);
     return undefined;
   }
-  rememberTabCount(tabId, channel, info);
+  if (tabBadgeGen.get(tabId) === gen) rememberTabCount(tabId, channel, info);
   return info;
 }
 
@@ -301,7 +299,7 @@ async function restoreTabBadge(
   const gen = bumpBadgeGen(tabId);
   const showLastCount = async (subscribed: boolean) => {
     const last = lastTabCounts.get(tabId);
-    if (!last || last.channel !== channel) return clearTabBadge(tabId);
+    if (!last || last.channel !== channel) return updateTabBadge(tabId, 0);
     const key = allowListKey(handler.id, channel, last.creatorId);
     const state = resolveProtectionState(handler.id, settings, key, false, false, subscribed);
     return updateTabBadge(tabId, last.blocked, state);
@@ -309,7 +307,7 @@ async function restoreTabBadge(
 
   // A busy tab can take seconds to answer, so show its last known count until it does.
   if (lastTabCounts.has(tabId)) await showLastCount(false);
-  const current = await readTabCounters(tabId, channel);
+  const current = await readTabCounters(tabId, channel, gen);
   if (tabBadgeGen.get(tabId) === gen) await showLastCount(current?.subscribed === true);
 }
 
@@ -320,7 +318,7 @@ async function tabStatus(tabId: number): Promise<TabStatus> {
   const platform = platformFromUrl(url) ?? 'twitch';
   const handler = PLATFORM_REGISTRY[platform];
   const channel = channelFromUrl(platform, url);
-  const current = await readTabCounters(tabId, channel);
+  const current = await readTabCounters(tabId, channel, gen);
 
   const state = resolveProtectionState(
     platform,
@@ -388,27 +386,48 @@ api.runtime.onStartup.addListener(() => {
   void refresh();
 });
 
+api.alarms.onAlarm.addListener(({ name }) => {
+  if (name !== RESUME_ALARM) return;
+  pending = pending.catch(() => {}).then(async () => applyRequestPauses(await getSettingsCached()));
+});
+
 // Browsers keep a tab's badge until it loads a new page, and content scripts report in-page
 // navigation. Tab listeners would only wake this worker for every tab on every site.
 api.runtime.onMessage.addListener((message, sender, reply) => {
-  if (sender.id !== api.runtime.id || !message || typeof message !== 'object') return;
+  if (sender.id !== api.runtime.id || !isRecord(message)) return;
+  const tabId = sender.tab?.id;
+  const { frameId, documentId } = sender;
 
-  // Content script badge & counter updates from Twitch, Kick, or Peacock top frame.
-  if (message.type === 'badge' && sender.tab?.id !== undefined && sender.frameId === 0) {
+  if (message.type === 'channelRequests' && tabId !== undefined) {
+    const site = platformFromUrl(sender.url ?? '');
+    if ((site !== 'youtube' && site !== 'twitch') || typeof message.allowed !== 'boolean') return;
+    const leaving = message.leaving === true;
+    // A top-level player owns its site's exception when the same site also loads subframes.
+    if (!leaving && frameId !== 0 && platformFromUrl(sender.tab?.url ?? '') === site) {
+      reply(true);
+      return;
+    }
+    const owner = { tabId, frameId: frameId ?? 0, documentId };
+    setChannelRequestsAllowed(site, owner, message.allowed, leaving).then(
+      () => reply(true),
+      () => reply(false),
+    );
+    return true;
+  }
+
+  if (message.type === 'badge' && tabId !== undefined && frameId === 0) {
     const blocked = sanitizeCount(message.blocked);
     const delta = sanitizeCount(message.delta);
     const blocking = message.state === 'blocking';
     const subscribed = message.subscribed === true || message.state === 'subscribed';
-    const tabId = sender.tab.id;
-    const url = sender.tab.url ?? sender.url ?? '';
-    const platform = platformFromUrl(url) ?? 'twitch';
+    const url = sender.tab?.url ?? sender.url ?? '';
+    const platform = platformFromUrl(url);
+    if (!platform) return;
     const channel = channelFromUrl(platform, url);
     const gen = bumpBadgeGen(tabId);
     rememberTabCount(tabId, channel, message);
     if (!subscribed) addTotalBlocked(platform, delta);
     void getSettingsCached().then((settings) => {
-      const allowed = isSitePaused(settings, platform) || message.allowRequests === true;
-      void setTabRequestsAllowed(tabId, allowed).catch(() => {});
       if (tabBadgeGen.get(tabId) !== gen) return;
       const effectiveState = resolveProtectionState(
         platform,
@@ -423,14 +442,18 @@ api.runtime.onMessage.addListener((message, sender, reply) => {
     return;
   }
 
-  if (message.type === 'styles' && sender.tab?.id !== undefined) {
-    void insertBannerStyles(sender.tab.id, sender.frameId ?? 0, sender.url ?? '');
-    return;
+  if (message.type === 'styles' && tabId !== undefined) {
+    insertBannerStyles(tabId, frameId ?? 0, sender.url ?? '').then(reply, () => reply(false));
+    return true;
   }
 
   if (sender.url !== api.runtime.getURL('index.html')) return;
 
-  if (message.type === 'status' && Number.isInteger(message.tabId)) {
+  if (
+    message.type === 'status' &&
+    typeof message.tabId === 'number' &&
+    Number.isInteger(message.tabId)
+  ) {
     tabStatus(message.tabId).then(reply, () => reply(null));
     return true;
   }

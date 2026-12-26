@@ -1,15 +1,9 @@
-import { isTrustedAvatarUrl } from '../../platforms/Twitch/channel.ts';
+import { isChannelName, isTrustedAvatarUrl } from '../../platforms/Twitch/channel.ts';
+import type { ChannelProfile } from '../../shared/channelProfiles.ts';
 import { postGql } from './gql.ts';
 
-export interface TwitchChannelProfile {
-  avatar?: string;
-  displayName?: string;
-}
-
-export interface GqlChannelInfo {
+export interface GqlChannelInfo extends ChannelProfile {
   channel: string;
-  avatar?: string;
-  displayName?: string;
   subscribed?: boolean;
 }
 
@@ -22,15 +16,13 @@ interface ChannelProfileLookupResponse {
   };
 }
 
-const CHANNEL_LOGIN = /^\w{1,25}$/;
-
 export async function fetchTwitchChannelProfile(
   request: typeof fetch,
   channel: string,
   signal?: AbortSignal,
-): Promise<TwitchChannelProfile | undefined> {
+): Promise<ChannelProfile | undefined> {
   const login = channel.trim().toLowerCase();
-  if (!CHANNEL_LOGIN.test(login)) return undefined;
+  if (!isChannelName(login)) return undefined;
 
   const query = `query { user(login: ${JSON.stringify(login)}) { displayName profileImageURL(width: 70) } }`;
   const answer = (await postGql(request, { query }, {}, { anonymous: true, signal })) as
@@ -78,7 +70,7 @@ function inspectTokenPayload(raw: unknown, out: Map<string, GqlChannelInfo>): vo
   }
   if (!parsed || typeof parsed !== 'object') return;
   const token = parsed as { channel?: unknown; hide_ads?: unknown };
-  if (typeof token.channel !== 'string' || !CHANNEL_LOGIN.test(token.channel)) return;
+  if (!isChannelName(token.channel)) return;
   // Only treat hide_ads: true as positive subscription proof; embed/PbP/anonymous tokens carry hide_ads: false.
   if (token.hide_ads === true) {
     mergeChannelInfo(out, token.channel.toLowerCase(), { subscribed: true });
@@ -99,7 +91,7 @@ function walkGqlNode(node: unknown, out: Map<string, GqlChannelInfo>, depth: num
     inspectTokenPayload(pat.value, out);
   }
 
-  if (typeof record.login === 'string' && CHANNEL_LOGIN.test(record.login)) {
+  if (isChannelName(record.login)) {
     const channel = record.login.toLowerCase();
     const patch: Partial<Omit<GqlChannelInfo, 'channel'>> = {};
 

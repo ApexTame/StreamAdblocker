@@ -1,24 +1,27 @@
+import { getKickRoute } from '../../platforms/Kick/channel.ts';
 import { channelFromUrl, platformFromUrl } from '../../platforms/urls.ts';
 import { api } from '../../shared/api.ts';
 import { PLATFORMS, type PlatformId } from '../../shared/platforms.ts';
 import type { Settings } from '../../shared/settings.ts';
-import { platformOptions, type PlatformOption } from './options.ts';
+import {
+  allowList,
+  allowListKey,
+  isChannelAllowed,
+  platformOptions,
+  type PlatformOption,
+} from './options.ts';
 import { readPause } from './pause.ts';
-import { isBlockingHere, type PowerTab } from './power.ts';
 
-/** Whose pages have to be loaded again before a change applies to them. */
-export type ReloadTarget = PlatformId | 'all';
-
-interface OpenPage {
-  id: number;
-  channel: string | undefined;
+export interface ReloadTarget {
+  platform: PlatformId | 'all';
+  pages: Map<number, string>;
 }
 
 const ANSWER_MS = 500;
 
-function activeFilters(settings: Settings, id: PlatformId, tab?: PowerTab): PlatformOption[] {
-  const on = tab?.platform === id ? isBlockingHere(settings, tab) : settings.platforms[id];
-  if (!on || readPause(settings, id) > 0) return [];
+function activeFilters(settings: Settings, id: PlatformId, key?: string): PlatformOption[] {
+  if (!settings.platforms[id] || readPause(settings, id) || isChannelAllowed(settings, id, key))
+    return [];
   return platformOptions(settings, id).filter(({ checked, notice }) => checked && !notice);
 }
 
@@ -27,59 +30,86 @@ export function addedFilters(
   opened: Settings,
   settings: Settings,
   id: PlatformId,
-  tab?: PowerTab,
+  key?: string,
 ): PlatformOption[] {
-  const before = new Set(activeFilters(opened, id, tab).map((option) => option.id));
-  return activeFilters(settings, id, tab).filter((option) => !before.has(option.id));
+  const before = new Set(activeFilters(opened, id, key).map((option) => option.id));
+  return activeFilters(settings, id, key).filter((option) => !before.has(option.id));
 }
 
-/** Pages opened while a site was off, or before the extension was installed, lack its scripts. */
 async function lacksScripts(tabId: number, needsHooks: boolean): Promise<boolean> {
-  const answer: Promise<boolean> = api.tabs
-    .sendMessage(tabId, { type: 'hooked' }, { frameId: 0 })
-    .then(
-      (hooked) => needsHooks && hooked !== true,
-      () => true,
-    );
+  const answer = api.tabs.sendMessage(tabId, { type: 'hooked' }, { frameId: 0 }).then(
+    (hooked) => needsHooks && hooked !== true,
+    () => true,
+  );
   // A tab too busy to answer has a script that will.
-  const busy = new Promise<boolean>((resolve) => setTimeout(resolve, ANSWER_MS, false));
-  return Promise.race([answer, busy]);
+  let timer: ReturnType<typeof setTimeout>;
+  const busy = new Promise<boolean>((resolve) => {
+    timer = setTimeout(resolve, ANSWER_MS, false);
+  });
+  return Promise.race([answer, busy]).finally(() => clearTimeout(timer));
 }
 
-async function needsReload(filters: PlatformOption[], pages: OpenPage[]): Promise<boolean> {
-  if (filters.some(({ fromStart }) => fromStart) && pages.some(({ channel }) => channel)) {
-    return true;
-  }
-  const needsHooks = filters.some(({ stylesOnly }) => !stylesOnly);
-  const lacking = await Promise.all(pages.map(({ id }) => lacksScripts(id, needsHooks)));
-  return lacking.includes(true);
+function needsRestart(platform: PlatformId, url: string, filters: PlatformOption[]): boolean {
+  if (!filters.some(({ fromStart }) => fromStart)) return false;
+  if (platform !== 'kick') return true;
+  const { pathname, search, hostname } = new URL(url);
+  const { kind } = getKickRoute(pathname, search, hostname);
+  if (kind === 'vod') return filters.some((option) => option.kind === 'vod');
+  return (
+    (kind === 'channel' || kind === 'event') && filters.some((option) => option.kind === 'live')
+  );
 }
 
-/** Which open pages, if any, only follow the changes since the popup opened after a reload. */
+interface ReloadContext {
+  id: number | undefined;
+  url: string | undefined;
+  creatorId?: string | undefined;
+}
+
+type OpenTab = Pick<chrome.tabs.Tab, 'id' | 'url' | 'discarded'>;
+
 export async function findReloadTarget(
   opened: Settings,
   settings: Settings,
-  tab?: PowerTab & { id: number },
+  active: ReloadContext,
+  query = (): Promise<OpenTab[]> => api.tabs.query({}),
+  probe = lacksScripts,
 ): Promise<ReloadTarget | undefined> {
-  const added = PLATFORMS.map(({ id }) => ({
-    id,
-    filters: addedFilters(opened, settings, id, tab),
-  })).filter(({ filters }) => filters.length > 0);
-  if (added.length === 0) return undefined;
+  const sitesToCheck = PLATFORMS.filter(({ id }) => {
+    if (addedFilters(opened, settings, id).length) return true;
+    const before = allowList(opened, id);
+    const after = allowList(settings, id);
+    if (!before?.length || before === after) return false;
+    const allowed = new Set(after);
+    return before.some((key) => !allowed.has(key));
+  });
+  if (!sitesToCheck.length) return;
 
-  const openTabs = await api.tabs.query({});
-  const targets: PlatformId[] = [];
-  for (const { id, filters } of added) {
-    const pages =
-      tab?.platform === id
-        ? [tab]
-        : openTabs.flatMap(({ id: tabId, url = '', discarded }) =>
-            tabId !== undefined && !discarded && platformFromUrl(url) === id
-              ? [{ id: tabId, channel: channelFromUrl(id, url) }]
-              : [],
-          );
-    if (await needsReload(filters, pages)) targets.push(id);
-  }
-  if (tab && targets.includes(tab.platform)) return tab.platform;
-  return targets.length > 1 ? 'all' : targets[0];
+  const pages = await query();
+  const targets = await Promise.all(
+    pages.map(async ({ id, url, discarded }) => {
+      if (id === undefined || discarded || !url) return;
+      const platform = platformFromUrl(url);
+      if (!platform || !sitesToCheck.some((site) => site.id === platform)) return;
+      const current = id === active.id && url === active.url;
+      const channel = channelFromUrl(platform, url);
+      const key = allowListKey(platform, channel, current ? active.creatorId : undefined);
+      const filters = addedFilters(opened, settings, platform, key);
+      if (!filters.length) return;
+      if (!channel || !needsRestart(platform, url, filters)) {
+        const needsHooks = filters.some(({ stylesOnly }) => !stylesOnly);
+        if (!(await probe(id, needsHooks))) return;
+      }
+      return { platform, id, url, current };
+    }),
+  );
+  const affected = targets.filter((tab) => tab !== undefined);
+  const [first] = affected;
+  if (!first) return;
+  const current = affected.find((tab) => tab.current);
+  const multiple = affected.some((tab) => tab.platform !== first.platform);
+  return {
+    platform: current?.platform ?? (multiple ? 'all' : first.platform),
+    pages: new Map(affected.map(({ id, url }) => [id, url])),
+  };
 }

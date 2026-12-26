@@ -28,8 +28,6 @@ export const KICK_WORKER_PROTOCOL = '__ta_kick_worker__';
 export interface KickWorkerSettings {
   blockLiveAds: boolean;
   blockVodAds: boolean;
-  liveChannel: string;
-  whitelist: string[];
   channel: string;
 }
 
@@ -59,12 +57,6 @@ export function resolveKickPolicy(preferences: KickPreferences, channel: string)
 
 export function hasKickBlockingEnabled(policy: KickPolicy): boolean {
   return policy.live || policy.vod || policy.endStream || policy.banners;
-}
-
-export function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
 }
 
 export function replaceResponseBody(

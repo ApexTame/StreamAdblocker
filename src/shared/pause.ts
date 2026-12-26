@@ -4,7 +4,7 @@ export const UNTIL_RESUMED = Number.MAX_SAFE_INTEGER;
 /** Longer ends come from a changed clock or broken storage. */
 const MAX_PAUSE_MS = 60 * 60_000;
 
-/** Marks a page on which the styles that hide banners must not apply. */
+// Both sites leave banners visible during a pause or when banner filtering is off.
 const PAUSED_ATTR = 'data-ta-paused';
 const HINT_KEY = 'ta_paused_until';
 

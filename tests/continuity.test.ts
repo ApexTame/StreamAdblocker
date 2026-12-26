@@ -12,15 +12,20 @@ import type { Activity } from '../src/shared/types.ts';
 const cdn = 'https://test.playlist.ttvnw.net/';
 const variant = { url: cdn + 'source.m3u8', height: 1080, fps: 60, codec: 'avc', group: 'source' };
 const windowAt = (n: number, live: number, ad = false) =>
-  '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:' +
-  n +
-  '\n#EXT-X-TWITCH-LIVE-SEQUENCE:' +
-  live +
-  '\n#EXTINF:2,' +
-  (ad ? 'Amazon|2' : 'live') +
-  '\n' +
-  cdn +
-  'program.ts';
+  [
+    '#EXTM3U',
+    `#EXT-X-MEDIA-SEQUENCE:${n}`,
+    `#EXT-X-TWITCH-LIVE-SEQUENCE:${live}`,
+    ad ? '#EXTINF:2,Amazon|2' : '#EXTINF:2,live',
+    cdn + (ad ? 'commercial.ts' : 'program.ts'),
+  ].join('\n');
+
+const ranges = (...pairs: [number, number][]): TimeRanges => ({
+  length: pairs.length,
+  start: (i) => pairs[i]![0],
+  end: (i) => pairs[i]![1],
+});
+const smallGap = ranges([0, 10], [11.5, 20]);
 
 function setup() {
   const state = {
@@ -43,6 +48,7 @@ function setup() {
       return undefined;
     },
   };
+  let nextPoll = 0;
   const poll = recovery({
     request: async () => new Response(await state.read()),
     channel: 'demo',
@@ -52,9 +58,11 @@ function setup() {
     onActivity: (event) => events.push(event),
   });
   return {
+    pool,
     state,
     events,
-    poll: (body: string, signal?: AbortSignal) => poll(body, cdn + 'native.m3u8', signal),
+    poll: (body: string, signal?: AbortSignal) =>
+      poll(++nextPoll, body, cdn + 'native.m3u8', signal),
   };
 }
 
@@ -84,8 +92,9 @@ test('late results cannot revive the badge after clean playback resumes', async 
     await poll(windowAt(13, 501));
     return windowAt(1, 500);
   };
-  await poll(windowAt(12, 500, true));
+  assert.equal(await poll(windowAt(12, 500, true)), windowAt(13, 501));
   assert.deepEqual(events, []);
+  assert.deepEqual(state.blanks, []);
   assert.equal(await poll(windowAt(301, 502)), windowAt(301, 502));
 });
 
@@ -98,6 +107,122 @@ test('cancelling a poll throws AbortError without emitting stale activity', asyn
   };
   await assert.rejects(poll(windowAt(12, 500, true), controller.signal), { name: 'AbortError' });
   assert.deepEqual(events, []);
+  assert.deepEqual(state.blanks, []);
+});
+
+test('a late dirty active poll cannot invalidate a newer healthy rendition', async (t) => {
+  const { pool, state, poll, events } = setup();
+  const invalidate = t.mock.method(pool, 'invalidateCandidate');
+  await poll(windowAt(12, 500, true));
+  state.read = async () => {
+    state.read = async () => windowAt(3, 502);
+    await poll(windowAt(14, 502, true));
+    return windowAt(2, 501, true);
+  };
+  assert.equal(await poll(windowAt(13, 501, true)), windowAt(14, 502));
+  assert.equal(invalidate.mock.callCount(), 0);
+  assert.equal(state.lookups, 1);
+  assert.deepEqual(state.blanks, []);
+  assert.deepEqual(
+    events.map((event) => event.source),
+    ['backup', 'backup'],
+  );
+});
+
+test('overlapping pre-roll polls share the newest result and cancel obsolete lookup work', async () => {
+  const { pool, state, poll, events } = setup();
+  let superseded: AbortSignal | null | undefined;
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  pool.fetchCleanBackup = async (_, signal) => {
+    if (!superseded) {
+      superseded = signal;
+      return;
+    }
+    await pending;
+    return { candidateId: 'fresh', variant, body: windowAt(1, 501) };
+  };
+  const older = poll(windowAt(12, 500, true));
+  const newer = poll(windowAt(13, 501, true));
+  assert.equal(superseded?.aborted, true);
+  release();
+  assert.equal(await older, windowAt(13, 501));
+  assert.equal(await newer, windowAt(13, 501));
+  assert.deepEqual(state.blanks, []);
+  assert.equal(events.length, 1);
+});
+
+test('an advancing archive probes fresh HD then live fallback without waiting for either', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 20_000 });
+  const { pool, poll, events } = setup();
+  const tiers: string[] = [];
+  let release!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  pool.fetchCleanBackup = async (_, __, options) => {
+    if (!options?.forceFresh) return;
+    tiers.push(options.tier!);
+    if (options.tier === 'hd') return;
+    await waiting;
+    return { candidateId: 'bridge', variant: { ...variant, height: 480 }, body: windowAt(1, 506) };
+  };
+  let dvr = '#EXTM3U\n#EXTINF:10,\n0.ts';
+  pool.fetchArchivePlaylist = async () => ({ url: cdn + 'index-dvr.m3u8', body: dvr });
+  await poll(windowAt(12, 500, true));
+  t.mock.timers.tick(10_000);
+  dvr += '\n#EXTINF:10,\n1.ts';
+  const advanced = await poll(windowAt(17, 505, true));
+  assert.ok(advanced.includes(cdn + '1.ts'));
+  assert.equal(events.at(-1)?.source, 'archive');
+  assert.deepEqual(tiers, ['hd', 'fallback']);
+  release();
+  await waiting;
+  assert.equal(await poll(windowAt(18, 506, true)), windowAt(18, 506));
+  assert.equal(events.at(-1)?.quality, '480p');
+});
+
+test('invalid segment and archive map hosts fall through to registered blanks', async () => {
+  const { pool, state, events, poll } = setup();
+  state.read = async () => windowAt(1, 500).replace(cdn, 'https://example.org/');
+  pool.fetchArchivePlaylist = async () => ({
+    url: cdn + 'index-dvr.m3u8',
+    body: '#EXTM3U\n#EXT-X-MAP:URI="https://example.org/init.mp4"\n#EXTINF:10,\n0.mp4',
+  });
+  await poll(windowAt(12, 500, true));
+  assert.equal(state.lookups, 2);
+  assert.deepEqual(state.blanks, [cdn + 'commercial.ts']);
+  assert.equal(events.at(-1)?.source, 'blank');
+});
+
+test('a blank with a lower sequence cannot revive the same stalled DVR window', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 20_000 });
+  const { pool, poll, events } = setup();
+  const attempts: string[] = [];
+  pool.fetchCleanBackup = async (_, __, options) => {
+    attempts.push(options!.tier!);
+    return undefined;
+  };
+  let dvr = '#EXTM3U\n#EXTINF:10,\n0.ts';
+  pool.fetchArchivePlaylist = async () => {
+    attempts.push('archive');
+    return { url: cdn + 'index-dvr.m3u8', body: dvr };
+  };
+  const ad = windowAt(0, 500, true);
+  await poll(ad);
+  t.mock.timers.tick(30_000);
+  await poll(ad);
+  attempts.length = 0;
+  await poll(ad);
+  assert.deepEqual(attempts, ['hd', 'fallback', 'archive']);
+  dvr += '\n#EXTINF:10,\n1.ts';
+  await poll(ad);
+  assert.deepEqual(
+    events.map((event) => event.source),
+    ['archive', 'blank', 'blank', 'archive'],
+  );
 });
 
 test('the gap jumper sleeps until a video plays and still crosses a stall', (t) => {
@@ -110,18 +235,28 @@ test('the gap jumper sleeps until a video plays and still crosses a stall', (t) 
     readyState: 4,
     duration: Infinity,
     currentTime: 10.1,
-    buffered: { length: 2, start: (i: number) => [0, 11.5][i]!, end: (i: number) => [10, 20][i]! },
+    buffered: smallGap,
+    clientWidth: 1920,
+    clientHeight: 1080,
   };
+  const preview = { ...video, clientWidth: 320, clientHeight: 180 };
   let scans = 0;
   const globals = {
     window: globalThis,
     document: {
       querySelectorAll: () => {
         scans += 1;
-        return [video];
+        return [preview, video];
       },
-      addEventListener: (type: string, listener: () => void) => listeners.set(type, listener),
-      removeEventListener: (type: string) => listeners.delete(type),
+      addEventListener(type: string, listener: () => void, capture: boolean) {
+        assert.equal(capture, true);
+        listeners.set(type, listener);
+      },
+      removeEventListener(type: string, listener: () => void, capture: boolean) {
+        assert.equal(capture, true);
+        assert.equal(listeners.get(type), listener);
+        listeners.delete(type);
+      },
     },
   };
   Object.assign(globalThis, globals);
@@ -129,7 +264,17 @@ test('the gap jumper sleeps until a video plays and still crosses a stall', (t) 
     for (const name of Object.keys(globals)) Reflect.deleteProperty(globalThis, name);
   });
 
-  const dispose = startGapJumper();
+  let bypass = false;
+  let catchUp = false;
+  const onCatchUp = t.mock.fn(() => {
+    catchUp = false;
+  });
+  const dispose = startGapJumper({
+    isBypassed: () => bypass,
+    shouldCatchUp: () => catchUp,
+    onCatchUp,
+  });
+  assert.deepEqual([...listeners.keys()].sort(), ['play', 'playing', 'timeupdate', 'waiting']);
   t.mock.timers.tick(5_000);
   assert.equal(scans, 0);
 
@@ -149,154 +294,94 @@ test('the gap jumper sleeps until a video plays and still crosses a stall', (t) 
   t.mock.timers.tick(500);
   assert.equal(scans, idleScans + 1);
 
+  bypass = true;
+  video.currentTime = 10.1;
+  t.mock.timers.tick(2_000);
+  assert.equal(video.currentTime, 10.1);
+  preview.paused = false;
+  preview.buffered = video.buffered = ranges([0, 40]);
+  catchUp = true;
+  listeners.get('playing')?.();
+  t.mock.timers.tick(500);
+  assert.equal(video.currentTime, 10.1);
+  assert.equal(onCatchUp.mock.callCount(), 0);
+  bypass = false;
+  listeners.get('waiting')?.();
+  t.mock.timers.tick(1_000);
+  assert.equal(video.currentTime, 36);
+  assert.equal(preview.currentTime, 10.1);
+  assert.equal(onCatchUp.mock.callCount(), 1);
+
+  const finalScans = scans;
   dispose();
   t.mock.timers.tick(5_000);
-  assert.equal(scans, idleScans + 1);
+  assert.equal(scans, finalScans);
   assert.equal(listeners.size, 0);
 });
 
 test('findGapTarget jumps over small buffer holes and leaves normal playback alone', () => {
-  const ranges = (pairs: [number, number][]): TimeRanges => ({
-    length: pairs.length,
-    start: (i) => pairs[i]![0],
-    end: (i) => pairs[i]![1],
-  });
-  assert.equal(
-    findGapTarget(
-      ranges([
-        [0, 10],
-        [11.5, 20],
-      ]),
-      5,
-    ),
-    undefined,
-  );
-  assert.equal(
-    findGapTarget(
-      ranges([
-        [0, 10],
-        [11.5, 20],
-      ]),
-      10.1,
-    ),
-    11.55,
-  );
-  assert.equal(
-    findGapTarget(
-      ranges([
-        [0, 10],
-        [60, 70],
-      ]),
-      10.1,
-    ),
-    undefined,
-  );
+  assert.equal(findGapTarget(smallGap, 5), undefined);
+  assert.equal(findGapTarget(smallGap, 10.1), 11.55);
+  assert.equal(findGapTarget(ranges([0, 10], [60, 70]), 10.1), undefined);
 });
 
 test('accepts a clean backup up to 2 segments behind native CDN edge instead of blanking', async () => {
   const { state, poll, events } = setup();
-  // Native live ends at seq 502.
   assert.equal(await poll(windowAt(14, 502)), windowAt(14, 502));
-  // Ad starts on native at seq 503 while clean HD backup edge is 1 segment behind (501).
-  state.read = async () => windowAt(1, 501);
   const recovered = await poll(windowAt(15, 503, true));
-  assert.equal(recovered, windowAt(13, 501));
+  assert.equal(recovered, windowAt(12, 500));
   assert.equal(events.at(-1)?.source, 'backup');
+  assert.deepEqual(state.blanks, []);
 });
 
-test('trailingLiveOnly aligns to EXT-X-TWITCH-LIVE-SEQUENCE after trimming leading ads instead of jumping forward and dropping backward', async () => {
+test('rejects a backup three segments behind the delivered edge', async () => {
+  const { state, poll, events } = setup();
+  await poll(windowAt(14, 502));
+  state.read = async () => windowAt(1, 499);
+  await poll(windowAt(15, 503, true));
+  assert.equal(events.at(-1)?.source, 'blank');
+  assert.deepEqual(state.blanks, [cdn + 'commercial.ts']);
+});
+
+test('trimming leading ads preserves the live sequence as they leave the native window', async () => {
   const { state, poll } = setup();
-  // Backup serves live seq 7568..7570 while native starts with a pre-roll at mseq=0 (no live seq).
-  state.read = async () =>
+  const preroll = [
+    '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad"',
+    '#EXTINF:2,Amazon|ad',
+    `${cdn}ad0.ts`,
+    '#EXTINF:2,Amazon|ad',
+    `${cdn}ad1.ts`,
+  ];
+  const liveWindow = (media: number, live: number, segments: number[], ads: string[] = []) =>
     [
       '#EXTM3U',
-      '#EXT-X-MEDIA-SEQUENCE:7568',
-      '#EXT-X-TWITCH-LIVE-SEQUENCE:7568',
-      '#EXTINF:2,live',
-      `${cdn}7568.ts`,
-      '#EXTINF:2,live',
-      `${cdn}7569.ts`,
-      '#EXTINF:2,live',
-      `${cdn}7570.ts`,
+      `#EXT-X-MEDIA-SEQUENCE:${media}`,
+      `#EXT-X-TWITCH-LIVE-SEQUENCE:${live}`,
+      ...ads,
+      ...segments.flatMap((n) => ['#EXTINF:2,live', `${cdn}${n}.ts`]),
     ].join('\n');
 
-  const preroll = [
-    '#EXTM3U',
-    '#EXT-X-MEDIA-SEQUENCE:0',
-    '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad"',
-    '#EXTINF:2,Amazon|ad',
-    `${cdn}ad0.ts`,
-    '#EXTINF:2,Amazon|ad',
-    `${cdn}ad1.ts`,
-  ].join('\n');
-  const duringAd = await poll(preroll);
-  assert.match(duringAd, /#EXT-X-MEDIA-SEQUENCE:7568/);
+  const backup = liveWindow(7568, 7568, [7568, 7569, 7570]);
+  state.read = async () => backup;
+  const adOnly = ['#EXTM3U', '#EXT-X-MEDIA-SEQUENCE:0', ...preroll].join('\n');
+  assert.equal(await poll(adOnly), backup);
 
-  // Pre-roll ends: native has 2 leading ad segments + 3 trailing live segments at lseq=7569, mseq=0.
-  const trailingLive = [
-    '#EXTM3U',
-    '#EXT-X-MEDIA-SEQUENCE:0',
-    '#EXT-X-TWITCH-LIVE-SEQUENCE:7569',
-    '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad"',
-    '#EXTINF:2,Amazon|ad',
-    `${cdn}ad0.ts`,
-    '#EXTINF:2,Amazon|ad',
-    `${cdn}ad1.ts`,
-    '#EXTINF:2,live',
-    `${cdn}7569.ts`,
-    '#EXTINF:2,live',
-    `${cdn}7570.ts`,
-    '#EXTINF:2,live',
-    `${cdn}7571.ts`,
-  ].join('\n');
-  const afterTrim = await poll(trailingLive);
-  assert.match(afterTrim, /#EXT-X-MEDIA-SEQUENCE:7569/);
-  assert.ok(!afterTrim.includes('ad0.ts'));
+  const afterTrim = await poll(liveWindow(0, 7569, [7569, 7570, 7571], preroll));
+  assert.match(afterTrim, /^#EXT-X-MEDIA-SEQUENCE:7569$/m);
+  assert.doesNotMatch(afterTrim, /ad[01]\.ts/);
 
-  // Leading ads scroll off: clean native has mseq=2, lseq=7569 — sequence stays at 7569 (no backward drop!).
-  const cleanNative = [
-    '#EXTM3U',
-    '#EXT-X-MEDIA-SEQUENCE:2',
-    '#EXT-X-TWITCH-LIVE-SEQUENCE:7569',
-    '#EXTINF:2,live',
-    `${cdn}7569.ts`,
-    '#EXTINF:2,live',
-    `${cdn}7570.ts`,
-    '#EXTINF:2,live',
-    `${cdn}7571.ts`,
-    '#EXTINF:2,live',
-    `${cdn}7572.ts`,
-  ].join('\n');
-  const resumed = await poll(cleanNative);
-  assert.match(resumed, /#EXT-X-MEDIA-SEQUENCE:7569/);
+  const resumed = [7569, 7570, 7571, 7572];
+  assert.equal(await poll(liveWindow(2, 7569, resumed)), liveWindow(7569, 7569, resumed));
 });
 
 test('findLiveCatchUpTarget snaps severely drifted live playback near the live edge without disturbing normal buffers', () => {
-  const ranges = (pairs: [number, number][]): TimeRanges => ({
-    length: pairs.length,
-    start: (i) => pairs[i]![0],
-    end: (i) => pairs[i]![1],
-  });
-
   // Normal 4s-15s live buffers stay untouched so IVS never enters a seek/buffer loop.
-  assert.equal(findLiveCatchUpTarget(ranges([[0, 20]]), 16), undefined);
-  assert.equal(findLiveCatchUpTarget(ranges([[0, 30]]), 15), undefined);
+  assert.equal(findLiveCatchUpTarget(ranges([0, 20]), 16), undefined);
+  assert.equal(findLiveCatchUpTarget(ranges([0, 30]), 15), undefined);
 
-  // Severely drifted (>18s behind live edge) snaps to end - 4s.
-  assert.equal(findLiveCatchUpTarget(ranges([[0, 30]]), 7.14), 26);
+  assert.equal(findLiveCatchUpTarget(ranges([0, 30]), 7.14), 26);
 
-  // Multi-range buffer jumps to the latest range while staying inside its start bound.
-  assert.equal(
-    findLiveCatchUpTarget(
-      ranges([
-        [0, 10],
-        [29, 30],
-      ]),
-      7,
-    ),
-    29.05,
-  );
+  assert.equal(findLiveCatchUpTarget(ranges([0, 10], [29, 30]), 7), 29.05);
 
-  // Empty buffer returns undefined.
-  assert.equal(findLiveCatchUpTarget(ranges([]), 5), undefined);
+  assert.equal(findLiveCatchUpTarget(ranges(), 5), undefined);
 });

@@ -1,4 +1,5 @@
 import { isAntiAdblockPlayabilityError } from '../../../api/YouTube/prune.ts';
+import { asRecord } from '../../../shared/record.ts';
 import type { YouTubeHookContext, YouTubeRecoveryMode } from './types.ts';
 
 const SKIP_BUTTON_SELECTOR = [
@@ -10,6 +11,7 @@ const SKIP_BUTTON_SELECTOR = [
 
 const OVERLAY_CLOSE_SELECTOR = '.ytp-ad-overlay-close-button';
 const ANTI_ADBLOCK_HELP_SELECTOR = 'a[href*="support.google.com/youtube/answer/3037019"]';
+const CAPTCHA_SELECTOR = 'yt-player-captcha-view-model, [class*="captcha"]';
 const PLAYER_VISIBLE_SELECTORS = [
   '#player-container-outer',
   '#cinematics-container',
@@ -43,12 +45,14 @@ interface ShieldState {
   domChanged: boolean;
   enforcementSearchDue: boolean;
   lastEnforcementSearchAt: number;
-  savedMuted: boolean | undefined;
+  activeAd: 'class' | 'ssap' | undefined;
+  hiddenErrors: Map<HTMLElement, string>;
   handledEnforcement: boolean;
   recoveryVideoId: string;
   recoveryAttempt: number;
   stallStartedAt: number;
   lastReloadAt: number;
+  reloadWaitUntil: number;
   lastSsapCheckAt: number;
   microtaskPending: boolean;
   coalesceTimer: number | undefined;
@@ -64,13 +68,15 @@ function createShieldState(): ShieldState {
     domChanged: true,
     enforcementSearchDue: true,
     lastEnforcementSearchAt: Number.NEGATIVE_INFINITY,
-    savedMuted: undefined,
+    activeAd: undefined,
+    hiddenErrors: new Map(),
     handledEnforcement: false,
     recoveryVideoId: '',
     recoveryAttempt: 0,
     stallStartedAt: 0,
     lastReloadAt: Number.NEGATIVE_INFINITY,
-    lastSsapCheckAt: 0,
+    reloadWaitUntil: 0,
+    lastSsapCheckAt: Number.NEGATIVE_INFINITY,
     microtaskPending: false,
     coalesceTimer: undefined,
     coalesceDue: 0,
@@ -89,6 +95,8 @@ function trackPlayerElements(state: ShieldState, observer: MutationObserver): vo
   const player = document.getElementById('movie_player') as YouTubePlayerElement | null;
   if (player !== state.player) {
     state.player = player;
+    state.activeAd = undefined;
+    state.lastSsapCheckAt = Number.NEGATIVE_INFINITY;
     if (player) observer.observe(player, { attributeFilter: ['class'] });
   }
   const errorScreen = document.getElementById('error-screen');
@@ -124,16 +132,12 @@ function readProgressDuration(player: YouTubePlayerElement): number | undefined 
 }
 
 function readPlayerVideoId(playerResponse: unknown): string | undefined {
-  if (!playerResponse || typeof playerResponse !== 'object') return undefined;
-  const details = (playerResponse as { videoDetails?: { videoId?: unknown } }).videoDetails;
-  return typeof details?.videoId === 'string' && details.videoId.length > 0
-    ? details.videoId
-    : undefined;
+  const id = asRecord(asRecord(playerResponse)?.videoDetails)?.videoId;
+  return typeof id === 'string' && id.length > 0 ? id : undefined;
 }
 
 function readContentSeconds(playerResponse: unknown): number | undefined {
-  if (!playerResponse || typeof playerResponse !== 'object') return undefined;
-  const details = (playerResponse as { videoDetails?: { lengthSeconds?: unknown } }).videoDetails;
+  const details = asRecord(asRecord(playerResponse)?.videoDetails);
   const seconds = Number(details?.lengthSeconds);
   return seconds > 0 ? seconds : undefined;
 }
@@ -144,31 +148,33 @@ function readAdEnd(
   player: YouTubePlayerElement,
   video: HTMLVideoElement,
   ssapAd: boolean,
+  content: number | undefined,
 ): number | undefined {
   const adEnd =
     !ssapAd && Number.isFinite(video.duration) && video.duration > 0
       ? video.duration
       : readProgressDuration(player);
-  const content = readContentSeconds(readPlayerResponse(player));
   if (adEnd === undefined || content === undefined) return adEnd;
   const isContentEnd = ssapAd ? adEnd >= content - 1 : Math.abs(adEnd - content) <= 1;
   return isContentEnd ? undefined : adEnd;
 }
 
 function readStartSeconds(playerResponse: unknown): number {
-  if (playerResponse && typeof playerResponse === 'object') {
-    const start = (
-      playerResponse as { playerConfig?: { playbackStartConfig?: { startSeconds?: unknown } } }
-    ).playerConfig?.playbackStartConfig?.startSeconds;
-    if (typeof start === 'number' && Number.isFinite(start) && start >= 0) return start;
-  }
+  const config = asRecord(asRecord(playerResponse)?.playerConfig);
+  const start = asRecord(config?.playbackStartConfig)?.startSeconds;
+  if (typeof start === 'number' && Number.isFinite(start) && start >= 0) return start;
   const param = new URLSearchParams(location.search).get('t');
   const parsed = param ? Number.parseInt(param, 10) : 0;
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
+function hasCaptcha(response: unknown): boolean {
+  const status = asRecord(asRecord(response)?.playabilityStatus);
+  const screen = asRecord(status?.errorScreen);
+  return Boolean(asRecord(screen?.playerErrorMessageRenderer)?.playerCaptchaViewModel);
+}
+
 function isAntiAdblockErrorOverlay(errorEl: Element): boolean {
-  if (errorEl.querySelector('yt-player-captcha-view-model, [class*="captcha"]')) return false;
   if (errorEl.querySelector(ANTI_ADBLOCK_HELP_SELECTOR)) return true;
   return (errorEl.textContent ?? '').includes('Something went wrong. Please try again later.');
 }
@@ -188,10 +194,11 @@ function checkSsapAd(
   player: YouTubePlayerElement,
   video: HTMLVideoElement | null,
   state: ShieldState,
-): boolean {
-  if (!video || video.paused || video.ended) return false;
+): boolean | undefined {
+  if (!video || video.ended) return false;
+  if (video.paused) return undefined;
   const now = performance.now();
-  if (now - state.lastSsapCheckAt < SSAP_CHECK_INTERVAL_MS) return false;
+  if (now - state.lastSsapCheckAt < SSAP_CHECK_INTERVAL_MS) return undefined;
   state.lastSsapCheckAt = now;
   try {
     const debugInfo = player.getStatsForNerds?.()?.debug_info;
@@ -205,7 +212,7 @@ function isUrgentMutation(records: readonly MutationRecord[], state: ShieldState
   for (const record of records) {
     if (record.type === 'attributes') {
       if (record.target !== state.player) return true;
-      if (hasAdClass(state.player) || state.savedMuted !== undefined) return true;
+      if (hasAdClass(state.player) || state.activeAd === 'class') return true;
       continue;
     }
     const { addedNodes } = record;
@@ -221,6 +228,7 @@ function isUrgentMutation(records: readonly MutationRecord[], state: ShieldState
       }
       if (
         localName === 'yt-playability-error-supported-renderers' ||
+        localName === 'yt-player-captcha-view-model' ||
         (localName === 'div' && node.className.includes('ytp-error'))
       ) {
         return true;
@@ -254,39 +262,51 @@ function dismissEnforcement(state: ShieldState): void {
   }
   if (!state.handledEnforcement) {
     state.handledEnforcement = true;
-    const video = state.player?.querySelector<HTMLVideoElement>('video');
+    const { video } = state;
     if (video?.paused) void video.play().catch(() => undefined);
+  }
+}
+
+function hideError(state: ShieldState, error: HTMLElement): void {
+  state.hiddenErrors.set(error, error.style.display);
+  error.style.display = 'none';
+}
+
+function restoreErrors(
+  state: ShieldState,
+  keepScreen?: HTMLElement | null,
+  keepInner?: HTMLElement | null,
+): void {
+  for (const [error, display] of state.hiddenErrors) {
+    if (error === keepScreen || error === keepInner) continue;
+    if (error.style.display === 'none') error.style.display = display;
+    state.hiddenErrors.delete(error);
   }
 }
 
 // Unmasks the playing video if YouTube's abnormality handler flips ytd-watch-flexy to
 // player-unavailable / #error-screen while the <video> stream is still alive underneath.
 function unmaskHiddenPlayer(
-  player: YouTubePlayerElement,
+  inPlayerError: HTMLElement | null,
   video: HTMLVideoElement | null,
   state: ShieldState,
   ctx: YouTubeHookContext,
 ): void {
   const { flexy, errorScreen } = state;
-  const inPlayerError = player.querySelector<HTMLElement>('.ytp-error');
   const hadUnavailableAttr = Boolean(flexy?.hasAttribute('player-unavailable'));
-  if (!errorScreen && !inPlayerError && !hadUnavailableAttr) return;
+  if (!errorScreen && !inPlayerError && !hadUnavailableAttr) return restoreErrors(state);
 
-  const videoAlive = Boolean(
-    video && (video.currentTime > 0 || (!video.paused && video.readyState >= 2)),
-  );
+  const videoAlive = Boolean(video && !video.paused && !video.ended && video.readyState >= 2);
   const hideErrorScreen =
     errorScreen !== null && (videoAlive || isAntiAdblockErrorOverlay(errorScreen));
   const hideInPlayerError =
     inPlayerError !== null && (videoAlive || isAntiAdblockErrorOverlay(inPlayerError));
 
-  // Restore previously hidden error containers if the user navigates to a genuine error.
-  if (errorScreen && !hideErrorScreen && errorScreen.style.display === 'none') {
-    errorScreen.style.display = '';
-  }
-  if (inPlayerError && !hideInPlayerError && inPlayerError.style.display === 'none') {
-    inPlayerError.style.display = '';
-  }
+  restoreErrors(
+    state,
+    hideErrorScreen ? errorScreen : null,
+    hideInPlayerError ? inPlayerError : null,
+  );
 
   const errorScreenVisible = hideErrorScreen && isElementVisible(errorScreen);
   const inPlayerErrorVisible = hideInPlayerError && isElementVisible(inPlayerError);
@@ -297,8 +317,8 @@ function unmaskHiddenPlayer(
 
   if (!errorScreenVisible && !inPlayerErrorVisible && !(hadUnavailableAttr && videoAlive)) return;
 
-  if (hideErrorScreen && errorScreen) errorScreen.style.display = 'none';
-  if (hideInPlayerError && inPlayerError) inPlayerError.style.display = 'none';
+  if (errorScreenVisible) hideError(state, errorScreen);
+  if (inPlayerErrorVisible) hideError(state, inPlayerError);
   for (const selector of PLAYER_VISIBLE_SELECTORS) {
     const el = document.querySelector<HTMLElement>(selector);
     if (el) el.style.visibility = 'visible';
@@ -306,7 +326,7 @@ function unmaskHiddenPlayer(
   if (video?.paused && video.readyState >= 2) {
     void video.play().catch(() => undefined);
   }
-  ctx.onBlocked({ source: 'video', quality: 'Recovered' });
+  ctx.onBlocked({ source: 'video' });
 }
 
 export function isYouTubePremiumUser(): boolean {
@@ -345,6 +365,7 @@ function recoverUnplayableResponse(
   if (videoId !== state.recoveryVideoId) {
     state.recoveryVideoId = videoId;
     state.recoveryAttempt = 0;
+    state.reloadWaitUntil = 0;
     state.stallStartedAt = 0;
     ctx.setRecoveryMode(undefined);
   }
@@ -380,13 +401,21 @@ function recoverUnplayableResponse(
     return false;
   }
 
+  if (typeof player.loadVideoById !== 'function') {
+    // The player API can attach after the error screen. Bound polling while it initializes.
+    if (!state.reloadWaitUntil) state.reloadWaitUntil = now + RELOAD_COOLDOWN_MS;
+    ctx.setRecoveryMode(undefined);
+    return now < state.reloadWaitUntil;
+  }
+
+  state.reloadWaitUntil = 0;
   const nextMode = RECOVERY_MODES[state.recoveryAttempt++];
   state.lastReloadAt = now;
   state.stallStartedAt = 0;
   ctx.setRecoveryMode(nextMode);
   try {
-    player.loadVideoById?.(videoId, readStartSeconds(response));
-    ctx.onBlocked({ source: 'video', quality: 'Recovered' });
+    player.loadVideoById(videoId, readStartSeconds(response));
+    ctx.onBlocked({ source: 'video' });
   } catch {
     // Ignore player reload errors if the player element is transitioning.
   }
@@ -397,14 +426,10 @@ function skipActiveAd(
   player: YouTubePlayerElement,
   video: HTMLVideoElement | null,
   ssapAd: boolean,
-  state: ShieldState,
-  ctx: YouTubeHookContext,
+  response: unknown,
 ): void {
   if (video) {
-    if (state.savedMuted === undefined) state.savedMuted = video.muted;
-    if (!video.muted) video.muted = true;
-
-    const adEnd = readAdEnd(player, video, ssapAd);
+    const adEnd = readAdEnd(player, video, ssapAd, readContentSeconds(response));
     if (adEnd !== undefined && ssapAd) {
       try {
         const current = player.getProgressState?.()?.current;
@@ -418,60 +443,70 @@ function skipActiveAd(
   }
 
   player.querySelector<HTMLElement>(SKIP_BUTTON_SELECTOR)?.click();
-  ctx.onBlocked({ source: 'video', quality: ssapAd ? 'SSAP' : 'Skipped' });
-}
-
-function restoreMute(video: HTMLVideoElement | null, state: ShieldState): void {
-  if (!video || state.savedMuted === undefined) return;
-  video.muted = state.savedMuted;
-  state.savedMuted = undefined;
 }
 
 // Returns true when an ad or recovery is in progress and needs a follow-up check.
 function inspectPlayer(state: ShieldState, ctx: YouTubeHookContext): boolean {
   const config = ctx.getConfig();
-  if (config.banners && state.enforcementSearchDue) dismissEnforcement(state);
   state.domChanged = false;
-  const { player } = state;
-  state.video = null;
-  if (!player) return false;
-
-  const video = player.querySelector<HTMLVideoElement>('video.html5-main-video, video');
+  const { player, errorScreen } = state;
+  const video = player?.querySelector<HTMLVideoElement>('video.html5-main-video, video') ?? null;
+  if (video !== state.video) state.lastSsapCheckAt = Number.NEGATIVE_INFINITY;
   state.video = video;
-  if (!config.video) {
-    // Blocking can stop in the middle of an ad that was muted.
-    restoreMute(video, state);
+  const checkEnforcement = config.banners && state.enforcementSearchDue;
+  if (!config.video || !player) {
+    restoreErrors(state);
+    state.activeAd = undefined;
+    if (!checkEnforcement) return false;
+  }
+  const response = player && readPlayerResponse(player);
+  const inPlayerError = player?.querySelector<HTMLElement>('.ytp-error') ?? null;
+  if (
+    hasCaptcha(response) ||
+    errorScreen?.querySelector(CAPTCHA_SELECTOR) ||
+    inPlayerError?.querySelector(CAPTCHA_SELECTOR)
+  ) {
+    restoreErrors(state);
+    state.enforcementSearchDue = false;
+    state.activeAd = undefined;
+    ctx.setRecoveryMode(undefined);
     return false;
   }
-  const response = readPlayerResponse(player);
+  if (checkEnforcement) dismissEnforcement(state);
+  if (!player || !config.video) return false;
   const videoId = readPlayerVideoId(response);
-  // Muting an ad before its creator is known would leave an allowed creator's ad muted.
   if (!videoId && ctx.hasAllowedCreators()) return hasAdClass(player);
   if (ctx.allowsAds(response)) {
-    restoreMute(video, state);
+    restoreErrors(state);
+    state.activeAd = undefined;
     ctx.setRecoveryMode(undefined);
     // The creator is only known once the video has loaded, so load it again with its ads.
-    if (videoId && ctx.adFreeVideos.delete(videoId)) {
+    if (videoId && typeof player.loadVideoById === 'function' && ctx.adFreeVideos.delete(videoId)) {
       try {
-        player.loadVideoById?.(videoId, readStartSeconds(response));
+        player.loadVideoById(videoId, readStartSeconds(response));
       } catch {
         // Ignore player reload errors if the player element is transitioning.
       }
     }
     return false;
   }
-  unmaskHiddenPlayer(player, video, state, ctx);
+  unmaskHiddenPlayer(inPlayerError, video, state, ctx);
   const recovering = recoverUnplayableResponse(player, response, videoId, video, state, ctx);
 
   const adClass = hasAdClass(player);
   const ssapAd = !adClass && checkSsapAd(player, video, state);
 
+  // A throttled sample is neither a clean transition nor permission to seek stale progress.
+  if (ssapAd === undefined && state.activeAd === 'ssap') return recovering || !video?.paused;
   if (adClass || ssapAd) {
-    skipActiveAd(player, video, ssapAd, state, ctx);
+    const entering = !state.activeAd;
+    state.activeAd = adClass ? 'class' : 'ssap';
+    skipActiveAd(player, video, !adClass, response);
+    if (entering) ctx.onBlocked({ source: 'video' });
     return true;
   }
 
-  restoreMute(video, state);
+  state.activeAd = undefined;
   if (config.banners) {
     player.querySelector<HTMLElement>(OVERLAY_CLOSE_SELECTOR)?.click();
   }
@@ -487,10 +522,10 @@ function isPageChange(records: readonly MutationRecord[], { player }: ShieldStat
   return records.every(({ type, target }) => type === 'childList' && !player?.contains(target));
 }
 
-// Lightweight fallback for server-side/SSAP ads, anti-adblock enforcement dialogs, and
-// YouTube's abnormality error screen ("Something went wrong. Please try again later.").
-// Ad and error changes run immediately; everything else is coalesced.
-export function startYouTubePlayerShield(ctx: YouTubeHookContext): () => void {
+export function startYouTubePlayerShield(ctx: YouTubeHookContext): {
+  refresh: () => void;
+  stop: () => void;
+} {
   const state = createShieldState();
   let stopped = false;
 
@@ -523,14 +558,14 @@ export function startYouTubePlayerShield(ctx: YouTubeHookContext): () => void {
 
   const run = (): void => {
     trackPlayerElements(state, observer);
-    if (inspectPlayer(state, ctx)) schedule();
-    else scheduleEnforcementSearch();
+    if (inspectPlayer(state, ctx)) {
+      schedule(state.activeAd === 'ssap' ? state.lastSsapCheckAt + SSAP_CHECK_INTERVAL_MS : 0);
+    } else scheduleEnforcementSearch();
   };
 
-  // Nothing is left to do while all filters are off, except giving back the sound of an ad.
   const isIdle = (): boolean => {
     const { video, banners } = ctx.getConfig();
-    return !video && !banners && state.savedMuted === undefined;
+    return !video && !banners;
   };
 
   const runSoon = (): void => {
@@ -564,6 +599,8 @@ export function startYouTubePlayerShield(ctx: YouTubeHookContext): () => void {
   };
 
   const onNavigate = (): void => {
+    state.activeAd = undefined;
+    state.lastSsapCheckAt = Number.NEGATIVE_INFINITY;
     state.flexy = null;
     state.domChanged = true;
     runSoon();
@@ -583,14 +620,15 @@ export function startYouTubePlayerShield(ctx: YouTubeHookContext): () => void {
     document.addEventListener('DOMContentLoaded', attach, { once: true });
   }
 
-  return () => {
+  const stop = (): void => {
     stopped = true;
     observer.disconnect();
     document.removeEventListener('DOMContentLoaded', attach);
     document.removeEventListener('yt-navigate-finish', onNavigate);
     document.removeEventListener('timeupdate', onTimeUpdate, true);
     clearScheduled();
+    restoreErrors(state);
     ctx.setRecoveryMode(undefined);
-    restoreMute(state.player?.querySelector<HTMLVideoElement>('video') ?? null, state);
   };
+  return { refresh: runSoon, stop };
 }

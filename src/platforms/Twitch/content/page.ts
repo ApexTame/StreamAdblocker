@@ -3,14 +3,16 @@ import {
   headersWithoutDeviceId,
   isCsaiOrVodAdUrl,
   rewritePageTokenRequest,
+  VOD_PATH,
   type GqlHeaders,
 } from '../../../api/Twitch/gql.ts';
 import { inspectGqlResponse } from '../../../api/Twitch/profile.ts';
 import { addBounded, setBounded } from '../../../shared/bounded.ts';
 import { createAdShield } from '../../../shared/overlay.ts';
 import { readPauseHint } from '../../../shared/pause.ts';
+import { isRecord } from '../../../shared/record.ts';
 import type { Activity } from '../../../shared/types.ts';
-import { channelFromUrl } from '../channel.ts';
+import { channelFromUrl, isChannelName } from '../channel.ts';
 import { filterPlaylists, type Catalog } from '../playback/playback.ts';
 import { startGapJumper } from '../player/continuity.ts';
 import { PAGE_SENTINEL } from './compat.ts';
@@ -27,7 +29,7 @@ async function readBodyText(
   input: RequestInfo | URL,
   init?: RequestInit,
 ): Promise<string | undefined> {
-  if (typeof init?.body === 'string') return init.body;
+  if (init?.body != null) return typeof init.body === 'string' ? init.body : undefined;
   if (input instanceof Request) {
     try {
       return await input.clone().text();
@@ -42,6 +44,7 @@ function installTwitchPage(): void {
   const capturedHeaders: GqlHeaders = {};
   const rewrittenChannels = new Set<string>();
   const subscribedChannels = new Set<string>();
+  const playbackPolicies = new Map<string, boolean>();
   const channelProfiles = new Map<string, { avatar?: string; displayName?: string }>();
   const shield = createAdShield({
     currentId: () => channelFromUrl(location.href),
@@ -50,12 +53,18 @@ function installTwitchPage(): void {
 
   let whitelist = new Set<string>();
   let paused = readPauseHint() > 0;
-  let recoveryChannel: string | undefined;
-  let needsPostBreakCatchUp = false;
-  let catchUpUntil = 0;
+  let revision = 0;
+  let route = channelFromUrl(location.href);
+  let bypass = paused;
+  let catchUp: { channel: string; until?: number } | undefined;
 
   const isBypassed = (channel: string) =>
     paused || whitelist.has(channel) || subscribedChannels.has(channel);
+  function playbackBypassed(channel: string): boolean {
+    const allowed = isBypassed(channel);
+    if (!playbackPolicies.has(channel)) setBounded(playbackPolicies, channel, allowed, 160, route);
+    return allowed;
+  }
   const currentChannelBypassed = () => {
     if (paused) return true;
     const channel = channelFromUrl(location.href);
@@ -71,28 +80,27 @@ function installTwitchPage(): void {
     );
   }
 
-  const hermes = installHermesObserver({
+  const clearHermes = installHermesObserver({
     getChannel: () => channelFromUrl(location.href),
     shouldTrack: (channel) => !isBypassed(channel) && rewrittenChannels.has(channel),
     onActivity: reportActivity,
   });
 
   function reportActivity(activity: Activity): void {
-    if (activity.source && activity.source !== 'embed') hermes.clear(false);
-    // Only schedule one-shot post-break live catch-up after delayed archive or blank fallbacks,
-    // never during active playback or normal real-time live backups (seeking IVS causes buffering).
+    if (
+      activity.id !== channelFromUrl(location.href) ||
+      (activity.state === 'blocking' && isBypassed(activity.id))
+    )
+      return;
+    if (activity.source && activity.source !== 'embed') clearHermes();
+    // Seeking IVS during real-time playback can cause buffering.
     if (
       activity.state === 'blocking' &&
       (activity.source === 'archive' || activity.source === 'blank')
     ) {
-      recoveryChannel = activity.id;
-      needsPostBreakCatchUp = true;
-      catchUpUntil = 0;
-    } else if (activity.state === 'idle' && activity.id === recoveryChannel) {
-      if (needsPostBreakCatchUp) {
-        catchUpUntil = Date.now() + 10_000;
-        needsPostBreakCatchUp = false;
-      }
+      catchUp = { channel: activity.id };
+    } else if (activity.state === 'idle' && catchUp?.channel === activity.id) {
+      catchUp.until ??= Date.now() + 10_000;
     }
     shield.report(activity);
     window.postMessage({ twitchAdblockerActivity: activity }, location.origin);
@@ -109,32 +117,51 @@ function installTwitchPage(): void {
     nativeFetch,
     xhr,
     catalog,
-    buildStateMessage: () => ({
-      twitchAdblockerState: {
-        paused,
-        whitelist: [...new Set([...whitelist, ...subscribedChannels])],
-        gqlHeaders: { ...capturedHeaders },
-      },
+    headers: capturedHeaders,
+    isBypassed: playbackBypassed,
+    getState: () => ({
+      bypass: currentChannelBypassed(),
+      vod: VOD_PATH.test(location.pathname),
+      revision,
     }),
     onActivity: reportActivity,
     onAdBlocked: reportAdBlocked,
   });
 
-  function setSubscribed(channel: string, subscribed: boolean, notifyBridge = true): void {
-    const had = subscribedChannels.has(channel);
-    if (subscribed === had) {
-      if (subscribed) addBounded(subscribedChannels, channel, 128, channelFromUrl(location.href));
-      return;
-    }
-    if (subscribed) {
-      addBounded(subscribedChannels, channel, 128, channelFromUrl(location.href));
-      rewrittenChannels.delete(channel);
-      hermes.clearIfChannel(channel, true);
-      shield.report({ id: channel, state: 'idle' });
+  function syncPolicy() {
+    const nextRoute = channelFromUrl(location.href);
+    const nextBypass = currentChannelBypassed();
+    const changed = route !== nextRoute || bypass !== nextBypass;
+    if (changed) {
+      revision++;
+      playbackPolicies.clear();
+      playlistFetch.reset();
+      route = nextRoute;
+      bypass = nextBypass;
+      catchUp = undefined;
+      clearHermes();
+      shield.clear();
+      if (bypass && route) reportActivity({ id: route, state: 'idle' });
     } else {
-      subscribedChannels.delete(channel);
+      for (const [channel, previous] of playbackPolicies) {
+        const allowed = isBypassed(channel);
+        if (allowed === previous) continue;
+        playbackPolicies.set(channel, allowed);
+        playlistFetch.reset(channel);
+        workerHook.updatePolicy(channel, allowed);
+      }
     }
     workerHook.broadcastState();
+  }
+
+  function setSubscribed(channel: string, subscribed: boolean, notifyBridge = true): void {
+    if (subscribed) {
+      const known = subscribedChannels.has(channel);
+      addBounded(subscribedChannels, channel, 128, channelFromUrl(location.href));
+      if (known) return;
+      rewrittenChannels.delete(channel);
+    } else if (!subscribedChannels.delete(channel)) return;
+    syncPolicy();
     if (notifyBridge) {
       window.postMessage({ twitchAdblockerSubStatus: { channel, subscribed } }, location.origin);
     }
@@ -178,8 +205,9 @@ function installTwitchPage(): void {
 
   const playlistFetch = filterPlaylists(nativeFetch, {
     catalog,
-    isWhitelisted: isBypassed,
+    isWhitelisted: playbackBypassed,
     isPaused: () => paused,
+    getChannel: () => channelFromUrl(location.href),
     getGqlHeaders: () => capturedHeaders,
     getPathname: () => location.pathname,
     onActivity: reportActivity,
@@ -189,12 +217,8 @@ function installTwitchPage(): void {
   const RELEVANT_GQL_RESPONSE_RE =
     /ChannelShell|UseLive|VideoPlayer|PlaybackAccessToken|ChannelAvatar|ChannelRoot|UserProfile|subscriptionBenefit|profileImageURL/;
 
-  function shouldObserveGqlRequest(bodyText?: string): boolean {
-    return !bodyText || RELEVANT_GQL_RESPONSE_RE.test(bodyText);
-  }
-
   function observeGqlResponse(response: Response, bodyText?: string): Response {
-    if (!shouldObserveGqlRequest(bodyText)) return response;
+    if (bodyText && !RELEVANT_GQL_RESPONSE_RE.test(bodyText)) return response;
     void response
       .clone()
       .json()
@@ -228,9 +252,7 @@ function installTwitchPage(): void {
 
     mergeCapturedHeaders(extractGqlHeaders(input, init));
     const text = await readBodyText(input, init);
-    if (!text) return observeGqlResponse(await nativeFetch(input, init));
-
-    const rewritten = rewritePageTokenRequest(text, isBypassed);
+    const rewritten = text && rewritePageTokenRequest(text, isBypassed);
     if (!rewritten) return observeGqlResponse(await nativeFetch(input, init), text);
 
     const activeChannel = channelFromUrl(location.href);
@@ -248,10 +270,6 @@ function installTwitchPage(): void {
 
   window.fetch = async (input, init) => {
     const raw = input instanceof Request ? input.url : String(input);
-    if (isCsaiOrVodAdUrl(raw, location.pathname) && !currentChannelBypassed()) {
-      reportAdBlocked('csai');
-      return new Response('', { status: 200 });
-    }
     if (raw.includes('gql.twitch.tv') && URL.canParse(raw, location.href)) {
       const gqlResponse = await handleGqlFetch(new URL(raw, location.href), input, init);
       if (gqlResponse) return gqlResponse;
@@ -264,10 +282,8 @@ function installTwitchPage(): void {
 
     const domSub = event.data.twitchAdblockerDomSub;
     if (
-      domSub &&
-      typeof domSub === 'object' &&
-      typeof domSub.channel === 'string' &&
-      /^\w{1,25}$/.test(domSub.channel) &&
+      isRecord(domSub) &&
+      isChannelName(domSub.channel) &&
       typeof domSub.subscribed === 'boolean'
     ) {
       setSubscribed(domSub.channel.toLowerCase(), domSub.subscribed, false);
@@ -275,49 +291,40 @@ function installTwitchPage(): void {
     }
 
     const incoming = event.data.twitchAdblockerSettings;
-    if (!incoming || typeof incoming !== 'object') return;
+    if (
+      !isRecord(incoming) ||
+      typeof incoming.indicator !== 'boolean' ||
+      typeof incoming.paused !== 'boolean' ||
+      typeof incoming.stream !== 'boolean' ||
+      !Array.isArray(incoming.whitelist) ||
+      !incoming.whitelist.every(isChannelName)
+    )
+      return;
 
-    if (typeof incoming.indicator === 'boolean') {
-      shield.setEnabled(incoming.indicator);
-    }
-
-    // Turning the video filter off stops it here too, and it can come back without a reload.
-    const nextPaused = incoming.paused === true || incoming.stream === false;
-    if (nextPaused !== paused) {
-      paused = nextPaused;
-      const current = channelFromUrl(location.href);
-      if (paused) hermes.clear(false);
-      if (paused && current) reportActivity({ id: current, state: 'idle' });
-      workerHook.broadcastState();
-    }
-
-    if (Array.isArray(incoming.whitelist)) {
-      whitelist = new Set(
-        incoming.whitelist.filter((item: unknown): item is string => typeof item === 'string'),
-      );
-      const current = channelFromUrl(location.href);
-      if (current && isBypassed(current)) hermes.clearIfChannel(current, true);
-      workerHook.broadcastState();
-    }
+    paused = incoming.paused || !incoming.stream;
+    whitelist = new Set(incoming.whitelist.map((channel) => channel.toLowerCase()));
+    syncPolicy();
+    shield.setEnabled(incoming.indicator);
   });
 
   const stopGapJumper = startGapJumper({
-    shouldCatchUp: () => {
-      if (catchUpUntil <= Date.now()) return false;
-      const channel = channelFromUrl(location.href);
-      return Boolean(channel && channel === recoveryChannel && !isBypassed(channel));
-    },
+    isBypassed: currentChannelBypassed,
+    shouldCatchUp: () =>
+      !!catchUp?.until &&
+      catchUp.until > Date.now() &&
+      catchUp.channel === channelFromUrl(location.href),
     onCatchUp: () => {
-      catchUpUntil = 0;
+      catchUp = undefined;
     },
   });
-  window.addEventListener('popstate', hermes.syncRoute);
-  window.navigation?.addEventListener('currententrychange', hermes.syncRoute);
+  window.addEventListener('popstate', syncPolicy);
+  window.navigation?.addEventListener('currententrychange', syncPolicy);
   window.addEventListener('pagehide', (event) => {
     // The browser may show a page it keeps in memory again, and then blocking has to go on.
     if (event.persisted) return;
     stopGapJumper();
-    hermes.clear(false);
+    playlistFetch.reset();
+    clearHermes();
     workerHook.dispose();
   });
   window.postMessage({ twitchAdblockerGetSettings: true }, location.origin);

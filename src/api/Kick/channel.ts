@@ -1,4 +1,6 @@
+import type { ChannelProfile } from '../../shared/channelProfiles.ts';
 import { normalizeKickChannelSlug, resolveKickAvatarUrl } from '../../platforms/Kick/channel.ts';
+import { asRecord } from '../../shared/record.ts';
 
 export interface KickChannelResponse {
   id: number;
@@ -14,28 +16,22 @@ export interface KickChannelResponse {
   } | null;
 }
 
-export interface KickChannelProfile {
+export interface KickChannelProfile extends ChannelProfile {
   channel: string;
-  avatar?: string;
-  displayName?: string;
-}
-
-function asObj(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === 'object' ? (value as Record<string, unknown>) : undefined;
 }
 
 export function extractKickChannelProfile(
   payload: unknown,
   fallbackSlug?: string,
 ): KickChannelProfile | undefined {
-  const root = asObj(payload);
+  const root = asRecord(payload);
   if (!root) return undefined;
-  const data = asObj(root.data) ?? root;
+  const data = asRecord(root.data) ?? root;
   const rawSlug = typeof data.slug === 'string' ? data.slug : fallbackSlug;
   const channel = rawSlug ? normalizeKickChannelSlug(rawSlug) : undefined;
   if (!channel) return undefined;
 
-  const user = asObj(data.user);
+  const user = asRecord(data.user);
   const avatar =
     resolveKickAvatarUrl(user?.profile_pic) ??
     resolveKickAvatarUrl(user?.profile_picture) ??

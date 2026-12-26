@@ -6,8 +6,8 @@ const TWITCH_WORKER_PATH =
   /(?:amazon[-_.]?ivs|wasm[-_.]?worker|ivs[-_.]?worker|player[-_.]?worker|media[-_.]?worker|hls[-_.]?worker)/i;
 const IMPORT_SCRIPTS_URL = /importScripts\s*\(([^)]+)\)/gi;
 const STRING_LITERAL = /['"`]([^'"`\s]+)['"`]/g;
-const INLINE_PLAYER_SIGNAL =
-  /(?:amazon[-_.]?ivs|wasmworker|usher\.ttvnw\.net|EXT-X-STREAM-INF|twitchcdn\.net\/assets\/[^'"`\s]*(?:ivs|worker|player))/i;
+const URL_LITERAL = /['"`](?:[a-z][\w+.-]*:|\.{0,2}\/)[^'"`]*['"`]/gi;
+const INLINE_PLAYER_SIGNAL = /(?:amazon[-_.]?ivs|wasmworker|usher\.ttvnw\.net|EXT-X-STREAM-INF)/i;
 
 export type WorkerTargetDecision =
   | { action: 'ignore' }
@@ -26,24 +26,12 @@ export function isTwitchPlayerWorkerUrl(
 
 export function extractImportedUrls(source: string): string[] {
   const urls: string[] = [];
-  IMPORT_SCRIPTS_URL.lastIndex = 0;
-  let callMatch = IMPORT_SCRIPTS_URL.exec(source);
-  while (callMatch) {
-    const args = callMatch[1] ?? '';
-    STRING_LITERAL.lastIndex = 0;
-    let literalMatch = STRING_LITERAL.exec(args);
-    while (literalMatch) {
-      const value = literalMatch[1];
-      if (value) urls.push(value);
-      literalMatch = STRING_LITERAL.exec(args);
+  for (const [, args] of source.matchAll(IMPORT_SCRIPTS_URL)) {
+    for (const [, url] of args!.matchAll(STRING_LITERAL)) {
+      if (url) urls.push(url);
     }
-    callMatch = IMPORT_SCRIPTS_URL.exec(source);
   }
   return urls;
-}
-
-function isOwnWorkerSource(source: string): boolean {
-  return source.includes(WORKER_SENTINEL);
 }
 
 export function isTwitchPlayerWorkerSource(
@@ -54,7 +42,8 @@ export function isTwitchPlayerWorkerSource(
   for (const imported of extractImportedUrls(source)) {
     if (isTwitchPlayerWorkerUrl(imported, baseUrl)) return true;
   }
-  return INLINE_PLAYER_SIGNAL.test(source);
+  // A rejected script URL can itself contain IVS keywords.
+  return INLINE_PLAYER_SIGNAL.test(source.replace(IMPORT_SCRIPTS_URL, '').replace(URL_LITERAL, ''));
 }
 
 export function classifyWorkerTarget(
@@ -69,9 +58,13 @@ export function classifyWorkerTarget(
   if (!rawUrl) return { action: 'ignore' };
 
   if (rawUrl.startsWith('blob:')) {
-    if (!sourceText) return { action: 'ignore' };
-    if (isOwnWorkerSource(sourceText)) return { action: 'ignore' };
-    if (nestedSourceText && isOwnWorkerSource(nestedSourceText)) return { action: 'ignore' };
+    if (
+      !sourceText ||
+      sourceText.includes(WORKER_SENTINEL) ||
+      nestedSourceText?.includes(WORKER_SENTINEL)
+    ) {
+      return { action: 'ignore' };
+    }
 
     const isPlayer =
       isTwitchPlayerWorkerSource(sourceText, baseUrl) ||

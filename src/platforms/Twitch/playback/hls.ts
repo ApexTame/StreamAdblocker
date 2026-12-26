@@ -1,14 +1,12 @@
 export {
   blankAdSegments,
   detectAds,
-  hasAds,
   isCleanBackup,
   stripAdMarkers,
   type BlankUriRegistrar,
 } from './hls/ads.ts';
 export {
   closestVariant,
-  isMediaHost,
   isPlaylistHost,
   playlistKey,
   streamFromUrl,

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import test from 'node:test';
 import {
+  extractGqlHeaders,
   headersWithoutDeviceId,
   isCsaiOrVodAdUrl,
   rewritePageTokenRequest,
@@ -13,7 +15,6 @@ import {
   archiveWindow,
   blankAdSegments,
   detectAds,
-  hasAds,
   playlistKey,
   streamFromUrl,
 } from '../src/platforms/Twitch/playback/hls.ts';
@@ -24,29 +25,51 @@ const origin = 'https://usher.ttvnw.net/api/v2/channel/hls/';
 const cdn = 'https://test.playlist.ttvnw.net/v1/playlist/';
 const master = origin + 'demo.m3u8?token=private&sig=private&parent_domains=twitch.tv';
 const media = cdn + 'native.m3u8';
+const target = { url: media, codec: 'avc', height: 1080, fps: 60, group: '1080p60' };
+const hd = { id: 'site@android', playerType: 'site', platform: 'android', hd: true };
+const bridge = {
+  id: 'picture-by-picture@web',
+  playerType: 'picture-by-picture',
+  platform: 'web',
+  hd: false,
+};
+
+const vodToken = { data: { videoPlaybackAccessToken: { value: 'vodtok', signature: 'vodsig' } } };
+
+function recordings(available: boolean) {
+  const edges = available ? [{ node: { id: '999', status: 'RECORDING' } }] : [];
+  return { data: { user: { videos: { edges } } } };
+}
+
+function tokenResponse(variables: { playerType: string; platform: string; isVod?: boolean }) {
+  if (variables.isVod) return Response.json(vodToken);
+  const { playerType, platform } = variables;
+  return Response.json({
+    data: {
+      streamPlaybackAccessToken: {
+        value: JSON.stringify({ player_type: playerType }),
+        signature: 'sig-' + playerType + '-' + platform,
+      },
+    },
+  });
+}
+
 const playlist = (name: string) =>
   '#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=1920x1080,CODECS="avc1.4d40",FRAME-RATE=60\n' +
   cdn +
   name +
   '.m3u8';
-const windowAt = (n: number, title = 'live', live?: number) =>
-  '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:' +
-  n +
-  (live !== undefined ? '\n#EXT-X-TWITCH-LIVE-SEQUENCE:' + live : '') +
-  '\n#EXTINF:2,' +
-  title +
-  '\nhttps://test.ttvnw.net/' +
-  n +
-  '.ts';
+const windowAt = (n: number, title = 'live') =>
+  `#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:${n}\n#EXTINF:2,${title}\nhttps://test.ttvnw.net/${n}.ts`;
 const ad = (n: number) => windowAt(n, 'Amazon|ad-' + n);
 
 function fixture() {
   const events: Activity[] = [];
-  const calls: string[] = [];
-  let backups = 0;
+  const backupRequests: string[] = [];
+  const nativeSegments: string[] = [];
   const state = {
-    native: windowAt(10),
-    backupBody: (name: string) => windowAt(name === 'backup1' ? 11 : 12),
+    native: windowAt(10) as string | Promise<string>,
+    backupBody: (name: string): string | Promise<string> => windowAt(name === 'backup1' ? 11 : 12),
     archiveAvailable: false,
     archiveBody: [
       '#EXTM3U',
@@ -62,75 +85,61 @@ function fixture() {
       '2.ts',
     ].join('\n'),
     whitelisted: false,
+    paused: false,
   };
 
   const fetch = filterPlaylists(
     async (input, init) => {
       const url = new URL(String(input));
-      calls.push(url.href);
       if (url.hostname === 'gql.twitch.tv') {
         const body = JSON.parse(String(init?.body ?? '{}'));
-        if (typeof body.query === 'string' && body.query.includes('videos(')) {
-          return Response.json({
-            data: {
-              user: {
-                videos: {
-                  edges: state.archiveAvailable
-                    ? [{ node: { id: '999', status: 'RECORDING' } }]
-                    : [],
-                },
-              },
-            },
-          });
+        if (body.query?.includes('videos(')) {
+          return Response.json(recordings(state.archiveAvailable));
         }
-        if (body.variables?.isVod) {
-          return Response.json({
-            data: { videoPlaybackAccessToken: { value: 'vodtok', signature: 'vodsig' } },
-          });
-        }
-        return Response.json({
-          data: {
-            streamPlaybackAccessToken: {
-              value: JSON.stringify({ player_type: body.variables?.playerType }),
-              signature: 'sig-' + body.variables?.playerType + '-' + body.variables?.platform,
-            },
-          },
-        });
+        return tokenResponse(body.variables);
       }
       if (url.hostname === 'usher.ttvnw.net') {
-        if (url.pathname.startsWith('/vod/')) {
-          return new Response(playlist('archive'));
-        }
+        if (url.pathname.startsWith('/vod/')) return new Response(playlist('archive'));
         const sig = url.searchParams.get('sig') ?? '';
-        if (sig.startsWith('sig-')) {
-          return new Response(playlist('backup' + ++backups));
-        }
+        if (sig === 'sig-site-android') return new Response(playlist('backup1'));
+        if (sig === 'sig-embed-web') return new Response(playlist('backup2'));
         return new Response(playlist('native'));
       }
-      if (url.href.startsWith(media)) return new Response(state.native);
+      if (url.href.startsWith(media)) return new Response(await state.native);
       if (url.href.startsWith(cdn + 'archive')) return new Response(state.archiveBody);
       if (url.href.startsWith(cdn + 'backup')) {
-        return new Response(state.backupBody(url.pathname.split('/').at(-1)!.split('.')[0]!));
+        const name = url.pathname.split('/').at(-1)!.split('.')[0]!;
+        backupRequests.push(name);
+        return new Response(await state.backupBody(name));
+      }
+      if (url.pathname.endsWith('.ts') || url.hostname === 'edge.ads.twitch.tv') {
+        nativeSegments.push(url.pathname);
+        return new Response('native');
       }
       return new Response('not found', { status: 404 });
     },
     {
       isWhitelisted: () => state.whitelisted,
+      isPaused: () => state.paused,
       getGqlHeaders: () => ({ Authorization: 'OAuth test-token' }),
-      candidates: [
-        { id: 'site@android', playerType: 'site', platform: 'android', hd: true },
-        { id: 'embed@web', playerType: 'embed', platform: 'web', hd: true },
-      ],
+      candidates: [hd, { id: 'embed@web', playerType: 'embed', platform: 'web', hd: true }],
       onActivity: (event) => events.push(event),
     },
   );
 
-  return { fetch, state, events, calls, poll: async () => (await fetch(media)).text() };
+  return {
+    fetch,
+    state,
+    events,
+    backupRequests,
+    nativeSegments,
+    poll: async () => (await fetch(media)).text(),
+  };
 }
 
 test('three ads, a clean gap, and a dirty backup all stay clean and return to idle', async (t) => {
-  const now = t.mock.method(Date, 'now', () => 10000);
-  const { fetch, state, events, poll } = fixture();
+  t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
+  const { fetch, state, events, poll, backupRequests } = fixture();
   await fetch(master);
   assert.equal(await poll(), windowAt(10));
 
@@ -139,32 +148,84 @@ test('three ads, a clean gap, and a dirty backup all stay clean and return to id
   assert.equal(events.at(-1)?.state, 'blocking');
   assert.equal(events.at(-1)?.source, 'backup');
 
-  // Short clean gap between commercials keeps protection active.
-  now.mock.mockImplementation(() => 12000);
+  t.mock.timers.tick(2_000);
   state.native = windowAt(12);
   assert.equal(await poll(), windowAt(12));
   assert.equal(events.at(-1)?.state, 'blocking');
 
-  // Next ad contaminates backup1 -> seamlessly rotates to backup2.
+  backupRequests.length = 0;
   state.native = ad(13);
   state.backupBody = (name) => (name === 'backup1' ? ad(13) : windowAt(13));
   assert.equal(await poll(), windowAt(13));
+  assert.deepEqual(backupRequests, ['backup1', 'backup2']);
 
-  // Third consecutive ad stays clean on backup2.
+  fetch.reset('preview');
+  backupRequests.length = 0;
   state.native = ad(14);
   state.backupBody = () => windowAt(14);
   assert.equal(await poll(), windowAt(14));
+  assert.deepEqual(backupRequests, ['backup2']);
 
-  // Three clean native polls over >= 6s restore idle state.
-  for (let n = 15; n <= 17; n++) {
-    now.mock.mockImplementation(() => 12000 + (n - 14) * 2500);
-    state.native = windowAt(n);
+  for (const [index, advance] of [2000, 2000, 1999, 1].entries()) {
+    t.mock.timers.tick(advance);
+    state.native = windowAt(15 + index);
     assert.equal(await poll(), state.native);
+    assert.equal(events.at(-1)?.state, index === 3 ? 'idle' : 'blocking');
   }
-  assert.equal(events.at(-1)?.state, 'idle');
+  assert.equal(events.filter((event) => event.state === 'idle').length, 1);
 });
 
-test('falls back to live recording archive when every live backup has ads', async () => {
+test('an untrusted HD segment disqualifies only that candidate', async () => {
+  const { fetch, state, events, poll, backupRequests } = fixture();
+  state.native = ad(11);
+  state.backupBody = (name) =>
+    name === 'backup1' ? windowAt(11).replace('test.ttvnw.net', 'foreign.example') : windowAt(12);
+  await fetch(master);
+  assert.equal(await poll(), windowAt(12));
+  assert.ok(backupRequests.includes('backup1'));
+  assert.equal(events.at(-1)?.source, 'backup');
+});
+
+test('an older native ad response cannot supersede a newer clean playlist', async () => {
+  const { fetch, state, events, poll, backupRequests } = fixture();
+  await fetch(master);
+  const release = gate();
+  state.native = release.wait.then(() => ad(11));
+  state.backupBody = () => ad(11);
+  const stale = poll();
+  state.native = windowAt(11);
+  assert.equal(await poll(), state.native);
+  release.open();
+  assert.equal(await stale, state.native);
+  assert.deepEqual(backupRequests, []);
+  assert.deepEqual(events, []);
+  assert.equal(await (await fetch('https://test.ttvnw.net/11.ts')).text(), 'native');
+});
+
+test('a superseded ad poll cannot blank a URI reused by native playback', async () => {
+  const { fetch, state, events, poll, nativeSegments } = fixture();
+  const started = gate();
+  const release = gate();
+  state.native = ad(11);
+  state.backupBody = async () => {
+    started.open();
+    await release.wait;
+    return ad(11);
+  };
+  await fetch(master);
+  const stale = poll();
+  await started.wait;
+  state.native = windowAt(11);
+  assert.equal(await poll(), state.native);
+  release.open();
+  assert.equal(await stale, state.native);
+  assert.deepEqual(events, []);
+  assert.equal(await (await fetch('https://test.ttvnw.net/11.ts')).text(), 'native');
+  assert.deepEqual(nativeSegments, ['/11.ts']);
+});
+
+test('falls back to live recording archive when every live backup has ads', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 20_000 });
   const { fetch, state, events, poll } = fixture();
   state.archiveAvailable = true;
   await fetch(master);
@@ -172,69 +233,133 @@ test('falls back to live recording archive when every live backup has ads', asyn
   state.native = ad(11);
   state.backupBody = () => ad(11);
   const result = await poll();
-  assert.ok(!hasAds(result));
-  assert.ok(result.includes('https://test.playlist.ttvnw.net/v1/playlist/1.ts'));
-  assert.ok(result.includes('https://test.playlist.ttvnw.net/v1/playlist/2.ts'));
+  assert.equal(detectAds(result).kind, 'none');
+  assert.deepEqual(
+    result.split('\n').filter((line) => line.startsWith('https:')),
+    [cdn + '1.ts', cdn + '2.ts'],
+  );
   assert.ok(!result.includes('#EXT-X-PLAYLIST-TYPE:EVENT'));
   assert.equal(events.at(-1)?.source, 'archive');
+
+  t.mock.timers.tick(30_000);
+  state.native = ad(26);
+  state.backupBody = () => ad(26);
+  assert.notEqual(await poll(), result);
+  assert.equal(events.at(-1)?.source, 'blank');
+  state.native = ad(27);
+  await poll();
+  assert.equal(events.at(-1)?.source, 'blank');
 });
 
-test('falls back to blank segments when no backup or archive is clean', async () => {
+test('an ended recording cannot serve as a live archive', async () => {
   const { fetch, state, events, poll } = fixture();
-  await fetch(master);
-  await poll();
+  state.archiveAvailable = true;
+  state.archiveBody += '\n#EXT-X-ENDLIST';
   state.native = ad(11);
   state.backupBody = () => ad(11);
-  const result = await poll();
-  assert.ok(result.includes('https://test.ttvnw.net/11.ts'));
+  await fetch(master);
+  await poll();
   assert.equal(events.at(-1)?.source, 'blank');
-  const segmentRes = await fetch('https://test.ttvnw.net/11.ts');
-  assert.equal(segmentRes.status, 200);
-  assert.equal(segmentRes.headers.get('content-type'), 'video/mp2t');
-  assert.ok((await segmentRes.arrayBuffer()).byteLength > 100);
 });
 
-test('whitelisted channels, VODs, and unrelated origins stay untouched', async () => {
-  const { fetch, state, poll } = fixture();
+for (const mode of ['paused', 'whitelisted'] as const) {
+  test(
+    mode + ' playback delivers previously blanked segments and CSAI requests natively',
+    async () => {
+      const { fetch, state, poll, nativeSegments, events } = fixture();
+      const segment = 'https://test.ttvnw.net/11.ts';
+      const csai = 'https://edge.ads.twitch.tv/v1/ad';
+      state.native = ad(11);
+      state.backupBody = () => ad(11);
+      await fetch(master);
+      assert.ok((await poll()).includes(segment));
+      assert.equal(events.at(-1)?.source, 'blank');
+      const blank = await fetch(segment);
+      assert.equal(blank.status, 200);
+      assert.equal(blank.headers.get('content-type'), 'video/mp2t');
+      assert.equal(new Uint8Array(await blank.arrayBuffer())[0], 0x47);
+      assert.equal(await (await fetch(csai)).text(), '');
+      assert.deepEqual(nativeSegments, []);
+      state[mode] = true;
+      assert.equal(await (await fetch(segment)).text(), 'native');
+      assert.equal(await (await fetch(csai)).text(), 'native');
+      assert.deepEqual(nativeSegments, ['/11.ts', '/v1/ad']);
+      state[mode] = false;
+      assert.equal(await (await fetch(csai)).text(), '');
+      assert.equal(await (await fetch(segment)).text(), 'native');
+    },
+  );
+}
+
+test('removing a channel from the whitelist resumes filtering without a new master', async () => {
+  const { fetch, state, poll, events, backupRequests } = fixture();
   state.whitelisted = true;
   state.native = ad(5);
   await fetch(master);
   assert.equal(await poll(), ad(5));
+  assert.equal(events.length, 0);
+  assert.equal(backupRequests.length, 0);
+  state.whitelisted = false;
+  assert.equal(await poll(), windowAt(11));
+  assert.equal(events.at(-1)?.source, 'backup');
+});
+
+test('live master recognition excludes VODs and unrelated origins', () => {
+  assert.deepEqual(streamFromUrl(new URL(master)), { id: 'demo', pbp: false });
   assert.equal(streamFromUrl(new URL('https://usher.ttvnw.net/vod/1234.m3u8')), undefined);
   assert.equal(streamFromUrl(new URL('https://example.com/channel/hls/demo.m3u8')), undefined);
 });
 
 test('rewrites live page PlaybackAccessToken to embed without device id, skipping whitelisted and PbP', () => {
-  const make = (vars: object) =>
-    JSON.stringify({ operationName: 'PlaybackAccessToken', variables: vars });
-  const live = rewritePageTokenRequest(
-    make({ isLive: true, isVod: false, login: 'demo', playerType: 'site' }),
-    (ch) => ch === 'allowed',
-  );
-  assert.ok(live?.stripDeviceId);
+  const rewrite = (overrides: object) => {
+    const variables = {
+      isLive: true,
+      isVod: false,
+      login: 'demo',
+      playerType: 'site',
+      ...overrides,
+    };
+    return rewritePageTokenRequest(
+      JSON.stringify({ operationName: 'PlaybackAccessToken', variables }),
+      (channel) => channel === 'allowed',
+    );
+  };
+  const live = rewrite({});
+  assert.ok(live);
   assert.equal(JSON.parse(live.body).variables.playerType, 'embed');
+  const headers = headersWithoutDeviceId('https://gql.twitch.tv/gql', {
+    headers: {
+      Authorization: 'OAuth tok',
+      'Device-ID': 'alias',
+      'X-Device-Id': 'dev-1',
+      'Client-Session-Id': 'sess-1',
+    },
+  });
+  assert.deepEqual([...headers], [['authorization', 'OAuth tok']]);
 
+  for (const override of [
+    { login: 'allowed' },
+    { playerType: 'picture-by-picture' },
+    { isLive: false },
+    { isVod: true },
+    { login: '' },
+  ]) {
+    assert.equal(rewrite(override), undefined);
+  }
   assert.equal(
-    rewritePageTokenRequest(
-      make({ isLive: true, isVod: false, login: 'allowed', playerType: 'site' }),
-      (ch) => ch === 'allowed',
-    ),
+    rewritePageTokenRequest('{"operationName":"PlaybackAccessToken"', () => false),
     undefined,
   );
-  assert.equal(
-    rewritePageTokenRequest(
-      make({ isLive: true, isVod: false, login: 'demo', playerType: 'picture-by-picture' }),
-      () => false,
-    ),
-    undefined,
-  );
-  assert.equal(
-    rewritePageTokenRequest(
-      make({ isLive: false, isVod: true, login: '', playerType: 'site' }),
-      () => false,
-    ),
-    undefined,
-  );
+});
+
+test('replacement headers cannot inherit omitted request credentials', () => {
+  const request = new Request('https://gql.twitch.tv/gql', {
+    headers: { Authorization: 'OAuth old', 'Device-ID': 'old' },
+  });
+  const replacement = { headers: { 'Client-Version': '2' } };
+  assert.deepEqual(Object.keys(extractGqlHeaders(request, replacement)), ['Client-Version']);
+  assert.deepEqual([...headersWithoutDeviceId(request, replacement).keys()], ['client-version']);
+  assert.deepEqual(Object.keys(extractGqlHeaders(request, { headers: {} })), []);
 });
 
 test('blocks edge.ads.twitch.tv everywhere and amazon-adsystem.com on VOD pages', () => {
@@ -261,23 +386,24 @@ test('archiveWindow turns a recording EVENT playlist into a rolling live window'
     '1.mp4',
     '#EXTINF:10.000,',
     '2.mp4',
-    '#EXT-X-ENDLIST',
   ].join('\n');
   const first = archiveWindow(dvr, 'https://vod.cloudfront.net/abc/index-dvr.m3u8', null, 50);
   assert.ok(first);
-  assert.match(first.text, /#EXT-X-MEDIA-SEQUENCE:50/);
-  assert.match(first.text, /#EXT-X-TWITCH-ELAPSED-SECS:10\.000/);
+  assert.match(first.text, /^#EXT-X-MEDIA-SEQUENCE:50$/m);
+  assert.match(first.text, /^#EXT-X-TWITCH-ELAPSED-SECS:10\.000$/m);
   assert.match(first.text, /URI="https:\/\/vod\.cloudfront\.net\/abc\/init-0\.mp4"/);
   assert.ok(first.text.includes('https://vod.cloudfront.net/abc/1.mp4'));
   assert.ok(first.text.includes('https://vod.cloudfront.net/abc/2.mp4'));
   assert.ok(!first.text.includes('/0.mp4'));
-  assert.ok(!first.text.includes('#EXT-X-ENDLIST'));
   assert.ok(!first.text.includes('#EXT-X-PLAYLIST-TYPE'));
   assert.ok(first.text.includes('#EXT-X-START:TIME-OFFSET=-4.0,PRECISE=NO'));
 });
 
 test('poll query parameters match their rendition and ad detection classifies SSAI vs marked live', () => {
-  assert.equal(playlistKey(new URL(media + '?_HLS_msn=22')), playlistKey(new URL(media)));
+  assert.equal(playlistKey(new URL(media + '?session=one&_HLS_msn=22')), media);
+  const other = 'https://video-weaver.test.hls.ttvnw.net/live.m3u8?variant=source';
+  assert.equal(playlistKey(new URL(other + '&_HLS_msn=22&_HLS_part=3&_HLS_skip=YES#tip')), other);
+  assert.notEqual(playlistKey(new URL(other)), playlistKey(new URL(other + '&track=2')));
   assert.notEqual(playlistKey(new URL(media)), playlistKey(new URL(cdn + 'other.m3u8')));
 
   assert.equal(
@@ -300,14 +426,131 @@ test('poll query parameters match their rendition and ad detection classifies SS
   );
 });
 
+function gate() {
+  let open!: () => void;
+  const wait = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return { wait, open };
+}
+
+test('default prewarm includes anonymous and authenticated HD alongside the live bridge', async () => {
+  const warm: string[] = [];
+  const ready = gate();
+  const modes: string[] = [];
+  const pool = createBackupPool({
+    channel: 'demo',
+    masterUrl: master + '&fast_bread=false',
+    getHeaders: () => ({ Authorization: 'OAuth test' }),
+    request: async (input, init) => {
+      const url = new URL(String(input));
+      if (url.hostname === 'usher.ttvnw.net') {
+        if (url.searchParams.get('sig') === 'sig-picture-by-picture-web') {
+          modes.push(...url.searchParams.getAll('fast_bread'));
+          ready.open();
+        }
+        return new Response(playlist('warm'));
+      }
+      const { variables } = JSON.parse(String(init?.body));
+      const session = new Headers(init?.headers).has('authorization') ? 'auth' : 'anon';
+      warm.push(variables.playerType === 'picture-by-picture' ? 'bridge' : session);
+      return tokenResponse(variables);
+    },
+  });
+  pool.prewarm();
+  await ready.wait;
+  assert.deepEqual(warm.sort(), ['anon', 'anon', 'auth', 'bridge']);
+  assert.deepEqual(modes, ['true']);
+});
+
+test('a late master cannot overwrite the fresh session in the backup cache', async () => {
+  const started = gate();
+  const release = gate();
+  let masters = 0;
+  const pool = createBackupPool({
+    channel: 'demo',
+    getHeaders: () => ({}),
+    candidates: [hd],
+    request: async (input) => {
+      const url = new URL(String(input));
+      if (url.hostname === 'gql.twitch.tv') return tokenResponse(hd);
+      if (url.hostname === 'usher.ttvnw.net') {
+        if (++masters === 1) {
+          started.open();
+          await release.wait;
+          return new Response(playlist('stale'));
+        }
+        return new Response(playlist('fresh'));
+      }
+      return new Response(windowAt(url.href === cdn + 'fresh.m3u8' ? 12 : 11));
+    },
+  });
+  const older = pool.fetchCleanBackup(target);
+  await started.wait;
+  const fresh = await pool.fetchCleanBackup(target, undefined, { forceFresh: true });
+  assert.equal(fresh?.body, windowAt(12));
+  release.open();
+  await older;
+  assert.equal((await pool.fetchCleanBackup(target))?.body, windowAt(12));
+  assert.equal(masters, 2);
+});
+
+test('only confirmed archive absence suppresses an immediate retry', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 20_000 });
+  const controller = new AbortController();
+  let lookups = 0;
+  const pool = createBackupPool({
+    channel: 'demo',
+    getHeaders: () => ({}),
+    gqlTransport: async (body) => {
+      if (!body.includes('videos(')) return { status: 200, body: JSON.stringify(vodToken) };
+      lookups++;
+      if (lookups === 1) return;
+      return { status: 200, body: JSON.stringify(recordings(lookups > 2)) };
+    },
+    request: async (input, init) => {
+      if (new URL(String(input)).hostname === 'usher.ttvnw.net') {
+        if (init?.signal === controller.signal) {
+          controller.abort();
+          return Response.error();
+        }
+        return new Response(playlist('archive'));
+      }
+      return new Response(windowAt(20));
+    },
+  });
+  assert.equal(await pool.fetchArchivePlaylist(target), undefined);
+  assert.equal(await pool.fetchArchivePlaylist(target), undefined);
+  assert.equal(lookups, 2);
+  t.mock.timers.tick(119_999);
+  assert.equal(await pool.fetchArchivePlaylist(target), undefined);
+  assert.equal(lookups, 2);
+  t.mock.timers.tick(1);
+  assert.equal(await pool.fetchArchivePlaylist(target, controller.signal), undefined);
+  assert.ok(controller.signal.aborted);
+  assert.equal((await pool.fetchArchivePlaylist(target))?.body, windowAt(20));
+  assert.equal(lookups, 4);
+});
+
 function pictureByPictureFixture(heights: readonly (480 | 720 | 1080)[]) {
   const events: Activity[] = [];
-  const anonGqlHeaders: Record<string, string>[] = [];
+  const anonSessions = new Set<string>();
+  const sessionHeaders = {
+    Authorization: 'OAuth user-session',
+    'X-Device-Id': 'dev-123',
+    'Device-ID': 'alias',
+    'Client-Session-Id': 'sess-456',
+    'Client-Integrity': 'integrity-789',
+  };
+  const anonHeaderNames: string[][] = [];
   const state = {
-    hdAuthDirty: true,
+    authBody: async (signal?: AbortSignal | null) => {
+      signal?.throwIfAborted();
+      return ad(10);
+    },
     hdAnonDirty: false,
     hdAnonFirstSessionDirty: false,
-    anonMasterFetches: 0,
+    pbpDirty: false,
     pbpSeq: 11,
     pbpRequests: [] as number[],
     archiveRequests: 0,
@@ -327,56 +570,49 @@ function pictureByPictureFixture(heights: readonly (480 | 720 | 1080)[]) {
       const url = new URL(String(input));
       if (url.hostname === 'gql.twitch.tv') {
         const body = JSON.parse(String(init?.body ?? '{}'));
-        const reqHeaders = (init?.headers ?? {}) as Record<string, string>;
-        if (typeof body.query === 'string' && body.query.includes('videos(')) {
+        if (body.query?.includes('videos(')) {
           state.archiveRequests++;
-          return Response.json({
-            data: { user: { videos: { edges: [{ node: { id: '777', status: 'RECORDING' } }] } } },
-          });
+          return Response.json(recordings(true));
         }
-        if (body.variables?.isVod) {
-          return Response.json({
-            data: { videoPlaybackAccessToken: { value: 'vodtok', signature: 'vodsig' } },
-          });
+        if (body.variables.platform === 'ps4') {
+          const headers = new Headers(init?.headers);
+          anonHeaderNames.push(Object.keys(sessionHeaders).filter((name) => headers.has(name)));
         }
-        const isAnon = !reqHeaders.Authorization;
-        if (isAnon) anonGqlHeaders.push({ ...reqHeaders });
-        return Response.json({
-          data: {
-            streamPlaybackAccessToken: {
-              value: JSON.stringify({ player_type: body.variables?.playerType }),
-              signature: `sig-${body.variables?.playerType}-${isAnon ? 'anon' : 'auth'}`,
-            },
-          },
-        });
+        return tokenResponse(body.variables);
       }
 
       if (url.hostname === 'usher.ttvnw.net') {
         if (url.pathname.startsWith('/vod/')) return new Response(playlist('archive'));
-        const sig = url.searchParams.get('sig') ?? '';
-        if (sig.includes('picture-by-picture')) return new Response(pbpMaster);
-        if (sig.endsWith('-anon')) {
-          state.anonMasterFetches++;
-          return new Response(playlist(`hd-anon-${state.anonMasterFetches}`));
+        const sig = url.searchParams.get('sig');
+        if (sig === 'sig-picture-by-picture-web') {
+          return url.searchParams.get('fast_bread') === 'true'
+            ? new Response(pbpMaster)
+            : Response.error();
         }
-        if (sig.endsWith('-auth')) return new Response(playlist('hd-auth'));
+        if (sig === 'sig-site-ps4') {
+          const session = url.searchParams.get('play_session_id');
+          if (!session) return Response.error();
+          anonSessions.add(session);
+          const stale =
+            state.hdAnonFirstSessionDirty && session === anonSessions.values().next().value;
+          return new Response(playlist(stale ? 'hd-stale' : 'hd-anon'));
+        }
+        if (sig === 'sig-site-android') return new Response(playlist('hd-auth'));
         return new Response(playlist('native'));
       }
 
       if (url.href.startsWith(media)) return new Response(ad(10));
       if (url.href.startsWith(cdn + 'hd-auth')) {
-        return new Response(state.hdAuthDirty ? ad(10) : windowAt(14));
+        return new Response(await state.authBody(init?.signal));
       }
-      if (url.href.startsWith(cdn + 'hd-anon-')) {
-        if (state.hdAnonFirstSessionDirty && url.href.startsWith(cdn + 'hd-anon-1')) {
-          return new Response(ad(10));
-        }
+      if (url.href.startsWith(cdn + 'hd-stale')) return new Response(ad(10));
+      if (url.href.startsWith(cdn + 'hd-anon')) {
         return new Response(state.hdAnonDirty ? ad(10) : windowAt(10));
       }
       const pbp = /\/pbp(\d+)\.m3u8$/.exec(url.pathname);
       if (pbp) {
         state.pbpRequests.push(Number(pbp[1]));
-        return new Response(windowAt(state.pbpSeq));
+        return new Response(state.pbpDirty ? ad(state.pbpSeq) : windowAt(state.pbpSeq));
       }
       if (url.href.startsWith(cdn + 'archive')) {
         return new Response(
@@ -386,38 +622,29 @@ function pictureByPictureFixture(heights: readonly (480 | 720 | 1080)[]) {
       return new Response('not found', { status: 404 });
     },
     {
-      getGqlHeaders: () => ({
-        Authorization: 'OAuth user-session',
-        'X-Device-Id': 'dev-123',
-        'Client-Session-Id': 'sess-456',
-        'Client-Integrity': 'integrity-789',
-      }),
+      getGqlHeaders: () => ({ ...sessionHeaders }),
       candidates: [
-        { id: 'site@android', playerType: 'site', platform: 'android', hd: true },
-        {
-          id: 'site@android:anon',
-          playerType: 'site',
-          platform: 'android',
-          anonymous: true,
-          hd: true,
-        },
-        {
-          id: 'picture-by-picture@web',
-          playerType: 'picture-by-picture',
-          platform: 'web',
-          hd: false,
-        },
+        hd,
+        { id: 'site@ps4:anon', playerType: 'site', platform: 'ps4', hd: true, anonymous: true },
+        bridge,
       ],
       onActivity: (event) => events.push(event),
     },
   );
 
-  return { fetch, state, events, anonGqlHeaders, poll: async () => (await fetch(media)).text() };
+  return {
+    fetch,
+    state,
+    events,
+    anonHeaderNames,
+    sessionCount: () => anonSessions.size,
+    poll: async () => (await fetch(media)).text(),
+  };
 }
 
 for (const height of [1080, 720] as const) {
   test(`keeps the ${height}p picture-by-picture rendition when the master also offers 480p`, async (t) => {
-    const now = t.mock.method(Date, 'now', () => 20_000);
+    t.mock.timers.enable({ apis: ['Date'], now: 20_000 });
     const { fetch, state, events, poll } = pictureByPictureFixture(
       height === 1080 ? [480, 720, 1080] : [480, 720],
     );
@@ -427,7 +654,7 @@ for (const height of [1080, 720] as const) {
     assert.equal(events.at(-1)?.source, 'backup');
     assert.equal(events.at(-1)?.quality, 'HD');
 
-    now.mock.mockImplementation(() => 31_000);
+    t.mock.timers.tick(11_000);
     state.pbpSeq++;
     assert.equal(await poll(), windowAt(12));
     assert.deepEqual(state.pbpRequests, [height, height]);
@@ -437,28 +664,23 @@ for (const height of [1080, 720] as const) {
 }
 
 test('retries a stale anonymous session before using picture-by-picture', async () => {
-  const { fetch, state, events, anonGqlHeaders, poll } = pictureByPictureFixture([480, 1080]);
-  await fetch(master);
-  await Promise.resolve();
+  const { fetch, state, events, anonHeaderNames, sessionCount, poll } = pictureByPictureFixture([
+    480, 1080,
+  ]);
   state.hdAnonFirstSessionDirty = true;
+  await fetch(master);
 
   assert.equal(await poll(), windowAt(10));
   assert.deepEqual(state.pbpRequests, []);
   assert.equal(events.at(-1)?.quality, 'HD');
-  assert.ok(state.anonMasterFetches >= 2);
-  assert.ok(anonGqlHeaders.length > 0);
-  for (const h of anonGqlHeaders) {
-    assert.equal(h.Authorization, undefined);
-    assert.equal(h['X-Device-Id'], undefined);
-    assert.equal(h['Client-Session-Id'], undefined);
-    assert.equal(h['Client-Integrity'], undefined);
-  }
+  assert.equal(sessionCount(), 2);
+  assert.deepEqual(anonHeaderNames, [[], []]);
 });
 
 test('uses a 480p-only live fallback ahead of the archive and returns to HD when clean', async (t) => {
-  const now = t.mock.method(Date, 'now', () => 20_000);
-  const { fetch, state, events, poll } = pictureByPictureFixture([480]);
-  await fetch(master);
+  t.mock.timers.enable({ apis: ['Date'], now: 20_000 });
+  const { fetch, state, events, poll, sessionCount } = pictureByPictureFixture([480]);
+  await fetch(master + '&fast_bread=false');
   assert.equal(await poll(), windowAt(10));
   assert.equal(events.at(-1)?.quality, 'HD');
 
@@ -467,28 +689,53 @@ test('uses a 480p-only live fallback ahead of the archive and returns to HD when
   assert.equal(events.at(-1)?.source, 'backup');
   assert.equal(events.at(-1)?.quality, '480p');
 
-  now.mock.mockImplementation(() => 30_500);
+  const release = gate();
+  const finished = gate();
+  const probing = gate();
+  state.authBody = async (signal) => {
+    probing.open();
+    signal?.addEventListener('abort', finished.open, { once: true });
+    await release.wait;
+    return windowAt(14);
+  };
+  const sessions = sessionCount();
+  t.mock.timers.tick(9_999);
   state.pbpSeq = 12;
   assert.equal(await poll(), windowAt(12));
-  assert.deepEqual(state.pbpRequests, [480, 480]);
-  assert.equal(state.archiveRequests, 0);
-  assert.equal(events.at(-1)?.source, 'backup');
-  assert.equal(events.at(-1)?.quality, '480p');
-
-  now.mock.mockImplementation(() => 41_000);
+  assert.equal(sessionCount(), sessions);
+  t.mock.timers.tick(1);
   state.pbpSeq = 13;
-  state.hdAuthDirty = false;
-  const next = await poll();
-  // Let the non-blocking background HD probe finish before the next playlist poll.
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  const upgraded = events.at(-1)?.quality === 'HD' ? next : await poll();
-  assert.equal(upgraded, windowAt(14));
+  assert.equal(await poll(), windowAt(13));
+  await probing.wait;
+  assert.equal(sessionCount(), sessions + 1);
+  assert.equal(events.at(-1)?.quality, '480p');
+  release.open();
+  await finished.wait;
+  assert.equal(await poll(), windowAt(14));
+  assert.deepEqual(state.pbpRequests, [480, 480, 480]);
+  assert.equal(state.archiveRequests, 0);
   assert.equal(events.at(-1)?.source, 'backup');
   assert.equal(events.at(-1)?.quality, 'HD');
 });
 
+test('a stalled archive gives way to a newly clean low-latency bridge when HD is dirty', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 20_000 });
+  const { fetch, state, events, poll } = pictureByPictureFixture([480]);
+  state.hdAnonDirty = true;
+  state.pbpDirty = true;
+  await fetch(master);
+  await poll();
+  assert.equal(events.at(-1)?.source, 'archive');
+  state.pbpDirty = false;
+  state.pbpSeq = 25;
+  t.mock.timers.tick(30_000);
+  assert.equal(await poll(), windowAt(25));
+  assert.equal(events.at(-1)?.quality, '480p');
+  assert.equal(events.at(-1)?.source, 'backup');
+});
+
 test('non-stitched active ad markers over live video strip cleanly and emit HD blocking activity', async (t) => {
-  const now = t.mock.method(Date, 'now', () => 30_000);
+  t.mock.timers.enable({ apis: ['Date'], now: 30_000 });
   const { fetch, state, events, poll } = fixture();
   await fetch(master);
   await poll();
@@ -496,18 +743,22 @@ test('non-stitched active ad markers over live video strip cleanly and emit HD b
   state.native =
     '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:20\n#EXT-X-DATERANGE:ID="ad-1",CLASS="twitch-maf-ad",SCTE35-OUT=0x01\n#EXTINF:2,live\nhttps://test.ttvnw.net/20.ts';
   const cleaned = await poll();
-  assert.ok(!cleaned.includes('twitch-maf-ad'));
+  assert.equal(cleaned, windowAt(20));
   assert.equal(events.at(-1)?.state, 'blocking');
   assert.equal(events.at(-1)?.source, 'csai');
   assert.equal(events.at(-1)?.quality, 'HD');
 
-  // Lone CUE-IN after break clears back to idle once clean polls pass.
   for (let i = 1; i <= 3; i++) {
-    now.mock.mockImplementation(() => 30_000 + i * 2500);
-    state.native = windowAt(20 + i);
-    await poll();
+    t.mock.timers.tick(3_000);
+    const live = windowAt(20 + i);
+    state.native = live.replace('#EXTINF:', '#EXT-X-CUE-IN\n#EXTINF:');
+    assert.equal(await poll(), live);
+    assert.equal(events.at(-1)?.state, i < 3 ? 'blocking' : 'idle');
   }
-  assert.equal(events.at(-1)?.state, 'idle');
+  assert.deepEqual(
+    events.map((event) => event.state),
+    ['blocking', 'idle'],
+  );
 });
 
 test('reports the time left in an ad break from Twitch pod metadata', async () => {
@@ -580,7 +831,14 @@ test('parseCommercialEvent extracts Hermes/PubSub ad break durations and ignores
     ),
     undefined,
   );
-  assert.equal(parseCommercialEvent('not-json'), undefined);
+  assert.equal(parseCommercialEvent('{"type":"commercial"'), undefined);
+  assert.equal(
+    parseCommercialEvent(
+      JSON.stringify({ type: 'notification', notification: { pubsub: '{"type":"commercial"' } }),
+    ),
+    undefined,
+  );
+  assert.equal(parseCommercialEvent('{"type":"commercial_preview","length":30}'), undefined);
 });
 
 test('inspectGqlResponse extracts subscription status, display name, and trusted avatars from GQL payloads', () => {
@@ -650,23 +908,17 @@ test('fetchTwitchChannelProfile fetches trusted avatar and display name from pub
     const body = JSON.parse(String(init?.body ?? '{}')) as { query?: string };
     assert.ok(body.query?.includes('user(login: "silent")'));
     assert.equal(init?.credentials, 'omit');
-    return new Response(
-      JSON.stringify({ data: { user: { displayName: 'Silent', profileImageURL: avatar } } }),
-      { status: 200 },
-    );
+    return Response.json({ data: { user: { displayName: 'Silent', profileImageURL: avatar } } });
   }, 'Silent');
   assert.deepEqual(profile, { avatar, displayName: 'Silent' });
 
   const untrusted = await fetchTwitchChannelProfile(
     async () =>
-      new Response(
-        JSON.stringify({
-          data: {
-            user: { displayName: 'Bad', profileImageURL: 'https://evil.example/avatar.png' },
-          },
-        }),
-        { status: 200 },
-      ),
+      Response.json({
+        data: {
+          user: { displayName: 'Bad', profileImageURL: 'https://evil.example/avatar.png' },
+        },
+      }),
     'bad',
   );
   assert.deepEqual(untrusted, { displayName: 'Bad' });
@@ -700,13 +952,16 @@ test('blankAdSegments trims stale leading prerolls, strips EXT-X-START, and serv
   const blanks: string[] = [];
   const trimmed = blankAdSegments(transition, base, (uri) => blanks.push(uri));
   assert.deepEqual(blanks, []);
-  assert.equal(trimmed.includes('ad1.ts'), false);
-  assert.equal(trimmed.includes('ad2.ts'), false);
   assert.equal(trimmed.includes('#EXT-X-START:'), false);
-  assert.equal(trimmed.includes('#EXT-X-MEDIA-SEQUENCE:2'), true);
-  assert.equal(trimmed.includes('#EXT-X-DISCONTINUITY-SEQUENCE:1'), true);
-  assert.equal(trimmed.includes('live0.ts'), true);
-  assert.equal(trimmed.includes('live1.ts'), true);
+  assert.match(trimmed, /^#EXT-X-MEDIA-SEQUENCE:2$/m);
+  assert.match(trimmed, /^#EXT-X-DISCONTINUITY-SEQUENCE:1$/m);
+  assert.deepEqual(
+    trimmed.split('\n').filter((line) => line.startsWith('https:')),
+    [
+      'https://cdn.cloudfront.hls.ttvnw.net/v1/segment/live0.ts',
+      'https://cdn.cloudfront.hls.ttvnw.net/v1/segment/live1.ts',
+    ],
+  );
 
   const tsBlank = blankSegmentResponse(
     'https://cdn.cloudfront.hls.ttvnw.net/v1/segment/CuIC_extensionless_token',
@@ -719,6 +974,11 @@ test('blankAdSegments trims stale leading prerolls, strips EXT-X-START, and serv
 
   const mp4Blank = blankSegmentResponse('https://cdn.cloudfront.hls.ttvnw.net/v1/segment/ad1.m4s');
   assert.equal(mp4Blank.headers.get('content-type'), 'video/mp4');
+  const mp4 = Buffer.from(await mp4Blank.arrayBuffer());
+  assert.equal(mp4.toString('ascii', 4, 8), 'ftyp');
+  const nextBox = mp4.readUInt32BE(0);
+  assert.equal(mp4.toString('ascii', nextBox + 4, nextBox + 8), 'moov');
+  assert.ok(nextBox + mp4.readUInt32BE(nextBox) <= mp4.length);
 
   const mappedFormats: Array<[string, string | undefined]> = [];
   const mappedAd = [
@@ -734,114 +994,38 @@ test('blankAdSegments trims stale leading prerolls, strips EXT-X-START, and serv
     ['https://cdn.cloudfront.hls.ttvnw.net/v1/segment/frag_token', 'mp4'],
     ['https://cdn.cloudfront.hls.ttvnw.net/v1/segment/init_token', 'mp4'],
   ]);
-
-  const strippedHeaders = headersWithoutDeviceId('https://gql.twitch.tv/gql', {
-    headers: {
-      Authorization: 'OAuth tok',
-      'X-Device-Id': 'dev-1',
-      'Client-Session-Id': 'sess-1',
-    },
-  });
-  assert.equal(strippedHeaders.get('authorization'), 'OAuth tok');
-  assert.equal(strippedHeaders.get('x-device-id'), null);
-  assert.equal(strippedHeaders.get('client-session-id'), null);
 });
 
-test('backup probe wave resolves immediately when a full-target HD candidate wins and aborts slow siblings', async () => {
-  const fastMaster = [
-    '#EXTM3U',
-    '#EXT-X-STREAM-INF:RESOLUTION=1920x1080,FRAME-RATE=60.0,CODECS="avc1.64002a,mp4a.40.2"',
-    'https://video-weaver.jfk01.hls.ttvnw.net/v1/playlist/fast1080.m3u8',
-  ].join('\n');
-  const cleanMedia = [
-    '#EXTM3U',
-    '#EXT-X-VERSION:3',
-    '#EXT-X-MEDIA-SEQUENCE:10',
-    '#EXTINF:2.000,live',
-    'https://cdn.cloudfront.hls.ttvnw.net/v1/segment/live10.ts',
-  ].join('\n');
-
-  let slowAborted = false;
-  const request: typeof fetch = async (input, init) => {
-    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-    if (url === 'https://gql.twitch.tv/gql') {
-      const body = JSON.parse(String(init?.body ?? '{}')) as {
-        variables?: { playerType?: string };
-      };
-      if (body.variables?.playerType === 'slow-hd') {
-        await new Promise<void>((_, reject) => {
-          const timer = setTimeout(() => reject(new Error('should have aborted')), 2_000);
-          init?.signal?.addEventListener(
-            'abort',
-            () => {
-              slowAborted = true;
-              clearTimeout(timer);
-              reject(new DOMException('Aborted', 'AbortError'));
-            },
-            { once: true },
-          );
-        });
-      }
-      return new Response(
-        JSON.stringify({
-          data: { streamPlaybackAccessToken: { value: 'fast-tok', signature: 'fast-sig' } },
-        }),
-        { status: 200 },
-      );
-    }
-    if (url.startsWith('https://usher.ttvnw.net/')) {
-      return new Response(fastMaster, { status: 200 });
-    }
-    return new Response(cleanMedia, { status: 200 });
-  };
-
+test('a full-target HD winner aborts the other probe while its token is pending', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let slowSignal: AbortSignal | null | undefined;
   const pool = createBackupPool({
-    request,
+    request: async (input, init) => {
+      const url = new URL(String(input));
+      if (url.hostname === 'gql.twitch.tv') {
+        const { variables } = JSON.parse(String(init?.body));
+        if (variables.playerType === 'slow-hd') {
+          slowSignal = init?.signal;
+          assert.ok(slowSignal);
+          await once(slowSignal, 'abort');
+          slowSignal.throwIfAborted();
+        }
+        return tokenResponse(variables);
+      }
+      if (url.hostname === 'usher.ttvnw.net') return new Response(playlist('fast'));
+      return new Response(windowAt(10));
+    },
     channel: 'demo',
     getHeaders: () => ({}),
-    candidates: [
-      { id: 'fast@web', playerType: 'embed', platform: 'web', hd: true },
-      { id: 'slow@web', playerType: 'slow-hd', platform: 'web', hd: true },
-    ],
+    candidates: [hd, { id: 'slow@web', playerType: 'slow-hd', platform: 'web', hd: true }],
   });
-
-  const startedAt = performance.now();
-  const winner = await pool.fetchCleanBackup(
-    {
-      url: 'https://video-weaver.jfk01.hls.ttvnw.net/v1/playlist/native.m3u8',
-      codec: 'avc',
-      height: 1080,
-      fps: 60,
-      group: '1080p60',
-    },
-    undefined,
-    { tier: 'hd' },
-  );
-  const elapsedMs = performance.now() - startedAt;
-
-  assert.equal(winner?.candidateId, 'fast@web');
-  assert.equal(slowAborted, true);
-  assert.ok(elapsedMs < 500, `expected early wave exit, took ${elapsedMs}ms`);
+  const winner = await pool.fetchCleanBackup(target, undefined, { tier: 'hd' });
+  assert.equal(winner?.candidateId, hd.id);
+  assert.equal(slowSignal?.aborted, true);
 });
 
 test('keeps 4s-segment HD backups active past 4.5s, aligns discontinuity-sequence across breaks, and rotates off dirty pinned backups without retrying them', async (t) => {
-  const now = t.mock.method(Date, 'now', () => 50_000);
-  const backupCalls: string[] = [];
-  const state = {
-    native: [
-      '#EXTM3U',
-      '#EXT-X-VERSION:3',
-      '#EXT-X-TARGETDURATION:6',
-      '#EXT-X-MEDIA-SEQUENCE:100',
-      '#EXT-X-TWITCH-LIVE-SEQUENCE:100',
-      '#EXTINF:4.167,live',
-      'https://test.ttvnw.net/100.ts',
-    ].join('\n'),
-    b1Seq: 101,
-    b1Dirty: false,
-    b2Seq: 102,
-  };
-
+  t.mock.timers.enable({ apis: ['Date'], now: 50_000 });
   const makeLongWindow = (seq: number, live = seq, dseq?: number) =>
     [
       '#EXTM3U',
@@ -854,76 +1038,28 @@ test('keeps 4s-segment HD backups active past 4.5s, aligns discontinuity-sequenc
       `https://test.ttvnw.net/${live}.ts`,
     ].join('\n');
 
-  const fetch = filterPlaylists(
-    async (input, init) => {
-      const url = new URL(String(input));
-      if (url.hostname === 'gql.twitch.tv') {
-        const body = JSON.parse(String(init?.body ?? '{}'));
-        return Response.json({
-          data: {
-            streamPlaybackAccessToken: {
-              value: JSON.stringify({ player_type: body.variables?.playerType }),
-              signature: `sig-${body.variables?.playerType}-${body.variables?.platform}`,
-            },
-          },
-        });
-      }
-      if (url.hostname === 'usher.ttvnw.net') {
-        const sig = url.searchParams.get('sig') ?? '';
-        if (sig.includes('embed')) return new Response(playlist('b1'));
-        if (sig.includes('ps4')) return new Response(playlist('b2'));
-        return new Response(playlist('native'));
-      }
-      if (url.href.startsWith(media)) return new Response(state.native);
-      if (url.href.startsWith(cdn + 'b1')) {
-        backupCalls.push('b1');
-        return new Response(state.b1Dirty ? ad(state.b1Seq) : makeLongWindow(state.b1Seq));
-      }
-      if (url.href.startsWith(cdn + 'b2')) {
-        backupCalls.push('b2');
-        return new Response(makeLongWindow(state.b2Seq));
-      }
-      return new Response('not found', { status: 404 });
-    },
-    {
-      candidates: [
-        { id: 'embed@web', playerType: 'embed', platform: 'web', hd: true },
-        { id: 'site@ps4', playerType: 'site', platform: 'ps4', hd: true },
-      ],
-    },
-  );
-
-  const poll = async () => (await fetch(media)).text();
+  const { fetch, state, poll, backupRequests } = fixture();
+  state.native = makeLongWindow(100);
+  state.backupBody = (name) => makeLongWindow(name === 'backup1' ? 101 : 102);
   await fetch(master);
   assert.equal(await poll(), state.native);
 
-  // Mid-roll #1 starts -> switches to b1 (4.167s segments, TARGETDURATION:6).
   state.native = ad(101);
-  const firstBackup = await poll();
-  assert.ok(firstBackup.includes('101.ts'));
+  assert.equal(await poll(), makeLongWindow(101));
 
-  // 5.5s later (past the old 4.5s hardcoded cutoff, still within TARGETDURATION:6 + 2.5s),
-  // b1 is still healthy on the same segment and must NOT fail over to b2.
-  now.mock.mockImplementation(() => 55_500);
-  backupCalls.length = 0;
-  const stillB1 = await poll();
-  assert.ok(stillB1.includes('101.ts'));
-  assert.deepEqual(backupCalls, ['b1']);
+  t.mock.timers.tick(5_500);
+  backupRequests.length = 0;
+  assert.equal(await poll(), makeLongWindow(101));
+  assert.deepEqual(backupRequests, ['backup1']);
 
-  // Now b1 turns dirty mid-break -> pollVariant invalidates b1 immediately and failover
-  // rotates straight to b2 without re-fetching b1 again in the same poll.
-  now.mock.mockImplementation(() => 57_500);
-  state.b1Dirty = true;
-  backupCalls.length = 0;
-  const rotated = await poll();
-  assert.ok(rotated.includes('102.ts'));
-  assert.deepEqual(backupCalls, ['b1', 'b2']);
+  t.mock.timers.tick(2_000);
+  state.backupBody = (name) => (name === 'backup1' ? ad(101) : makeLongWindow(102));
+  backupRequests.length = 0;
+  assert.equal(await poll(), makeLongWindow(102));
+  assert.deepEqual(backupRequests, ['backup1', 'backup2']);
 
-  // Break ends: native playlist now carries #EXT-X-DISCONTINUITY-SEQUENCE:2 from the ad break.
-  // alignLive keeps discontinuity-sequence at 0 so IVS never sees a 0 -> 2 jump or 2 -> 0 drop.
-  now.mock.mockImplementation(() => 64_500);
+  // IVS must not see the native discontinuity jump when it returns from the backup.
+  t.mock.timers.tick(7_000);
   state.native = makeLongWindow(118, 103, 2);
-  const postBreak = await poll();
-  assert.ok(postBreak.includes('#EXT-X-MEDIA-SEQUENCE:103'));
-  assert.equal(postBreak.includes('#EXT-X-DISCONTINUITY-SEQUENCE:'), false);
+  assert.equal(await poll(), makeLongWindow(103));
 });
