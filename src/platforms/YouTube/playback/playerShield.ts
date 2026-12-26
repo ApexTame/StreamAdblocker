@@ -428,12 +428,15 @@ function inspectPlayer(state: ShieldState, ctx: YouTubeHookContext): boolean {
   const config = ctx.getConfig();
   if (config.banners && state.enforcementSearchDue) dismissEnforcement(state);
   state.domChanged = false;
-  if (!config.video) return false;
-
   const { player } = state;
   if (!player) return false;
 
   const video = player.querySelector<HTMLVideoElement>('video.html5-main-video, video');
+  if (!config.video) {
+    // Blocking can stop in the middle of an ad that was muted.
+    restoreMute(video, state);
+    return false;
+  }
   const response = readPlayerResponse(player);
   const videoId = readPlayerVideoId(response);
   // Muting an ad before its creator is known would leave an allowed creator's ad muted.

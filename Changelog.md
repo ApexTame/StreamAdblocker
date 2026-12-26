@@ -1,5 +1,6 @@
 # December 26, 2026
 
+- Fixed: YouTube videos no longer stay muted when blocking is turned off during an ad.
 - Fixed: The popup now clearly shows when you're subscribed to a Twitch channel.
 
 # December 25, 2026
