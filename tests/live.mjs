@@ -1,6 +1,7 @@
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright-core';
+import { observeTwitchVideo } from './twitchVideo.mjs';
 
 // Opens the real sites to catch changes on their side that recorded fixtures cannot. Sites treat
 // headless browsers as bots, so this needs a desktop and does not run in CI. Peacock needs an
@@ -71,13 +72,48 @@ async function checkYouTubeVideo(page) {
   return after.pageVideo;
 }
 
-async function checkLiveChannel(page, channelUrl) {
+async function checkTwitchBreak(page, started) {
+  // Allow a longer mid-roll watch on demand. If a break starts, follow it through recovery.
+  const watchSeconds = Number(process.env.TWITCH_WATCH_SECONDS ?? 30);
+  check(Number.isFinite(watchSeconds) && watchSeconds > 0, 'invalid TWITCH_WATCH_SECONDS');
+  const deadline = started + Math.max(15, watchSeconds) * 1000;
+  const read = () => page.evaluate(() => window.readTwitchVideo());
+  let report = await read();
+  while (Date.now() < deadline + 300_000) {
+    const phase = report.phases.at(-1);
+    if (phase.name === 'before' && Date.now() >= deadline) break;
+    if (phase.name === 'after' && report.elapsed >= 10_000) break;
+    await checkPlaysFor(page, 5);
+    report = await read();
+  }
+
+  const details = report.phases.map(({ name, heights, waits, dropped, latency }) => {
+    const resolution = heights.map((height) => `${height}p`).join(' → ') || 'no frames';
+    const lag = latency === null ? 'unavailable' : `${latency.toFixed(1)}s`;
+    const label = report.phases.length === 1 ? 'playback' : name;
+    return `${label} ${resolution}, ${waits} waits, ${dropped} dropped frames, latency ${lag}`;
+  });
+  if (report.phases.length === 1) details.push('no Twitch break observed');
+  const summary = details.join(' / ');
+  const last = report.phases.at(-1);
+  check(
+    last.name !== 'during' && (last.name !== 'after' || report.elapsed >= 10_000),
+    `break observation timed out / ${summary}`,
+  );
+  check(last.heights.at(-1) >= MIN_HD_HEIGHT, `did not finish in HD / ${summary}`);
+  return summary;
+}
+
+async function checkLiveChannel(page, channelUrl, twitch = false) {
   check(channelUrl, 'no live channel found');
+  if (twitch) await page.addInitScript(observeTwitchVideo);
   await page.goto(channelUrl, { waitUntil: 'domcontentloaded' });
   await waitForPlayback(page);
+  const started = Date.now();
   // Players start low and step up to full quality.
   await delay(5_000);
   const { height } = await checkPlaysFor(page, 10);
+  if (twitch) return checkTwitchBreak(page, started);
   check(height >= MIN_HD_HEIGHT, `only reached ${height}p`);
   return `${height}p`;
 }
@@ -106,7 +142,7 @@ const sites = {
     await page.goto('https://www.twitch.tv/directory/all', { waitUntil: 'domcontentloaded' });
     const card = page.locator('a[data-a-target="preview-card-image-link"]').first();
     await card.waitFor({ timeout: 20_000 });
-    return checkLiveChannel(page, await card.evaluate((link) => link.href));
+    return checkLiveChannel(page, await card.evaluate((link) => link.href), true);
   },
   async Kick(page) {
     await page.goto('https://kick.com/browse', { waitUntil: 'domcontentloaded' });

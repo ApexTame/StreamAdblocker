@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright-core';
+import { observeTwitchVideo } from './twitchVideo.mjs';
 
 const { version } = JSON.parse(readFileSync(resolve('package.json'), 'utf8'));
 
@@ -1772,6 +1773,58 @@ try {
   await page.goto('https://example.org/');
   assert.equal(await banner.isVisible(), true);
   await waitForBadge(twitchTabId, '');
+
+  // Exercise the live test's observer with real video frames and deliberately mismatched labels.
+  await page.addInitScript(observeTwitchVideo);
+  await page.goto('https://www.twitch.tv/demo');
+  await page.evaluate(() => {
+    const video = document.querySelector('video[muted]');
+    const canvas = document.createElement('canvas');
+    const draw = (height) => {
+      canvas.width = Math.round((height * 16) / 9);
+      canvas.height = height;
+      canvas.getContext('2d').fillRect(0, 0, canvas.width, height);
+    };
+    draw(1080);
+    video.srcObject = canvas.captureStream();
+    void video.play();
+    globalThis.drawFrame = draw;
+    globalThis.activity = (state, quality) => {
+      globalThis.dispatchEvent(
+        new MessageEvent('message', {
+          source: globalThis,
+          origin: globalThis.location.origin,
+          data: { twitchAdblockerActivity: { id: 'demo', state, quality } },
+        }),
+      );
+    };
+  });
+  const waitForHeight = (height) =>
+    page.waitForFunction(
+      (expected) => document.querySelector('video[muted]').videoHeight === expected,
+      height,
+    );
+  await waitForHeight(1080);
+  await page.evaluate(() => {
+    globalThis.activity('blocking', '480p');
+    document.querySelector('video[muted]').dispatchEvent(new Event('waiting'));
+  });
+  for (const height of [720, 480, 1080]) {
+    await page.evaluate((next) => globalThis.drawFrame(next), height);
+    await waitForHeight(height);
+    await page.evaluate(() => globalThis.activity('blocking', 'HD'));
+  }
+  const phases = await page.evaluate(() => {
+    globalThis.activity('idle');
+    return globalThis
+      .readTwitchVideo()
+      .phases.map(({ name, heights, waits }) => [name, heights, waits]);
+  });
+  assert.deepEqual(phases, [
+    ['before', [1080], 0],
+    ['during', [1080, 720, 480, 1080], 1],
+    ['after', [1080], 0],
+  ]);
 
   assert.deepEqual(errors, []);
   console.log(

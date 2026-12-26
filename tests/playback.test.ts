@@ -300,8 +300,7 @@ test('poll query parameters match their rendition and ad detection classifies SS
   );
 });
 
-test('prefers anonymous HD live, keeps real-time 480p ahead of delayed archive, retries stale HD masters fresh, and upgrades back to HD live', async (t) => {
-  const now = t.mock.method(Date, 'now', () => 20_000);
+function pictureByPictureFixture(heights: readonly (480 | 720 | 1080)[]) {
   const events: Activity[] = [];
   const anonGqlHeaders: Record<string, string>[] = [];
   const state = {
@@ -310,11 +309,18 @@ test('prefers anonymous HD live, keeps real-time 480p ahead of delayed archive, 
     hdAnonFirstSessionDirty: false,
     anonMasterFetches: 0,
     pbpSeq: 11,
-    archiveAvailable: true,
+    pbpRequests: [] as number[],
+    archiveRequests: 0,
   };
 
-  const playlistOf = (name: string, height: number) =>
-    `#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=${height === 1080 ? '1920x1080' : '852x480'},CODECS="avc1.4d40",FRAME-RATE=60\n${cdn}${name}.m3u8`;
+  const widths = { 480: 852, 720: 1280, 1080: 1920 };
+  const pbpMaster = [
+    '#EXTM3U',
+    ...heights.flatMap((height) => [
+      `#EXT-X-STREAM-INF:RESOLUTION=${widths[height]}x${height},CODECS="avc1.4d40",FRAME-RATE=60`,
+      `${cdn}pbp${height}.m3u8`,
+    ]),
+  ].join('\n');
 
   const fetch = filterPlaylists(
     async (input, init) => {
@@ -323,16 +329,9 @@ test('prefers anonymous HD live, keeps real-time 480p ahead of delayed archive, 
         const body = JSON.parse(String(init?.body ?? '{}'));
         const reqHeaders = (init?.headers ?? {}) as Record<string, string>;
         if (typeof body.query === 'string' && body.query.includes('videos(')) {
+          state.archiveRequests++;
           return Response.json({
-            data: {
-              user: {
-                videos: {
-                  edges: state.archiveAvailable
-                    ? [{ node: { id: '777', status: 'RECORDING' } }]
-                    : [],
-                },
-              },
-            },
+            data: { user: { videos: { edges: [{ node: { id: '777', status: 'RECORDING' } }] } } },
           });
         }
         if (body.variables?.isVod) {
@@ -353,15 +352,15 @@ test('prefers anonymous HD live, keeps real-time 480p ahead of delayed archive, 
       }
 
       if (url.hostname === 'usher.ttvnw.net') {
-        if (url.pathname.startsWith('/vod/')) return new Response(playlistOf('archive', 1080));
+        if (url.pathname.startsWith('/vod/')) return new Response(playlist('archive'));
         const sig = url.searchParams.get('sig') ?? '';
-        if (sig.includes('picture-by-picture')) return new Response(playlistOf('pbp480', 480));
+        if (sig.includes('picture-by-picture')) return new Response(pbpMaster);
         if (sig.endsWith('-anon')) {
           state.anonMasterFetches++;
-          return new Response(playlistOf(`hd-anon-${state.anonMasterFetches}`, 1080));
+          return new Response(playlist(`hd-anon-${state.anonMasterFetches}`));
         }
-        if (sig.endsWith('-auth')) return new Response(playlistOf('hd-auth', 1080));
-        return new Response(playlistOf('native', 1080));
+        if (sig.endsWith('-auth')) return new Response(playlist('hd-auth'));
+        return new Response(playlist('native'));
       }
 
       if (url.href.startsWith(media)) return new Response(ad(10));
@@ -374,7 +373,11 @@ test('prefers anonymous HD live, keeps real-time 480p ahead of delayed archive, 
         }
         return new Response(state.hdAnonDirty ? ad(10) : windowAt(10));
       }
-      if (url.href.startsWith(cdn + 'pbp480')) return new Response(windowAt(state.pbpSeq));
+      const pbp = /\/pbp(\d+)\.m3u8$/.exec(url.pathname);
+      if (pbp) {
+        state.pbpRequests.push(Number(pbp[1]));
+        return new Response(windowAt(state.pbpSeq));
+      }
       if (url.href.startsWith(cdn + 'archive')) {
         return new Response(
           '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:10,\n0.ts\n#EXTINF:10,\n1.ts',
@@ -409,13 +412,38 @@ test('prefers anonymous HD live, keeps real-time 480p ahead of delayed archive, 
     },
   );
 
+  return { fetch, state, events, anonGqlHeaders, poll: async () => (await fetch(media)).text() };
+}
+
+for (const height of [1080, 720] as const) {
+  test(`keeps the ${height}p picture-by-picture rendition when the master also offers 480p`, async (t) => {
+    const now = t.mock.method(Date, 'now', () => 20_000);
+    const { fetch, state, events, poll } = pictureByPictureFixture(
+      height === 1080 ? [480, 720, 1080] : [480, 720],
+    );
+    state.hdAnonDirty = true;
+    await fetch(master);
+    assert.equal(await poll(), windowAt(11));
+    assert.equal(events.at(-1)?.source, 'backup');
+    assert.equal(events.at(-1)?.quality, 'HD');
+
+    now.mock.mockImplementation(() => 31_000);
+    state.pbpSeq++;
+    assert.equal(await poll(), windowAt(12));
+    assert.deepEqual(state.pbpRequests, [height, height]);
+    assert.equal(events.at(-1)?.quality, 'HD');
+    assert.equal(state.archiveRequests, 0);
+  });
+}
+
+test('retries a stale anonymous session before using picture-by-picture', async () => {
+  const { fetch, state, events, anonGqlHeaders, poll } = pictureByPictureFixture([480, 1080]);
   await fetch(master);
-  // Wait a microtask tick for prewarm masters to settle, then dirty the cached anon session #1.
   await Promise.resolve();
   state.hdAnonFirstSessionDirty = true;
 
-  // 1. Stale cached anon session #1 is dirty -> retries once with a fresh anon HD session instead of dropping to 480p/archive!
-  assert.equal(await (await fetch(media)).text(), windowAt(10));
+  assert.equal(await poll(), windowAt(10));
+  assert.deepEqual(state.pbpRequests, []);
   assert.equal(events.at(-1)?.quality, 'HD');
   assert.ok(state.anonMasterFetches >= 2);
   assert.ok(anonGqlHeaders.length > 0);
@@ -425,29 +453,35 @@ test('prefers anonymous HD live, keeps real-time 480p ahead of delayed archive, 
     assert.equal(h['Client-Session-Id'], undefined);
     assert.equal(h['Client-Integrity'], undefined);
   }
+});
 
-  // 2. Now all HD live backups are dirty even though archive is available -> picks real-time 480p live (NOT 22s-behind archive).
+test('uses a 480p-only live fallback ahead of the archive and returns to HD when clean', async (t) => {
+  const now = t.mock.method(Date, 'now', () => 20_000);
+  const { fetch, state, events, poll } = pictureByPictureFixture([480]);
+  await fetch(master);
+  assert.equal(await poll(), windowAt(10));
+  assert.equal(events.at(-1)?.quality, 'HD');
+
   state.hdAnonDirty = true;
-  assert.equal(await (await fetch(media)).text(), windowAt(11));
+  assert.equal(await poll(), windowAt(11));
   assert.equal(events.at(-1)?.source, 'backup');
   assert.equal(events.at(-1)?.quality, '480p');
 
-  // 3. After the upgrade interval while HD live is still dirty, never "upgrade" live 480p into delayed archive.
   now.mock.mockImplementation(() => 30_500);
   state.pbpSeq = 12;
-  assert.equal(await (await fetch(media)).text(), windowAt(12));
+  assert.equal(await poll(), windowAt(12));
+  assert.deepEqual(state.pbpRequests, [480, 480]);
+  assert.equal(state.archiveRequests, 0);
   assert.equal(events.at(-1)?.source, 'backup');
   assert.equal(events.at(-1)?.quality, '480p');
 
-  // 4. Once HD live turns clean, automatically upgrades from 480p back to HD live without page refresh.
   now.mock.mockImplementation(() => 41_000);
   state.pbpSeq = 13;
   state.hdAuthDirty = false;
-  await (await fetch(media)).text();
+  const next = await poll();
   // Let the non-blocking background HD probe finish before the next playlist poll.
   await new Promise((resolve) => setTimeout(resolve, 0));
-  const upgraded =
-    events.at(-1)?.quality === 'HD' ? windowAt(14) : await (await fetch(media)).text();
+  const upgraded = events.at(-1)?.quality === 'HD' ? next : await poll();
   assert.equal(upgraded, windowAt(14));
   assert.equal(events.at(-1)?.source, 'backup');
   assert.equal(events.at(-1)?.quality, 'HD');
