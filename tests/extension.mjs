@@ -1829,6 +1829,12 @@ try {
       canvas.getContext('2d').fillRect(0, 0, canvas.width, height);
     };
     draw(1080);
+    // play() fires its own waiting event, which can arrive after the first frame and be counted.
+    globalThis.addEventListener(
+      'waiting',
+      (event) => event.isTrusted && event.stopImmediatePropagation(),
+      true,
+    );
     video.srcObject = canvas.captureStream();
     void video.play();
     globalThis.drawFrame = draw;
