@@ -17,11 +17,13 @@ type KickSettings = {
 type PeacockSettings = {
   vod: boolean;
   live: boolean;
+  indicator: boolean;
 };
 
 type YouTubeSettings = {
   video: boolean;
   banners: boolean;
+  indicator: boolean;
   /** Creator channel IDs, because video URLs do not name the channel. */
   whitelist: string[];
 };
@@ -58,11 +60,13 @@ const DEFAULT_KICK: KickSettings = {
 const DEFAULT_PEACOCK: PeacockSettings = {
   vod: true,
   live: true,
+  indicator: false,
 };
 
 const DEFAULT_YOUTUBE: YouTubeSettings = {
   video: true,
   banners: true,
+  indicator: false,
   whitelist: [],
 };
 
@@ -188,8 +192,11 @@ function parsePeacockSettings(value: unknown): PeacockSettings | undefined {
   const candidate = value as Record<string, unknown>;
   const vod = candidate.vod ?? DEFAULT_PEACOCK.vod;
   const live = candidate.live ?? DEFAULT_PEACOCK.live;
-  if (typeof vod !== 'boolean' || typeof live !== 'boolean') return;
-  return { vod, live };
+  const indicator = candidate.indicator ?? DEFAULT_PEACOCK.indicator;
+  if (typeof vod !== 'boolean' || typeof live !== 'boolean' || typeof indicator !== 'boolean') {
+    return;
+  }
+  return { vod, live, indicator };
 }
 
 function parseYouTubeSettings(value: unknown): YouTubeSettings | undefined {
@@ -198,16 +205,18 @@ function parseYouTubeSettings(value: unknown): YouTubeSettings | undefined {
   const candidate = value as Record<string, unknown>;
   const video = candidate.video ?? DEFAULT_YOUTUBE.video;
   const banners = candidate.banners ?? DEFAULT_YOUTUBE.banners;
+  const indicator = candidate.indicator ?? DEFAULT_YOUTUBE.indicator;
   const whitelist = candidate.whitelist ?? [];
   if (
     typeof video !== 'boolean' ||
     typeof banners !== 'boolean' ||
+    typeof indicator !== 'boolean' ||
     !Array.isArray(whitelist) ||
     !whitelist.every(isYouTubeCreatorId)
   ) {
     return;
   }
-  return { video, banners, whitelist: [...new Set(whitelist)] };
+  return { video, banners, indicator, whitelist: [...new Set(whitelist)] };
 }
 
 function parsePausedSites(value: unknown): Settings['pausedUntil'] {

@@ -64,7 +64,7 @@ const kickUrl = 'https://kick.com/demo';
 const peacockUrl = 'https://www.peacocktv.com/watch';
 const json = (data) => ['application/json', JSON.stringify(data)];
 const responses = {
-  [youtubeUrl]: ['text/html', youtubePage],
+  [youtubeUrl]: ['text/html', youtubePage, "require-trusted-types-for 'script'"],
   'https://www.youtube.com/youtubei/v1/player?key=demo': json(adPlayer),
   'https://www.youtube.com/youtubei/v1/player?key=other': json({
     ...otherPlayer,
@@ -159,7 +159,7 @@ async function connect(url) {
     if (message.type === 'event') {
       if (message.method !== 'network.beforeRequestSent' || !message.params.isBlocked) return;
       const { request, url } = message.params.request;
-      const [contentType, body] = responses[url] ?? [];
+      const [contentType, body, policy] = responses[url] ?? [];
       void send('network.provideResponse', {
         request,
         statusCode: contentType ? 200 : 404,
@@ -167,6 +167,7 @@ async function connect(url) {
           ['content-type', contentType ?? 'text/plain'],
           ['access-control-allow-origin', '*'],
           ['cache-control', 'no-store'],
+          ...(policy ? [['content-security-policy', policy]] : []),
         ].map(([name, value]) => ({ name, value: { type: 'string', value } })),
         body: { type: 'string', value: body ?? '' },
       }).catch((error) => {
@@ -472,6 +473,19 @@ try {
   await waitFor(sessionRules, []);
   await waitFor(readAds, { ...blocked, inline: adPlayer });
   assert.equal(await readAdRequest(), '');
+
+  const readCard = () =>
+    evaluate(youtube, async () => {
+      const root = document.querySelector('[data-ta-ad-overlay="blocked"]')?.shadowRoot;
+      if (!root) return null;
+      const lines = [...root.querySelectorAll('.ta-card-text > *')].map((line) => line.textContent);
+      const { display } = getComputedStyle(root.querySelector('.ta-card'));
+      return { counted: /^[1-9]\d* ads? blocked$/.test(lines[0]), site: lines[1], display };
+    });
+  assert.equal(await readCard(), null);
+  await saveSettings({ youtube: { indicator: true } });
+  await waitFor(readCard, { counted: true, site: 'on youtube.com', display: 'flex' });
+  await waitFor(readCard, null);
 
   await saveSettings({ display: false });
   const twitch = await openTab(twitchUrl);

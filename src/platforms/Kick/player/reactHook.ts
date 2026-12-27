@@ -1,4 +1,4 @@
-import { OVERLAY_ATTR } from '../../../shared/overlay.ts';
+import { NOTIFICATION_ATTR } from '../../../shared/playerNotification.ts';
 
 interface ReactHook {
   memoizedState: unknown;
@@ -65,7 +65,7 @@ function getReactRoot(doc: Document): ReactFiber | null {
   const candidates: Node[] = [doc, doc.documentElement];
   if (doc.body) candidates.push(doc.body, ...doc.body.children);
   for (const node of candidates) {
-    if (node instanceof Element && node.hasAttribute(OVERLAY_ATTR)) continue;
+    if (node instanceof Element && node.hasAttribute(NOTIFICATION_ATTR)) continue;
     for (const key of Object.keys(node)) {
       if (!key.startsWith('__reactContainer$')) continue;
       const root = readContainerFiber(node, key);

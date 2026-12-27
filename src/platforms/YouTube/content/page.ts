@@ -73,7 +73,6 @@ function installYouTubePage(): void {
       id,
       state: 'blocking',
       source: event.source,
-      ...(event.adType ? { adType: event.adType } : {}),
       ...(savedSec !== undefined ? { savedSec } : {}),
     };
     window.postMessage({ youtubeAdblockerActivity: activity }, location.origin);

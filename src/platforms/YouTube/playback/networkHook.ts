@@ -115,10 +115,8 @@ function cleanResponse(parsed: unknown, url: string, ctx: YouTubeHookContext): u
     location.href,
   );
   if (source) {
-    const shorts = source === 'video' && classifyYouTubeRequest(url, location.href) === 'shorts';
     ctx.onBlocked({
       source,
-      ...(shorts ? { adType: 'shorts' } : {}),
       ...(savedSec ? { savedSec } : {}),
     });
   }
@@ -146,7 +144,6 @@ function attachXhrRewrite(xhr: XMLHttpRequest, request: XhrRequest, ctx: YouTube
     if (setResponse(xhr, request, text) && prunedCount > 0) {
       ctx.onBlocked({
         source: 'video',
-        ...(request.kind === 'shorts' ? { adType: 'shorts' } : {}),
         ...(savedSec ? { savedSec } : {}),
       });
     }
@@ -192,7 +189,6 @@ function installFetchHook(realm: Window, ctx: YouTubeHookContext): void {
           reported = true;
           ctx.onBlocked({
             source: 'video',
-            ...(kind === 'shorts' ? { adType: 'shorts' } : {}),
             ...(rewritten.savedSec ? { savedSec: rewritten.savedSec } : {}),
           });
         } else if (rewritten.savedSec) {

@@ -1,3 +1,4 @@
+import { createCardNotification } from '../../../shared/cardNotification.ts';
 import {
   createSettingsWatcher,
   createTabTracker,
@@ -5,15 +6,18 @@ import {
   serveStatus,
   watchNavigation,
 } from '../../../shared/bridge.ts';
-import { resolveLiveBlocking } from '../../../shared/live.ts';
 import { isRecord } from '../../../shared/record.ts';
 import { isActivity } from '../../../shared/types.ts';
 import { isTrustedPeacockAvatarUrl, peacockAssetFromUrl } from '../channel.ts';
 import type { PeacockRuntimeConfig } from '../playback/types.ts';
 
+const card = createCardNotification();
 const tracker = createTabTracker(
   () => peacockAssetFromUrl(location.href),
-  ({ blocked, state }, delta) => reportTabBadge({ blocked, delta, state }),
+  ({ blocked, state }, delta) => {
+    card.update(blocked, delta);
+    reportTabBadge({ blocked, delta, state });
+  },
 );
 tracker.report();
 
@@ -25,6 +29,7 @@ const settingsWatcher = createSettingsWatcher(
     tracker.sync();
     const active = settings.platforms.peacock;
     policy = { paused, vod: active && settings.peacock.vod, live: active && settings.peacock.live };
+    card.setEnabled(settings.peacock.indicator && !paused && (policy.vod || policy.live));
     window.postMessage({ peacockAdblockerSettings: policy }, location.origin);
   },
   tracker.report,
@@ -81,10 +86,8 @@ function readPeacockTitleInfo(asset?: string): { avatar?: string; displayName?: 
 
 serveStatus(() => {
   const asset = tracker.sync();
-  const current = tracker.current();
   return {
-    ...current,
-    live: current.state === 'blocking' ? resolveLiveBlocking(current.live) : undefined,
+    ...tracker.current(),
     adPlaying: false,
     ...readPeacockTitleInfo(asset),
   };

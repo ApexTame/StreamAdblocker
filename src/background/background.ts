@@ -18,7 +18,6 @@ import {
 } from '../shared/settings.ts';
 import {
   readAdCounts,
-  readLiveBlocking,
   sanitizeSavedSec,
   type ProtectionState,
   type TabStatus,
@@ -412,7 +411,6 @@ async function tabStatus(tabId: number): Promise<TabStatus> {
     blocked,
     ...(savedSec > 0 ? { savedSec } : {}),
     kinds: readAdCounts(current?.kinds),
-    live: state === 'blocking' ? readLiveBlocking(current?.live) : undefined,
     creatorId: isYouTubeCreatorId(current?.creatorId) ? current.creatorId : undefined,
     avatar,
     displayName,

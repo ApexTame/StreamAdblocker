@@ -1,4 +1,4 @@
-import { createAdShield } from '../../../shared/overlay.ts';
+import { createPlayerNotification } from '../../../shared/playerNotification.ts';
 import { savePageCache } from '../../../shared/pageCache.ts';
 import { readPauseHint } from '../../../shared/pause.ts';
 import { asRecord } from '../../../shared/record.ts';
@@ -108,13 +108,15 @@ function isValidWorkerReport(value: unknown): value is KickWorkerReport {
 let preferences = readPauseHint() > 0 ? DISABLED_KICK_PREFERENCES : readCachedPreferences();
 let cancellation = new AbortController();
 let stopPageWatchers = (): void => {};
-const shield = createAdShield({ currentId: () => kickChannelFromUrl(location.href) });
-shield.setEnabled(preferences.indicator && (preferences.live || preferences.vod));
+const notification = createPlayerNotification({
+  currentId: () => kickChannelFromUrl(location.href),
+});
+notification.setEnabled(preferences.indicator && (preferences.live || preferences.vod));
 
 const policy = (channel: string) => resolveKickPolicy(preferences, channel);
 
 function reportActivity(activity: Activity): void {
-  shield.report(activity);
+  notification.report(activity);
   window.postMessage({ kickAdblockerActivity: activity }, location.origin);
 }
 
@@ -312,7 +314,7 @@ window.addEventListener('pagehide', (event) => {
   cancellation.abort();
   stopPageWatchers();
   flushKickBlobRevokes();
-  shield.clear();
+  notification.clear();
 });
 
 window.addEventListener('message', (event) => {
@@ -326,7 +328,7 @@ window.addEventListener('message', (event) => {
   const next = incoming.paused === true ? DISABLED_KICK_PREFERENCES : saved;
   const changed = !preferencesEqual(next, preferences);
   preferences = next;
-  shield.setEnabled(next.indicator && (next.live || next.vod));
+  notification.setEnabled(next.indicator && (next.live || next.vod));
 
   if (changed) {
     cancellation.abort();

@@ -1,49 +1,40 @@
 import { formatResolution } from './format.ts';
-import {
-  isResolution,
-  type Activity,
-  type AdType,
-  type BlockSource,
-  type LiveBlocking,
-} from './types.ts';
+import { isResolution, type Activity, type AdType, type BlockSource } from './types.ts';
+
+export interface LiveBlocking {
+  source?: BlockSource;
+  adType?: AdType;
+  resolution?: string;
+  /** When the current ad break ends, if the site reports it, on the clock the caller uses. */
+  endsAt?: number;
+}
 
 const AD_TYPE_LABELS: Record<AdType, string> = {
-  preroll: 'Pre-roll ad',
-  midroll: 'Mid-roll ad',
-  commercial: 'Commercial',
-  csai: 'Client-side ad',
-  ssai: 'Stitched ad',
-  shorts: 'Shorts ad',
+  preroll: 'pre-roll ads',
+  midroll: 'mid-roll ads',
+  commercial: 'commercials',
+  csai: 'client-side ads',
+  ssai: 'stitched ads',
 };
 
-const SOURCE_AD_LABELS: Record<BlockSource, string> = {
-  backup: 'Stream ad',
-  archive: 'Stream ad',
-  blank: 'Stream ad',
-  embed: 'Commercial',
-  csai: 'Client-side ad',
-  live: 'Live ad',
-  vod: 'VOD ad',
-  video: 'Video ad',
-  endStream: 'End-of-stream ad',
-  banners: 'Banner ad',
+const SOURCE_LABELS: Partial<Record<BlockSource, string>> = {
+  backup: 'stream ads',
+  archive: 'stream ads',
+  blank: 'stream ads',
+  embed: 'commercials',
+  csai: 'client-side ads',
+  live: 'live ads',
+  vod: 'VOD ads',
 };
 
 // Playlist-derived estimates move in whole segments, so only a larger shift (such as a
 // chained ad break) moves an existing countdown.
 const LIVE_COUNTDOWN_DRIFT_MS = 8_000;
 
-export function liveAdLabel({ adType, source }: LiveBlocking): string | undefined {
-  if (adType) return AD_TYPE_LABELS[adType];
-  return source && SOURCE_AD_LABELS[source];
-}
-
-/** Names the ads for the in-player notice, such as "Blocking mid-roll ads". */
-export function describeBlockedAds(live?: LiveBlocking): string {
-  const label = live && liveAdLabel(live);
-  if (!label) return 'Blocking ads';
-  // Only the capital that starts a sentence goes, so "VOD" keeps its own.
-  return `Blocking ${label.replace(/^[A-Z](?=[a-z])/, (letter) => letter.toLowerCase())}s`;
+/** Names the ads for the player notification, such as "Blocking mid-roll ads". */
+export function describeBlockedAds({ adType, source }: LiveBlocking = {}): string {
+  const label = adType ? AD_TYPE_LABELS[adType] : source && SOURCE_LABELS[source];
+  return `Blocking ${label ?? 'ads'}`;
 }
 
 export function readPlaybackResolution(root: ParentNode = document): string | undefined {
@@ -68,7 +59,7 @@ export function readPlaybackResolution(root: ParentNode = document): string | un
 export function nextLiveBlocking(
   current: LiveBlocking | undefined,
   activity: Activity,
-  now = Date.now(),
+  now: number,
 ): LiveBlocking | undefined {
   if (activity.state !== 'blocking') return undefined;
   const sameSource = !activity.source || !current?.source || activity.source === current.source;

@@ -7,7 +7,6 @@ import {
   serveStatus,
   watchNavigation,
 } from '../../../shared/bridge.ts';
-import { resolveLiveBlocking } from '../../../shared/live.ts';
 import { asRecord } from '../../../shared/record.ts';
 import { isActivity, sanitizeSavedSec } from '../../../shared/types.ts';
 import { kickChannelFromUrl, normalizeKickChannelSlug, resolveKickAvatarUrl } from '../channel.ts';
@@ -181,10 +180,8 @@ function readKickChannelProfile(channel?: string): ChannelProfile {
 serveStatus(
   () => {
     const channel = syncChannel();
-    const current = tracker.current();
     return {
-      ...current,
-      live: current.state === 'blocking' ? resolveLiveBlocking(current.live) : undefined,
+      ...tracker.current(),
       adPlaying: false,
       ...readKickChannelProfile(channel),
     };

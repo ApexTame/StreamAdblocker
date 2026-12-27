@@ -170,46 +170,15 @@ test('a failed banner stylesheet retries on re-enable and a successful one is re
   assert.equal(attempts, 2);
 });
 
-test('tab status keeps validated live details only while actively blocking', async () => {
-  const endsAt = Date.now() + 45_000;
-  readCounters = async () => ({
-    channel: 'abcdef',
-    state: 'blocking',
-    blocked: 1,
-    kinds: { video: 1 },
-    live: { source: 'video', adType: 'ssai', resolution: '1080p', endsAt },
-  });
-  const active = (await send({ type: 'status', tabId: tab.id })) as {
-    state: string;
-    live?: unknown;
-  };
-  assert.equal(active.state, 'blocking');
-  assert.deepEqual(active.live, {
-    source: 'video',
-    adType: 'ssai',
-    resolution: '1080p',
-    endsAt,
-  });
-
-  readCounters = async () => ({
-    channel: 'abcdef',
-    state: 'ready',
-    blocked: 1,
-    savedSec: 28.4,
-    live: { source: 'video', resolution: '1080p' },
-  });
-  const idle = (await send({ type: 'status', tabId: tab.id })) as {
-    state: string;
-    savedSec?: number;
-    live?: unknown;
-  };
-  assert.equal(idle.state, 'ready');
-  assert.equal(idle.savedSec, 28.4);
-  assert.equal(idle.live, undefined);
-
-  readCounters = async () => ({ channel: 'abcdef', state: 'ready', blocked: 1, savedSec: -5 });
-  const invalidSaved = (await send({ type: 'status', tabId: tab.id })) as { savedSec?: number };
-  assert.equal(invalidSaved.savedSec, undefined);
+test('tab status keeps only a valid saved time', async () => {
+  for (const [savedSec, expected] of [
+    [28.4, 28.4],
+    [-5, undefined],
+  ] as const) {
+    readCounters = async () => ({ channel: 'abcdef', state: 'ready', blocked: 1, savedSec });
+    const current = (await send({ type: 'status', tabId: tab.id })) as { savedSec?: number };
+    assert.equal(current.savedSec, expected);
+  }
 });
 
 test('badge reports batch blocked counts and validated time saved into storage', async (t) => {

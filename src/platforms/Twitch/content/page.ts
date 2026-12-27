@@ -8,7 +8,7 @@ import {
 } from '../../../api/Twitch/gql.ts';
 import { inspectGqlResponse } from '../../../api/Twitch/profile.ts';
 import { addBounded, setBounded } from '../../../shared/bounded.ts';
-import { createAdShield } from '../../../shared/overlay.ts';
+import { createPlayerNotification } from '../../../shared/playerNotification.ts';
 import { readPauseHint } from '../../../shared/pause.ts';
 import { isRecord } from '../../../shared/record.ts';
 import type { Activity } from '../../../shared/types.ts';
@@ -46,7 +46,7 @@ function installTwitchPage(): void {
   const subscribedChannels = new Set<string>();
   const playbackPolicies = new Map<string, boolean>();
   const channelProfiles = new Map<string, { avatar?: string; displayName?: string }>();
-  const shield = createAdShield({
+  const notification = createPlayerNotification({
     currentId: () => channelFromUrl(location.href),
     ttlMs: 12_000,
   });
@@ -129,7 +129,7 @@ function installTwitchPage(): void {
     } else if (outgoing.state === 'idle' && catchUp?.channel === outgoing.id) {
       catchUp.until ??= Date.now() + 10_000;
     }
-    shield.report(outgoing);
+    notification.report(outgoing);
     window.postMessage({ twitchAdblockerActivity: outgoing }, location.origin);
   }
 
@@ -168,7 +168,7 @@ function installTwitchPage(): void {
       catchUp = undefined;
       hermesOverlapDebt = undefined;
       clearHermes();
-      shield.clear();
+      notification.clear();
       if (bypass && route) reportActivity({ id: route, state: 'idle' });
     } else {
       for (const [channel, previous] of playbackPolicies) {
@@ -332,7 +332,7 @@ function installTwitchPage(): void {
     paused = incoming.paused || !incoming.stream;
     whitelist = new Set(incoming.whitelist.map((channel) => channel.toLowerCase()));
     syncPolicy();
-    shield.setEnabled(incoming.indicator);
+    notification.setEnabled(incoming.indicator);
   });
 
   const stopGapJumper = startGapJumper({

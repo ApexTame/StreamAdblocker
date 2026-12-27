@@ -13,11 +13,10 @@ import {
   type PlatformTotals,
   type Settings,
 } from '../../shared/settings.ts';
-import { readAdCounts, readLiveBlocking, STATUS_PORT, type TabStatus } from '../../shared/types.ts';
+import { readAdCounts, STATUS_PORT, type TabStatus } from '../../shared/types.ts';
 import { nextPauseChange } from './pause.ts';
 import { sameTarget, targetForTab, type PopupTarget } from './power.ts';
 import { findReloadTarget, type ReloadTarget } from './reload.ts';
-import { nextLiveTick } from './tabSummary.ts';
 
 function readStatus(value: unknown): TabStatus | null {
   if (!isRecord(value)) return null;
@@ -43,7 +42,6 @@ function readStatus(value: unknown): TabStatus | null {
     ...(savedSec > 0 ? { savedSec } : {}),
     adPlaying,
     kinds: readAdCounts(value.kinds),
-    live: state === 'blocking' ? readLiveBlocking(value.live) : undefined,
     creatorId: typeof creatorId === 'string' ? creatorId : undefined,
     displayName: typeof displayName === 'string' ? displayName : undefined,
     avatar: typeof avatar === 'string' ? avatar : undefined,
@@ -186,17 +184,6 @@ function usePauseClock(settings?: Settings) {
   }, [settings, now]);
 }
 
-/** Renders again whenever the seconds left of an active ad break change. */
-function useLiveClock(endsAt?: number) {
-  const [now, setNow] = useState(0);
-  useEffect(() => {
-    const next = nextLiveTick(endsAt);
-    if (next === undefined) return;
-    const timer = window.setTimeout(() => setNow(Date.now()), next);
-    return () => window.clearTimeout(timer);
-  }, [endsAt, now]);
-}
-
 export function usePopupState() {
   const [opened, setOpened] = useState<Settings>();
   const [saved, setSaved] = useState<Settings>();
@@ -209,12 +196,7 @@ export function usePopupState() {
   const id = tab?.id;
   const url = tab?.url;
   const creatorId = tab?.status?.creatorId;
-  const liveEndsAt =
-    tab?.status?.state === 'blocking' && !tab.status.adPlaying
-      ? tab.status.live?.endsAt
-      : undefined;
   usePauseClock(settings);
-  useLiveClock(liveEndsAt);
 
   useEffect(() => {
     readSettings().then(setOpened, () => setError('Could not load settings.'));

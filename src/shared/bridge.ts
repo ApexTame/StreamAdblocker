@@ -1,5 +1,4 @@
 import { api } from './api.ts';
-import { nextLiveBlocking } from './live.ts';
 import {
   allowBanners,
   parsePausedUntil,
@@ -23,7 +22,6 @@ import {
   type Activity,
   type AdCounts,
   type AdKind,
-  type LiveBlocking,
 } from './types.ts';
 
 interface BadgeReport {
@@ -85,7 +83,6 @@ interface TabStats {
   blocked: number;
   savedSec: number;
   kinds: AdCounts;
-  live?: LiveBlocking | undefined;
 }
 
 const BLOCKING_IDLE_MS = 6_000;
@@ -114,9 +111,8 @@ export function createTabTracker(
 
   function settle(): void {
     window.clearTimeout(idleTimer);
-    if (stats.state === 'ready' && !stats.live) return;
+    if (stats.state === 'ready') return;
     stats.state = 'ready';
-    stats.live = undefined;
     report(stats, 0, 0);
   }
 
@@ -155,7 +151,6 @@ export function createTabTracker(
         return;
       }
       stats.state = 'blocking';
-      stats.live = nextLiveBlocking(stats.live, activity);
       count(
         isAdKind(activity.source) ? activity.source : undefined,
         sanitizeSavedSec(activity.savedSec),
@@ -264,7 +259,7 @@ export function createSettingsWatcher(
 }
 
 const POPUP_CHECK_MS = 1_000;
-const LIVE_UPDATE_MS = 200;
+const NOTIFY_MS = 200;
 
 /** Answers the popup, and while it is open also tells it when the page shows something else. */
 export function serveStatus(
@@ -306,10 +301,7 @@ export function serveStatus(
     const schedule = (delay = POPUP_CHECK_MS): void => {
       timer ??= window.setTimeout(check, delay);
     };
-    const notify = (): void => schedule(LIVE_UPDATE_MS);
-    const onVideo = (event: Event): void => {
-      if ((event.target as { tagName?: string } | null)?.tagName === 'VIDEO') notify();
-    };
+    const notify = (): void => schedule(NOTIFY_MS);
     const observer = new MutationObserver(() => schedule(POPUP_CHECK_MS));
     observer.observe(document, {
       subtree: true,
@@ -317,13 +309,9 @@ export function serveStatus(
       characterData: true,
       attributeFilter: ['src'],
     });
-    document.addEventListener('resize', onVideo, true);
-    document.addEventListener('loadedmetadata', onVideo, true);
     activePorts.add(notify);
     port.onDisconnect.addListener(() => {
       activePorts.delete(notify);
-      document.removeEventListener('resize', onVideo, true);
-      document.removeEventListener('loadedmetadata', onVideo, true);
       observer.disconnect();
       window.clearTimeout(timer);
     });

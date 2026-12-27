@@ -175,7 +175,7 @@ test('stitched ads survive throttled checks and retry only safe ad seeks until a
   tick(3000);
   assert.deepEqual(seeks, [15, 15]);
   assert.equal(state.video.currentTime, 2);
-  assert.deepEqual(events, [{ source: 'video', adType: 'ssai', savedSec: 13 }]);
+  assert.deepEqual(events, [{ source: 'video', savedSec: 13 }]);
   state.debug = 'SSAP, CONTENT';
   tick(700);
   state.debug = 'SSAP, AD';
@@ -337,7 +337,7 @@ test('failed SSAP seeks credit nothing while consecutive ads in a pod each credi
     throw new Error('seek failed');
   };
   start();
-  assert.deepEqual(events, [{ source: 'video', adType: 'ssai' }]);
+  assert.deepEqual(events, [{ source: 'video' }]);
   state.debug = 'SSAP, CONTENT';
   tick(700);
 

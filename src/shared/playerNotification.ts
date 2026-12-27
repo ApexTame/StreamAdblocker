@@ -1,11 +1,16 @@
 import { formatTime } from './format.ts';
-import { describeBlockedAds, nextLiveBlocking, resolveLiveBlocking } from './live.ts';
-import type { Activity, LiveBlocking } from './types.ts';
+import {
+  describeBlockedAds,
+  nextLiveBlocking,
+  resolveLiveBlocking,
+  type LiveBlocking,
+} from './live.ts';
+import type { Activity } from './types.ts';
 
-declare const OVERLAY_HTML: string;
-declare const OVERLAY_CSS: string;
+declare const PLAYER_HTML: string;
+declare const PLAYER_CSS: string;
 
-export const OVERLAY_ATTR = 'data-ta-ad-overlay';
+export const NOTIFICATION_ATTR = 'data-ta-ad-overlay';
 
 const PLAYER_CONTAINER_SELECTOR = [
   '.video-player__container',
@@ -25,15 +30,15 @@ function setText(element: Element | null, text: string): void {
 
 function mountOverlay(player: HTMLElement) {
   const host = document.createElement('div');
-  host.setAttribute(OVERLAY_ATTR, 'blocking');
+  host.setAttribute(NOTIFICATION_ATTR, 'blocking');
   const shadow = host.attachShadow({ mode: 'open' });
   if (!styles) {
     styles = new CSSStyleSheet();
-    styles.replaceSync(OVERLAY_CSS);
+    styles.replaceSync(PLAYER_CSS);
   }
   shadow.adoptedStyleSheets = [styles];
   // Only the local, build-time React template is inserted here.
-  shadow.innerHTML = OVERLAY_HTML;
+  shadow.innerHTML = PLAYER_HTML;
   const ads = shadow.querySelector('.ta-badge-ads');
   const quality = shadow.querySelector('.ta-badge-quality');
   const time = shadow.querySelector('time');
@@ -81,13 +86,13 @@ function findActivePlayer(): HTMLElement | undefined {
   return selected;
 }
 
-interface AdShield {
+interface PlayerNotification {
   report(activity: Activity): void;
   setEnabled(value: boolean): void;
   clear(): void;
 }
 
-interface AdShieldOptions {
+interface PlayerNotificationOptions {
   currentId: () => string | undefined;
   ttlMs?: number;
 }
@@ -108,7 +113,7 @@ export function nextOverlayActivity(
   now: number,
   ttlMs: number,
 ): OverlayActivity {
-  // Hidden or disabled notices don't tick, so a past break can still be in memory.
+  // Hidden or disabled notifications don't tick, so a past break can still be in memory.
   const previous = current?.id === event.id && now < current.expires ? current : undefined;
   return {
     id: event.id,
@@ -118,7 +123,10 @@ export function nextOverlayActivity(
   };
 }
 
-export function createAdShield({ currentId, ttlMs = 6_000 }: AdShieldOptions): AdShield {
+export function createPlayerNotification({
+  currentId,
+  ttlMs = 6_000,
+}: PlayerNotificationOptions): PlayerNotification {
   let enabled = false;
   let activity: OverlayActivity | undefined;
   let overlay: ReturnType<typeof mountOverlay> | undefined;
@@ -129,7 +137,7 @@ export function createAdShield({ currentId, ttlMs = 6_000 }: AdShieldOptions): A
     timer = undefined;
   }
 
-  // Nobody sees the notice in a hidden tab, and showing the tab again brings it up to date.
+  // Nobody sees it in a hidden tab, and showing the tab again brings it up to date.
   function startTicking() {
     if (!document.hidden) timer ??= window.setInterval(tick, OVERLAY_TICK_MS);
   }

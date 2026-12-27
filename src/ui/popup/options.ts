@@ -12,7 +12,7 @@ export interface PlatformOption {
   /** What the switch blocks, as far as the page counts it. */
   kind?: AdKind;
   disabled?: boolean;
-  /** The in-player notice applies to open tabs without a reload. */
+  /** A notification applies to open tabs without a reload. */
   notice?: boolean;
   /** The site settles the ads when playback starts, so a running stream keeps them. */
   fromStart?: boolean;
@@ -121,6 +121,15 @@ function peacockOptions(settings: Settings): PlatformOption[] {
       checked: peacock.live,
       set: (live) => ({ ...settings, peacock: { ...peacock, live } }),
     },
+    {
+      id: 'peacock-indicator',
+      icon: 'notice',
+      label: 'Notification',
+      checked: peacock.indicator,
+      disabled: !peacock.vod && !peacock.live,
+      notice: true,
+      set: (indicator) => ({ ...settings, peacock: { ...peacock, indicator } }),
+    },
   ];
 }
 
@@ -142,6 +151,15 @@ function youtubeOptions(settings: Settings): PlatformOption[] {
       kind: 'banners',
       checked: youtube.banners,
       set: (banners) => ({ ...settings, youtube: { ...youtube, banners } }),
+    },
+    {
+      id: 'youtube-indicator',
+      icon: 'notice',
+      label: 'Notification',
+      checked: youtube.indicator,
+      disabled: !youtube.video && !youtube.banners,
+      notice: true,
+      set: (indicator) => ({ ...settings, youtube: { ...youtube, indicator } }),
     },
   ];
 }

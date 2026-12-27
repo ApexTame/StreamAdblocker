@@ -8,7 +8,7 @@ const WARMUP_ROUNDS = 4;
 const ROUNDS = 24;
 const POPUP_VISITS = 10;
 const PAUSE_CYCLES = 5;
-// Allow the 10 s Blob revokes and Twitch's 12 s notice (plus one tick) to finish.
+// Allow the 10 s Blob revokes and Twitch's 12 s player notification (plus one tick) to finish.
 const SETTLE_MS = 13_500;
 
 const cdn = 'https://test.playlist.ttvnw.net/';
@@ -455,7 +455,13 @@ async function pauseAll(popup, until) {
   const saved = await popup.evaluate(async (end) => {
     const stored = await chrome.storage.local.get({ stream: true, display: true, whitelist: [] });
     const pausedUntil = { twitch: end, kick: end, peacock: end, youtube: end };
-    return chrome.runtime.sendMessage({ ...stored, indicator: true, pausedUntil });
+    return chrome.runtime.sendMessage({
+      ...stored,
+      indicator: true,
+      peacock: { indicator: true },
+      youtube: { indicator: true },
+      pausedUntil,
+    });
   }, until);
   assert.equal(saved, true);
 }

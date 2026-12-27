@@ -546,7 +546,6 @@ function inspectPlayer(state: ShieldState, ctx: YouTubeHookContext): boolean {
     if (entering || savedSec !== undefined) {
       ctx.onBlocked({
         source: 'video',
-        ...(adClass ? {} : { adType: 'ssai' }),
         ...(savedSec !== undefined ? { savedSec } : {}),
         ...(!entering ? { timeOnly: true } : {}),
       });

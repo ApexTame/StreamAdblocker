@@ -80,7 +80,7 @@ export function installHermesObserver({
   }
 
   // Passively observe Twitch Hermes commercial notifications so ad breaks prevented
-  // upfront by the embed token rewrite still surface in the badge and player notice.
+  // upfront by the embed token rewrite still surface in the badge and player notification.
   window.WebSocket = new Proxy(window.WebSocket, {
     construct(WebSocketCtor, args, target) {
       const ws: WebSocket = Reflect.construct(WebSocketCtor, args, target);

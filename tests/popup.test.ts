@@ -15,7 +15,7 @@ import {
   targetForTab,
 } from '../src/ui/popup/power.ts';
 import { addedFilters, findReloadTarget } from '../src/ui/popup/reload.ts';
-import { describeLiveBlocking, nextLiveTick, summarizeTab } from '../src/ui/popup/tabSummary.ts';
+import { summarizeTab } from '../src/ui/popup/tabSummary.ts';
 
 const settings = parseSettings({ stream: true, display: true, indicator: false, whitelist: [] })!;
 const status: TabStatus = { state: 'ready', adPlaying: false, blocked: 0, kinds: {} };
@@ -31,8 +31,12 @@ test('every popup option flips only its own setting and stays valid', () => {
       'kick-banners': 'banners',
       'kick-indicator': 'indicator',
     },
-    peacock: { 'peacock-vod': 'vod', 'peacock-live': 'live' },
-    youtube: { 'youtube-video': 'video', 'youtube-banners': 'banners' },
+    peacock: { 'peacock-vod': 'vod', 'peacock-live': 'live', 'peacock-indicator': 'indicator' },
+    youtube: {
+      'youtube-video': 'video',
+      'youtube-banners': 'banners',
+      'youtube-indicator': 'indicator',
+    },
   };
   for (const { id } of PLATFORMS) {
     const options = platformOptions(settings, id);
@@ -151,7 +155,7 @@ test('global power reflects effective filters and can resume all sites', () => {
     display: false,
     indicator: true,
     kick: { ...settings.kick, live: false, vod: false, banners: false, endStream: false },
-    peacock: { live: false, vod: false },
+    peacock: { ...settings.peacock, live: false, vod: false },
     youtube: { ...settings.youtube, video: false, banners: false },
   };
   assert.equal(isBlockingHere(noFilters, 'all'), false);
@@ -352,78 +356,6 @@ test('tab status reads as one plain sentence', (t) => {
   const home = { platform: 'peacock', channel: undefined } as const;
   assert.equal(summarizeTab(home, true).text, 'Checking this tab…');
   assert.equal(summarizeTab({ ...home, status }, false).text, 'Ads can show on Peacock');
-});
-
-test('live blocking details format ad type, method, resolution and countdown cleanly', () => {
-  assert.equal(describeLiveBlocking(undefined, NOW), undefined);
-  assert.deepEqual(
-    describeLiveBlocking(
-      { source: 'backup', adType: 'midroll', resolution: '1080p', endsAt: NOW + 102_000 },
-      NOW,
-    ),
-    {
-      adType: 'Mid-roll ad',
-      method: 'Live backup',
-      resolution: '1080p',
-      remaining: '1:42 left',
-    },
-  );
-  assert.deepEqual(
-    describeLiveBlocking(
-      { source: 'archive', adType: 'preroll', resolution: '720p', endsAt: NOW },
-      NOW,
-    ),
-    {
-      adType: 'Pre-roll ad',
-      method: 'Archive',
-      resolution: '720p',
-      remaining: 'Ending…',
-    },
-  );
-  assert.deepEqual(
-    describeLiveBlocking({ source: 'blank', adType: 'midroll', endsAt: NOW + 8_200 }, NOW),
-    {
-      adType: 'Mid-roll ad',
-      method: 'Blank fallback',
-      remaining: '0:09 left',
-    },
-  );
-  assert.deepEqual(
-    describeLiveBlocking(
-      { source: 'embed', adType: 'commercial', resolution: '1080p', endsAt: NOW + 180_000 },
-      NOW,
-    ),
-    {
-      adType: 'Commercial',
-      method: 'Clean stream',
-      resolution: '1080p',
-      remaining: '3:00 left',
-    },
-  );
-  assert.deepEqual(describeLiveBlocking({ source: 'csai', resolution: '1080p' }, NOW), {
-    adType: 'Client-side ad',
-    method: 'Stripped',
-    resolution: '1080p',
-  });
-  assert.deepEqual(
-    describeLiveBlocking({ source: 'vod', adType: 'preroll', resolution: '1080p' }, NOW),
-    { adType: 'Pre-roll ad', method: 'VOD', resolution: '1080p' },
-  );
-  assert.deepEqual(
-    describeLiveBlocking({ source: 'video', adType: 'ssai', resolution: '1440p' }, NOW),
-    { adType: 'Stitched ad', method: 'Skipped', resolution: '1440p' },
-  );
-  assert.deepEqual(
-    describeLiveBlocking({ source: 'video', adType: 'shorts', resolution: '1080p' }, NOW),
-    { adType: 'Shorts ad', resolution: '1080p' },
-  );
-  assert.deepEqual(describeLiveBlocking({ source: 'banners' }, NOW), { adType: 'Banner ad' });
-
-  assert.equal(nextLiveTick(undefined, NOW), undefined);
-  assert.equal(nextLiveTick(NOW, NOW), undefined);
-  assert.equal(nextLiveTick(NOW - 500, NOW), undefined);
-  assert.equal(nextLiveTick(NOW + 350, NOW), 351);
-  assert.equal(nextLiveTick(NOW + 5_000, NOW), 1_001);
 });
 
 test('counts from a page only keep known kinds and whole numbers', () => {

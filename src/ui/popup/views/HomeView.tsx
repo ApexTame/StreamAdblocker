@@ -12,7 +12,7 @@ import { ThemeButton } from '../../components/ThemeButton.tsx';
 import { isPlatformBlocking, platformOptions, setPlatformEnabled } from '../options.ts';
 import { readPause, setPause } from '../pause.ts';
 import { canTogglePower, isBlockingHere, setBlockingHere, type PopupTarget } from '../power.ts';
-import { describeLiveBlocking, summarizeTab } from '../tabSummary.ts';
+import { summarizeTab } from '../tabSummary.ts';
 
 interface HomeViewProps {
   settings: Settings;
@@ -57,10 +57,6 @@ export function HomeView({
   const pausedUntil = tab ? readPause(settings, tab.platform) : 0;
   const paused = on && pausedUntil > 0;
   const active = canToggle && on && !paused;
-  const live =
-    active && tab?.status?.state === 'blocking' && !tab.status.adPlaying
-      ? describeLiveBlocking(tab.status.live)
-      : undefined;
 
   function togglePower() {
     const next = paused ? settings : setBlockingHere(settings, !on, target);
@@ -90,7 +86,6 @@ export function HomeView({
         on={active}
         paused={paused}
         summary={summarizeTab(target, on, pausedUntil)}
-        live={live}
         busy={busy}
         onToggle={canToggle ? togglePower : undefined}
       />

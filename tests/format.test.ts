@@ -14,19 +14,14 @@ import {
   readPlaybackResolution,
   resolveLiveBlocking,
 } from '../src/shared/live.ts';
-import { nextOverlayActivity } from '../src/shared/overlay.ts';
+import { nextOverlayActivity } from '../src/shared/playerNotification.ts';
 import {
   parsePlatformDurations,
   parsePlatformTotals,
   parseSettings,
   sanitizeDuration,
 } from '../src/shared/settings.ts';
-import {
-  isActivity,
-  isAdBlockedEvent,
-  readLiveBlocking,
-  sanitizeSavedSec,
-} from '../src/shared/types.ts';
+import { isActivity, isAdBlockedEvent, sanitizeSavedSec } from '../src/shared/types.ts';
 
 test('formatBadgeCount formats toolbar counts compactly', () => {
   assert.equal(formatBadgeCount(0), '');
@@ -77,7 +72,7 @@ test('formatStatCount, formatTime, and formatChannelName stay clean across edge 
   assert.equal(formatDuration(172_800), '2d');
 });
 
-test('a notice keeps its countdown until expiry or a new break', () => {
+test('a player notification keeps its countdown until expiry or a new break', () => {
   const event = { id: 'demo', state: 'blocking' } as const;
   const first = nextOverlayActivity(undefined, { ...event, remainingSec: 15 }, 0, 6_000);
   const sameBreak = nextOverlayActivity(first, { ...event, remainingSec: 12 }, 5_000, 6_000);
@@ -92,7 +87,7 @@ test('a notice keeps its countdown until expiry or a new break', () => {
   assert.equal(nextOverlayActivity(first, { ...event, id: 'other' }, 500, 6_000).start, 500);
 });
 
-test('a notice names the ads it blocks and drops what a new break does not know', () => {
+test('a player notification names the ads it blocks and drops what a new break does not know', () => {
   assert.equal(describeBlockedAds(), 'Blocking ads');
   assert.equal(describeBlockedAds({ resolution: '1080p' }), 'Blocking ads');
   for (const [live, text] of [
@@ -118,6 +113,8 @@ test('parseSettings preserves legacy storage and validates multi-platform flags'
   assert.deepEqual(migrated.whitelist, ['demo']);
   assert.equal(migrated.indicator, true);
   assert.equal(migrated.kick.indicator, false);
+  assert.equal(migrated.peacock.indicator, false);
+  assert.equal(migrated.youtube.indicator, false);
   assert.equal(migrated.display, false);
   assert.deepEqual(migrated.platforms, { twitch: true, kick: true, peacock: true, youtube: true });
   assert.deepEqual(migrated.pausedUntil, { twitch: 0, kick: 0, peacock: 0, youtube: 0 });
@@ -132,8 +129,8 @@ test('parseSettings preserves legacy storage and validates multi-platform flags'
       indicator: true,
       whitelist: ['Kick_Demo'],
     },
-    peacock: { vod: true, live: false },
-    youtube: { video: true, banners: false, whitelist: [] },
+    peacock: { vod: true, live: false, indicator: true },
+    youtube: { video: true, banners: false, indicator: true, whitelist: [] },
   };
   assert.deepEqual(parseSettings(structuredClone(saved)), {
     ...saved,
@@ -207,7 +204,7 @@ test('activity reports reject unknown sources and invalid IDs', () => {
     assert.equal(isActivity({ ...event, source }), true);
   }
   assert.equal(isActivity({ ...event, source: 'other' }), false);
-  for (const adType of ['preroll', 'midroll', 'commercial', 'csai', 'ssai', 'shorts']) {
+  for (const adType of ['preroll', 'midroll', 'commercial', 'csai', 'ssai']) {
     assert.equal(isActivity({ ...event, adType, resolution: '1080p' }), true);
   }
   assert.equal(isActivity({ ...event, adType: 'unknown' }), false);
@@ -288,38 +285,13 @@ test('live blocking state stabilizes countdowns, validates boundaries, and prefe
   );
   assert.deepEqual(
     nextLiveBlocking(
-      { source: 'video', adType: 'shorts', resolution: '1080p' },
+      { source: 'video', adType: 'preroll', resolution: '1080p' },
       { id: 'demo', state: 'blocking', source: 'banners' },
       now,
     ),
     { source: 'banners' },
   );
   assert.equal(nextLiveBlocking(chained, { id: 'demo', state: 'idle' }, now), undefined);
-
-  // readLiveBlocking rejects bogus timestamps, unknown sources, and malformed resolutions.
-  assert.deepEqual(
-    readLiveBlocking(
-      {
-        source: 'backup',
-        adType: 'preroll',
-        resolution: '720p',
-        endsAt: now + 30_000,
-      },
-      now,
-    ),
-    { source: 'backup', adType: 'preroll', resolution: '720p', endsAt: now + 30_000 },
-  );
-  assert.equal(
-    readLiveBlocking(
-      { source: 'invalid', adType: 'other', resolution: 'huge', endsAt: now + 60 * 60_000 },
-      now,
-    ),
-    undefined,
-  );
-  assert.deepEqual(readLiveBlocking({ source: 'backup', endsAt: now - 5_000 }, now), {
-    source: 'backup',
-    endsAt: now - 5_000,
-  });
 
   // Actual <video> selection prefers actively playing largest player and handles portrait Shorts.
   const root = (videos: Partial<HTMLVideoElement>[]) =>

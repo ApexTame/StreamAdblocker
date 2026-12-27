@@ -6,7 +6,8 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import * as sass from 'sass';
 import { build, defineConfig, type Plugin } from 'vite';
 import { createManifest } from './manifest.ts';
-import { BlockingBadge } from './src/ui/components/BlockingBadge.tsx';
+import { CardNotification } from './src/ui/components/CardNotification.tsx';
+import { PlayerNotification } from './src/ui/components/PlayerNotification.tsx';
 import { getOutDir, r, type BrowserTarget } from './vite.utils.ts';
 
 const browserVersions = ['chrome120', 'firefox142'];
@@ -56,9 +57,14 @@ async function bundleScripts(): Promise<Record<string, string>> {
     bundleIife('src/platforms/Twitch/content/worker.ts'),
     bundleIife('src/platforms/Kick/content/worker.ts'),
   ]);
-  const overlay = {
-    OVERLAY_HTML: JSON.stringify(renderToStaticMarkup(createElement(BlockingBadge))),
-    OVERLAY_CSS: JSON.stringify(compileScss('overlay.scss')),
+  const player = {
+    PLAYER_HTML: JSON.stringify(renderToStaticMarkup(createElement(PlayerNotification))),
+    PLAYER_CSS: JSON.stringify(compileScss('player-notification.scss')),
+  };
+  const mark = await readFile(r('src/assets/icons/mark.svg'), 'utf8');
+  const card = {
+    CARD_HTML: JSON.stringify(renderToStaticMarkup(createElement(CardNotification, { mark }))),
+    CARD_CSS: JSON.stringify(compileScss('card-notification.scss')),
   };
 
   const scripts = {
@@ -66,16 +72,16 @@ async function bundleScripts(): Promise<Record<string, string>> {
     'content/twitch-bridge.js': bundleIife('src/platforms/Twitch/content/bridge.ts'),
     'content/twitch-page.js': bundleIife('src/platforms/Twitch/content/page.ts', {
       WORKER_SOURCE: JSON.stringify(twitchWorker),
-      ...overlay,
+      ...player,
     }),
     'content/kick-bridge.js': bundleIife('src/platforms/Kick/content/bridge.ts'),
     'content/kick-page.js': bundleIife('src/platforms/Kick/content/page.ts', {
       KICK_WORKER_SOURCE: JSON.stringify(kickWorker),
-      ...overlay,
+      ...player,
     }),
-    'content/peacock-bridge.js': bundleIife('src/platforms/Peacock/content/bridge.ts'),
+    'content/peacock-bridge.js': bundleIife('src/platforms/Peacock/content/bridge.ts', card),
     'content/peacock-page.js': bundleIife('src/platforms/Peacock/content/page.ts'),
-    'content/youtube-bridge.js': bundleIife('src/platforms/YouTube/content/bridge.ts'),
+    'content/youtube-bridge.js': bundleIife('src/platforms/YouTube/content/bridge.ts', card),
     'content/youtube-page.js': bundleIife('src/platforms/YouTube/content/page.ts'),
   };
 

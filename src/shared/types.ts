@@ -2,11 +2,10 @@ import { isRecord } from './record.ts';
 
 const AD_KINDS = ['video', 'live', 'vod', 'endStream', 'banners'] as const;
 const BLOCK_SOURCES = ['backup', 'archive', 'blank', 'csai', 'embed', ...AD_KINDS] as const;
-const AD_TYPES = ['preroll', 'midroll', 'commercial', 'csai', 'ssai', 'shorts'] as const;
+const AD_TYPES = ['preroll', 'midroll', 'commercial', 'csai', 'ssai'] as const;
 const sources = new Set<string>(BLOCK_SOURCES);
 const adTypes = new Set<string>(AD_TYPES);
 const RESOLUTION_RE = /^(?:\d{2,4}p|HD)$/;
-const MAX_LIVE_REMAINING_MS = 15 * 60_000;
 export const MAX_AD_DURATION_SEC = 600;
 const MAX_SAVED_SEC = 1_800;
 
@@ -34,14 +33,6 @@ export interface Activity {
   savedSec?: number;
 }
 
-export interface LiveBlocking {
-  source?: BlockSource;
-  adType?: AdType;
-  resolution?: string;
-  /** Wall-clock time (epoch ms) when the current ad break ends, if the site reports it. */
-  endsAt?: number;
-}
-
 interface AdBlockedEvent {
   kind: 'csai';
   id?: string;
@@ -58,8 +49,6 @@ export interface TabStatus {
   savedSec?: number | undefined;
   /** How much of it each switch blocked. */
   kinds: AdCounts;
-  /** Active blocking details shown in the popup while an ad is being blocked. */
-  live?: LiveBlocking | undefined;
   /** YouTube creator behind the current video, used by the allow list. */
   creatorId?: string | undefined;
   avatar?: string | undefined;
@@ -81,35 +70,6 @@ export function readAdCounts(value: unknown): AdCounts {
       ([kind, count]) => isAdKind(kind) && Number.isSafeInteger(count) && count > 0,
     ),
   );
-}
-
-export function readLiveBlocking(value: unknown, now = Date.now()): LiveBlocking | undefined {
-  if (!isRecord(value)) return undefined;
-  const source =
-    typeof value.source === 'string' && sources.has(value.source)
-      ? (value.source as BlockSource)
-      : undefined;
-  const adType =
-    typeof value.adType === 'string' && adTypes.has(value.adType)
-      ? (value.adType as AdType)
-      : undefined;
-  const resolution = isResolution(value.resolution) ? value.resolution : undefined;
-  const rawEndsAt = value.endsAt;
-  const endsAt =
-    typeof rawEndsAt === 'number' &&
-    Number.isSafeInteger(rawEndsAt) &&
-    rawEndsAt > 0 &&
-    rawEndsAt >= now - MAX_LIVE_REMAINING_MS &&
-    rawEndsAt <= now + MAX_LIVE_REMAINING_MS
-      ? rawEndsAt
-      : undefined;
-  if (!source && !adType && !resolution && endsAt === undefined) return undefined;
-  return {
-    ...(source ? { source } : {}),
-    ...(adType ? { adType } : {}),
-    ...(resolution ? { resolution } : {}),
-    ...(endsAt !== undefined ? { endsAt } : {}),
-  };
 }
 
 function isActivityId(value: unknown): value is string {

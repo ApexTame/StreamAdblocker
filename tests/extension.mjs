@@ -138,7 +138,12 @@ await context.route('https://**/*', async (route) => {
   const req = route.request();
   const url = req.url();
   const headers = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' };
-  const serve = (body, contentType = 'text/plain') => route.fulfill({ body, headers, contentType });
+  const serve = (body, contentType = 'text/plain', policy) =>
+    route.fulfill({
+      body,
+      headers: policy ? { ...headers, 'content-security-policy': policy } : headers,
+      contentType,
+    });
   const serveJson = (data) => serve(JSON.stringify(data), 'application/json');
   if (url.endsWith('/xhr-control')) return serve('native-control');
   if (url === 'https://www.twitch.tv/hold') {
@@ -225,6 +230,7 @@ await context.route('https://**/*', async (route) => {
     return serve(
       '<title>Law & Order: Special Victims Unit - Peacock</title><div class="playback-container" style="width:800px;height:450px"><video></video></div>',
       'text/html',
+      "img-src 'self'; style-src 'self' 'unsafe-inline'",
     );
   }
   if (url === 'https://www.youtube.com/watch?v=dQw4w9WgXcQ') {
@@ -271,6 +277,7 @@ await context.route('https://**/*', async (route) => {
         document.documentElement.append(player);
       </script>`,
       'text/html',
+      "require-trusted-types-for 'script'",
     );
   }
   if (url.startsWith('https://www.youtube.com/youtubei/v1/player')) {
@@ -748,7 +755,7 @@ try {
   );
   assert.equal(await fromPage(), clean);
   await waitForBadge(twitchTabId, '4');
-  // Toggling Adblocker notification ON shows the notice immediately on an already-open tab (no reload needed).
+  // Turning the player notification on shows it immediately on an already-open tab (no reload needed).
   await toggle('indicator');
   await expectScripts();
   await badge.getByRole('status').getByText('Blocking stitched ads').waitFor();
@@ -864,7 +871,7 @@ try {
   );
   assert.deepEqual(compatChecks, { original: playerSource, subclass: true, result: clean });
 
-  // Hermes WebSocket commercial break surfaces badge + player notice even when embed playlist has zero ads.
+  // Hermes WebSocket commercial break surfaces badge + player notification even when embed playlist has zero ads.
   await page.reload();
   await evaluate(page, async () => {
     await globalThis.requestToken('demo', { 'X-Device-Id': 'dev-1' });
@@ -884,7 +891,7 @@ try {
   });
   await badge.getByText('Blocking commercials').waitFor();
   await badge.getByText('HD', { exact: true }).waitFor();
-  // Twitch's commercial length turns the notice timer into a countdown.
+  // Twitch's commercial length turns the notification timer into a countdown.
   const readSeconds = async () => {
     const [minutes, seconds] = (await badge.locator('time').textContent()).split(':').map(Number);
     return minutes * 60 + seconds;
@@ -968,9 +975,9 @@ try {
     kickVodFiltered.split('\n').filter((line) => line && !line.startsWith('#')),
     ['https://stream.kick.com/ivs/v1/10/media/hls/clean0.ts'],
   );
-  const kickNotice = kickPage.locator('[data-ta-ad-overlay="blocking"]');
-  await kickNotice.getByRole('status').getByText('Blocking pre-roll ads').waitFor();
-  // The notice shows the quality the video really plays, also when it changes during the break.
+  const kickNotification = kickPage.locator('[data-ta-ad-overlay="blocking"]');
+  await kickNotification.getByRole('status').getByText('Blocking pre-roll ads').waitFor();
+  // The player notification shows the quality the video really plays, also when it changes during the break.
   for (const height of [480, 1080]) {
     await evaluate(
       kickPage,
@@ -981,7 +988,7 @@ try {
         }),
       height,
     );
-    await kickNotice.getByText(`${height}p`, { exact: true }).waitFor();
+    await kickNotification.getByText(`${height}p`, { exact: true }).waitFor();
   }
   await toggle('kick-indicator');
 
@@ -997,6 +1004,7 @@ try {
 
   await checkPlatformToggle('kick');
 
+  const cardOn = (tab) => tab.locator('[data-ta-ad-overlay="blocked"]');
   // Peacock OVP playout XHR rewrite (arraybuffer), browser-config disable, VAM/DAI 204 failover, CVSDK hook, and badge.
   const peacockPage = await context.newPage();
   await peacockPage.goto(
@@ -1078,6 +1086,14 @@ try {
   const peacockCounters = await readCounters(peacockTabId);
   assert.deepEqual(peacockCounters.kinds, { vod: 1 });
   assert.equal(peacockCounters.savedSec, 0);
+  // Turning the notification on shows what the page already blocked, without a reload.
+  await openOptions('Peacock');
+  await toggle('peacock-indicator');
+  const peacockCard = cardOn(peacockPage);
+  await peacockCard.getByText('1 ad blocked').waitFor();
+  await peacockCard.getByText('on peacocktv.com', { exact: true }).waitFor();
+  await toggle('peacock-indicator');
+  await peacockCard.waitFor({ state: 'detached' });
   await peacockPage.close();
   assert.equal((await readTimeSaved())?.peacock, 0);
 
@@ -1393,12 +1409,9 @@ try {
   const reloadNotice = pausePopup.getByText('to apply');
   const statusRequests = () => evaluate(pausePopup, () => globalThis.statusRequests);
   const tabLine = pausePopup.locator('.ta-power-line');
-  const liveDetails = pausePopup.locator('.ta-live');
   const totalLabel = (totals) =>
     Object.values(totals).reduce((sum, count) => sum + count, 0) + ' blocked';
   await tabLine.getByText('Blocking an ad now').waitFor();
-  await liveDetails.getByText('Live backup').waitFor();
-  await liveDetails.getByText('720p').waitFor();
   assert.ok(await evaluate(pausePopup, () => document.documentElement.scrollHeight <= 600));
   assert.ok(await evaluate(pausePopup, () => document.documentElement.scrollWidth <= 340));
   await delay(1_500);
@@ -1409,7 +1422,6 @@ try {
   // A new page in the tab answers without the popup being opened again.
   await page.reload();
   await tabLine.getByText('No ads so far on Demo').waitFor();
-  assert.equal(await liveDetails.count(), 0);
   const before = await readTotals();
   assert.equal(await pausePopup.locator('.ta-total-blocked').textContent(), totalLabel(before));
   assert.deepEqual(await readCsai(page), blockedAd);
@@ -1632,8 +1644,41 @@ try {
   assert.equal(await readPageAd(pausedVideo), 'ad-ping');
   assert.equal(await pauseSite('youtube', 0), true);
   await pausedVideo.waitForFunction(() => !('taPaused' in document.documentElement.dataset));
-  await pausedVideo.close();
   await expectAllowance();
+
+  // The ads of the first video go before the settings and the page are there, and the card still
+  // counts them. It leaves by itself, or as soon as the page moves on to another video.
+  const card = cardOn(pausedVideo);
+  assert.equal(await card.count(), 0);
+  await openOptions('YouTube');
+  await toggle('youtube-indicator');
+  assert.equal(await openVideoWithAds(), false);
+  await card.getByRole('status').getByText('1 ad blocked').waitFor();
+  await card.getByText('on youtube.com', { exact: true }).waitFor();
+  const cardStyle = await card.locator('.ta-card').evaluate((node) => {
+    const { display, backgroundColor } = getComputedStyle(node);
+    return { display, backgroundColor, width: node.querySelector('svg').clientWidth };
+  });
+  assert.deepEqual(cardStyle, { display: 'flex', backgroundColor: LIGHT, width: 28 });
+  assert.equal(await card.evaluate((node) => getComputedStyle(node).pointerEvents), 'none');
+  // Another ad blocked in the meantime keeps it a little longer.
+  await card.waitFor({ state: 'detached', timeout: 15_000 });
+  assert.equal(await openVideoWithAds(), false);
+  await card.waitFor();
+  // An ad on the next video brings the card back while it is still sliding out.
+  await evaluate(pausedVideo, () => {
+    history.pushState({}, '', '/watch?v=nextVideo12');
+    const activity = { id: 'nextVideo12', state: 'blocking', source: 'video' };
+    globalThis.postMessage({ youtubeAdblockerActivity: activity }, globalThis.location.origin);
+  });
+  await delay(1_000);
+  await card.getByText('1 ad blocked').waitFor();
+  assert.equal(await card.getAttribute('data-leaving'), null);
+  await evaluate(pausedVideo, () => history.pushState({}, '', '/watch?v=lastVideo12'));
+  await card.waitFor({ state: 'detached', timeout: 1_000 });
+  await toggle('youtube-indicator');
+  await openOptions('Twitch');
+  await pausedVideo.close();
 
   const shield = await context.newPage();
   const monitorAudio = () => {
@@ -1918,40 +1963,13 @@ try {
     };
   });
   await page.waitForFunction(() => document.querySelector('video[muted]').videoHeight === 1080);
-  // Live blocking details in the popup track actual video resolution changes and count down live.
-  const livePopup = await openPopupFor(twitchTabId);
-  const liveBox = livePopup.locator('.ta-live');
   await evaluate(page, () => {
-    globalThis.activity('blocking', '480p', {
-      source: 'backup',
-      adType: 'midroll',
-      resolution: '480p',
-      remainingSec: 95,
-    });
+    globalThis.activity('blocking', '480p');
     document.querySelector('video[muted]').dispatchEvent(new Event('waiting'));
   });
-  await liveBox.getByText('Mid-roll ad').waitFor();
-  await liveBox.getByText('Live backup').waitFor();
-  // Even when the playlist label says 480p, the popup shows the actual decoded <video> height (1080p).
-  await liveBox.getByText('1080p').waitFor();
-  const readPopupRemaining = async () => {
-    const text = (await liveBox.locator('time').textContent()) ?? '';
-    const match = /^(\d+):(\d{2}) left$/.exec(text);
-    assert.ok(match, `unexpected live countdown ${text}`);
-    return Number(match[1]) * 60 + Number(match[2]);
-  };
-  const firstPopupLeft = await readPopupRemaining();
-  assert.ok(firstPopupLeft > 85 && firstPopupLeft <= 95, `unexpected left ${firstPopupLeft}`);
-  let laterPopupLeft = firstPopupLeft;
-  for (let i = 0; i < 40 && laterPopupLeft >= firstPopupLeft; i++) {
-    await delay(100);
-    laterPopupLeft = await readPopupRemaining();
-  }
-  assert.ok(laterPopupLeft < firstPopupLeft, `popup countdown stayed at ${laterPopupLeft}`);
   for (const height of [720, 480, 1080]) {
     await evaluate(page, (next) => globalThis.playHeight(next), height);
-    await liveBox.getByText(`${height}p`).waitFor();
-    await evaluate(page, () => globalThis.activity('blocking', 'HD', { source: 'backup' }));
+    await evaluate(page, () => globalThis.activity('blocking', 'HD'));
   }
   const phases = await evaluate(page, () => {
     globalThis.activity('idle');
@@ -1959,8 +1977,6 @@ try {
       .readTwitchVideo()
       .phases.map(({ name, heights, waits }) => [name, heights, waits]);
   });
-  await liveBox.waitFor({ state: 'hidden' });
-  await livePopup.close();
   assert.deepEqual(phases, [
     ['before', [1080], 0],
     ['during', [1080, 720, 480, 1080], 1],

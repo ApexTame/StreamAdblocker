@@ -8,15 +8,9 @@ import {
   serveStatus,
   watchNavigation,
 } from '../../../shared/bridge.ts';
-import { nextLiveBlocking, resolveLiveBlocking } from '../../../shared/live.ts';
 import { isRecord } from '../../../shared/record.ts';
 import { sanitizeDuration } from '../../../shared/settings.ts';
-import {
-  isActivity,
-  isAdBlockedEvent,
-  sanitizeSavedSec,
-  type LiveBlocking,
-} from '../../../shared/types.ts';
+import { isActivity, isAdBlockedEvent, sanitizeSavedSec } from '../../../shared/types.ts';
 import { channelFromUrl, isChannelName, isTrustedAvatarUrl } from '../channel.ts';
 
 interface ChannelStats {
@@ -24,7 +18,6 @@ interface ChannelStats {
   state: 'ready' | 'blocking';
   blocked: number;
   savedSec: number;
-  live?: LiveBlocking | undefined;
 }
 
 const fresh = (channel?: string): ChannelStats => ({
@@ -141,7 +134,6 @@ const settingsWatcher = createSettingsWatcher(
     const allowed = channelAllowed();
     if ((videoDisabled || allowed) && stats.state === 'blocking') {
       stats.state = 'ready';
-      stats.live = undefined;
       flushSaved(0);
     } else {
       allowChannelRequests(allowed);
@@ -234,15 +226,10 @@ window.addEventListener('message', (event) => {
     stats.savedSec = sanitizeDuration(stats.savedSec + savedDelta);
     pendingSavedSec = sanitizeDuration(pendingSavedSec + savedDelta);
   }
-  const nextLive = state === 'blocking' ? nextLiveBlocking(stats.live, activity) : undefined;
-  const liveChanged = JSON.stringify(stats.live) !== JSON.stringify(nextLive);
-  stats.live = nextLive;
   if (stats.state === state) {
     if (savedDelta > 0) {
       if (pendingSavedSec >= 1_800) flushSaved(0);
       else scheduleSavedFlush();
-      notifyStatus();
-    } else if (liveChanged) {
       notifyStatus();
     }
     return;
@@ -331,10 +318,6 @@ notifyStatus = serveStatus(
     return {
       ...stats,
       savedSec: subscribed ? 0 : stats.savedSec,
-      live:
-        stats.state === 'blocking' && !subscribed && !adPlaying
-          ? resolveLiveBlocking(stats.live)
-          : undefined,
       kinds: { video: stats.blocked },
       adPlaying,
       subscribed,

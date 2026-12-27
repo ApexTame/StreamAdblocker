@@ -1,4 +1,5 @@
 import { cleanYouTubeTabTitle } from '../../../api/YouTube/profile.ts';
+import { createCardNotification } from '../../../shared/cardNotification.ts';
 import { setBounded } from '../../../shared/bounded.ts';
 import {
   allowChannelRequests,
@@ -8,7 +9,6 @@ import {
   serveStatus,
   watchNavigation,
 } from '../../../shared/bridge.ts';
-import { resolveLiveBlocking } from '../../../shared/live.ts';
 import { isRecord } from '../../../shared/record.ts';
 import { isActivity, sanitizeSavedSec } from '../../../shared/types.ts';
 import { isTrustedYouTubeAvatarUrl, isYouTubeCreatorId, youtubeIdFromUrl } from '../channel.ts';
@@ -37,10 +37,12 @@ const knownAuthors = new Map<string, string>();
 const knownCreators = new Map<string, string>();
 let allowedCreators: readonly string[] = [];
 
+const card = createCardNotification();
 const tracker = createTabTracker(
   () => youtubeIdFromUrl(location.href),
   ({ channel, blocked, state }, delta, savedSec) => {
     const creatorId = channel ? knownCreators.get(channel) : undefined;
+    card.update(blocked, delta);
     allowChannelRequests(creatorId !== undefined && allowedCreators.includes(creatorId));
     reportTabBadge({
       blocked,
@@ -67,12 +69,15 @@ const settingsWatcher = createSettingsWatcher(
     const wasAllowed = creatorId !== undefined && allowedCreators.includes(creatorId);
     allowedCreators = settings.youtube.whitelist;
     if (creatorId && allowedCreators.includes(creatorId) !== wasAllowed) tracker.report();
+    const video = active && settings.youtube.video;
+    const banners = active && settings.youtube.banners;
+    card.setEnabled(settings.youtube.indicator && !paused && (video || banners));
     window.postMessage(
       {
         youtubeAdblockerSettings: {
           paused,
-          video: active && settings.youtube.video,
-          banners: active && settings.youtube.banners,
+          video,
+          banners,
           whitelist: settings.youtube.whitelist,
         },
       },
@@ -176,10 +181,8 @@ function readYouTubeChannelInfo(id?: string): { avatar?: string; displayName?: s
 
 serveStatus(() => {
   const id = tracker.sync();
-  const current = tracker.current();
   return {
-    ...current,
-    live: current.state === 'blocking' ? resolveLiveBlocking(current.live) : undefined,
+    ...tracker.current(),
     creatorId: currentCreator(),
     adPlaying: false,
     ...readYouTubeChannelInfo(id),
