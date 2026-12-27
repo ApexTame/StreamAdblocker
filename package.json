@@ -1,6 +1,6 @@
 {
   "name": "stream-adblocker",
-  "version": "0.1.10",
+  "version": "1.0.0",
   "license": "MIT",
   "private": true,
   "type": "module",
