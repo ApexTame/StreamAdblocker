@@ -1,4 +1,4 @@
-import { isAdDaterange, isCleanBackup } from './ads.ts';
+import { createAdTagFilter, isCleanBackup } from './ads.ts';
 import { isMediaHost } from './manifest.ts';
 
 const ARCHIVE_SEGMENT_TAGS = [
@@ -32,6 +32,7 @@ export function alignLive(
   body: string,
   timeline: { offset?: number; discontinuity?: number },
   switching: boolean,
+  previousEnd?: number,
 ): string {
   const media = /^#EXT-X-MEDIA-SEQUENCE:(\d+)/m.exec(body);
   const live = /^#EXT-X-TWITCH-LIVE-SEQUENCE:(\d+)/m.exec(body);
@@ -41,7 +42,11 @@ export function alignLive(
   const currentDisc = discMatch ? Number(discMatch[1]) : 0;
 
   const nativeOffset = Number(media[1]) - Number(live[1]);
-  timeline.offset ??= nativeOffset;
+  // The first live session after a blank or DVR pre-roll may start back at zero.
+  timeline.offset ??=
+    switching && previousEnd !== undefined
+      ? Math.max(nativeOffset, previousEnd + 1 - Number(live[1]))
+      : nativeOffset;
   if (!switching) {
     timeline.discontinuity = currentDisc;
   } else {
@@ -93,6 +98,7 @@ export function resolveMedia(body: string, base: string): string | undefined {
 
   let segments = 0;
   let awaitingSegment = false;
+  const isAdTag = createAdTagFilter();
   const output: string[] = [];
 
   for (const line of body.split(/\r?\n/)) {
@@ -103,7 +109,7 @@ export function resolveMedia(body: string, base: string): string | undefined {
       continue;
     }
 
-    if (isAdDaterange(trimmed)) continue;
+    if (isAdTag(trimmed)) continue;
 
     if (!trimmed.startsWith('#')) {
       if (!awaitingSegment) throw new Error('Unexpected segment');
@@ -146,11 +152,10 @@ interface ArchiveSegment {
 export function archiveWindow(
   body: string,
   base: string,
-  baseNumber: number | null,
+  cursor: { first: number; base: number; newest: number; playing: boolean } | null,
   nextNumber: number,
-  newestNumber: number | null = null,
   windowSize = 2,
-): { text: string; base: number; newest: number } | undefined {
+): { text: string; first: number; base: number; newest: number } | undefined {
   if (
     !body.startsWith('#EXTM3U') ||
     body.includes('#EXT-X-STREAM-INF:') ||
@@ -161,6 +166,7 @@ export function archiveWindow(
   }
 
   const header: string[] = [];
+  const isAdTag = createAdTagFilter();
   const segments: ArchiveSegment[] = [];
   let pending: string[] = [];
   let currentMap: string | undefined;
@@ -170,7 +176,7 @@ export function archiveWindow(
 
   for (const raw of body.split(/\r?\n/)) {
     const line = raw.trim();
-    if (!line || line === '#EXT-X-ENDLIST') continue;
+    if (!line || line === '#EXT-X-ENDLIST' || isAdTag(line)) continue;
 
     if (!line.startsWith('#')) {
       if (!duration || !URL.canParse(line, base)) return;
@@ -222,11 +228,16 @@ export function archiveWindow(
   const last = segments.length - 1;
   let first = Math.max(0, segments.length - windowSize);
 
-  if (baseNumber !== null && newestNumber !== null) {
-    first = Math.max(0, Math.min(first, newestNumber + 1 - baseNumber));
+  if (cursor) {
+    const nextIndex = cursor.newest + 1 - cursor.base;
+    // On resumption only newly appended DVR chunks can join the newer live timeline.
+    first = cursor.playing
+      ? Math.max(cursor.first, Math.min(first, nextIndex))
+      : Math.max(first, nextIndex);
+    if (first > last) return;
   }
 
-  const numbering = baseNumber ?? nextNumber - first;
+  const numbering = cursor?.playing ? cursor.base : nextNumber - first;
   if (!Number.isSafeInteger(numbering + first) || numbering + first < 0) return;
 
   const output: string[] = [];
@@ -264,6 +275,7 @@ export function archiveWindow(
 
   return {
     text: output.join('\n') + '\n',
+    first,
     base: numbering,
     newest: numbering + last,
   };

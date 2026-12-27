@@ -26,11 +26,15 @@ if (!workerScope[workerGuard]) {
 
   let bridge: MessagePort | undefined;
   // A classic worker can issue its first fetch before processing its first message.
+  let connect!: () => void;
+  const connected = new Promise<void>((resolve) => {
+    connect = resolve;
+  });
+  let startupTimer = setTimeout(connect, 250);
   let ready!: () => void;
-  const initialized = new Promise<void>((resolve) => {
+  const seeded = new Promise<void>((resolve) => {
     ready = resolve;
   });
-  const startupTimer = setTimeout(ready, 250);
   let revision = -1;
   let bypass = true;
   let vod = false;
@@ -90,47 +94,56 @@ if (!workerScope[workerGuard]) {
   });
 
   function updatePolicy({ data }: MessageEvent<unknown>) {
-    if (!isRecord(data) || data.revision !== revision) return;
+    if (!isRecord(data)) return;
     const { channel, allowed } = data;
-    if (!isChannelName(channel) || typeof allowed !== 'boolean') return;
-    filtered.reset(channel);
-    setBounded(policies, channel, allowed, 128);
+    if (typeof allowed === 'boolean') {
+      if (data.revision !== revision || !isChannelName(channel)) return;
+      filtered.reset(channel);
+      setBounded(policies, channel, allowed, 128);
+      return;
+    }
+    if (
+      typeof data.bypass !== 'boolean' ||
+      typeof data.vod !== 'boolean' ||
+      typeof data.hasSession !== 'boolean' ||
+      typeof data.revision !== 'number' ||
+      !Number.isSafeInteger(data.revision) ||
+      data.revision < revision ||
+      (channel !== undefined && !isChannelName(channel))
+    )
+      return;
+    if (revision !== data.revision || bypass !== data.bypass) {
+      filtered.reset();
+      policies = new Map();
+    }
+    revision = data.revision;
+    bypass = data.bypass;
+    vod = data.vod;
+    hasSession = data.hasSession;
+    // The player can request its first playlist while the page is too busy to answer a policy query.
+    if (channel) setBounded(policies, channel, bypass, 128);
+    clearTimeout(startupTimer);
+    ready();
   }
 
   globalThis.addEventListener(
     'message',
     (event) => {
       const { data, ports } = event as MessageEvent<unknown>;
-      if (!isRecord(data) || !isRecord(data.twitchAdblockerState)) return;
+      if (!isRecord(data) || data.twitchAdblockerInit !== true) return;
       event.stopImmediatePropagation();
-      const state = data.twitchAdblockerState;
-      if (
-        typeof state.bypass !== 'boolean' ||
-        typeof state.vod !== 'boolean' ||
-        typeof state.hasSession !== 'boolean' ||
-        typeof state.revision !== 'number' ||
-        !Number.isSafeInteger(state.revision) ||
-        state.revision < revision
-      )
-        return;
-      if (!bridge) {
-        bridge = ports[0];
-        if (!bridge) return;
-        bridge.onmessage = updatePolicy;
-      }
+      if (bridge || !ports[0]) return;
+      bridge = ports[0];
+      bridge.onmessage = updatePolicy;
+      // A slow importScripts can exhaust the connection timeout before the port's first message.
       clearTimeout(startupTimer);
-      ready();
-      if (revision !== state.revision || bypass !== state.bypass) {
-        filtered.reset();
-        policies = new Map();
-      }
-      revision = state.revision;
-      bypass = state.bypass;
-      vod = state.vod;
-      hasSession = state.hasSession;
+      startupTimer = setTimeout(ready, 250);
+      connect();
     },
     true,
   );
-  globalThis.fetch = (input, init) =>
-    bridge ? filtered(input, init) : initialized.then(() => filtered(input, init));
+  globalThis.fetch = (input, init) => {
+    if (revision >= 0) return filtered(input, init);
+    return connected.then(() => (bridge ? seeded : undefined)).then(() => filtered(input, init));
+  };
 }

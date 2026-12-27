@@ -2,7 +2,7 @@ import { hasSessionHeaders, postGql, type GqlHeaders } from '../../../api/Twitch
 import { addBounded, setBounded } from '../../../shared/bounded.ts';
 import { isRecord } from '../../../shared/record.ts';
 import { isActivity, type Activity } from '../../../shared/types.ts';
-import { isChannelName } from '../channel.ts';
+import { channelFromUrl, isChannelName } from '../channel.ts';
 import type { Catalog } from '../playback/playback.ts';
 import { classifyWorkerTarget, extractImportedUrls } from './compat.ts';
 import type { NativeXhrMethods } from './xhrBlock.ts';
@@ -96,14 +96,18 @@ export function installWorkerHook({
   const nativeRevokeUrl = URL.revokeObjectURL.bind(URL);
 
   function stateMessage() {
-    return { twitchAdblockerState: { ...getState(), hasSession: hasSessionHeaders(headers) } };
+    return {
+      ...getState(),
+      channel: channelFromUrl(location.href),
+      hasSession: hasSessionHeaders(headers),
+    };
   }
 
   function broadcastState(): void {
     const message = stateMessage();
-    for (const [worker, { dispose }] of workers) {
+    for (const { port, dispose } of workers.values()) {
       try {
-        worker.postMessage(message);
+        port.postMessage(message);
       } catch {
         dispose();
       }
@@ -246,7 +250,8 @@ export function installWorkerHook({
           window.clearTimeout(timer);
         });
     };
-    worker.postMessage(stateMessage(), [port2]);
+    port1.postMessage(stateMessage());
+    worker.postMessage({ twitchAdblockerInit: true }, [port2]);
     workers.set(worker, { dispose, channels, port: port1 });
     return dispose;
   }

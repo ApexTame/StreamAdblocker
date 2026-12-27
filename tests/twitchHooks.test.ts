@@ -117,10 +117,14 @@ test(
         if (data.twitchAdblockerActivity) activity.push(data.twitchAdblockerActivity.state);
       },
     });
-    const send = (data: object) =>
+    const send = async (data: object) => {
       page.dispatchEvent(
         Object.assign(new Event('message'), { data, origin: location.origin, source: page }),
       );
+      // A preview change sends its own policy before the current channel's state.
+      const [update] = await once(port!, 'message');
+      if ('allowed' in update) await once(port!, 'message');
+    };
     const set = (patch: object) =>
       send({
         twitchAdblockerSettings: {
@@ -162,14 +166,16 @@ test(
     const blob = new Blob(['replacement']);
     await page.fetch(gql, { body: blob });
     assert.equal(replacement, blob);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     await import('../src/platforms/Twitch/content/worker.ts');
     const firstAd = fetch(ad);
+    // Simulate a cold worker script import that outlasts the connection timer.
+    t.mock.timers.tick(400);
     const player = new window.Worker('https://static.twitchcdn.net/assets/amazon-ivs-worker.js');
     t.after(() => player.terminate());
-    assert.deepEqual(settings[0], {
-      twitchAdblockerState: { bypass: false, vod: false, revision: 0, hasSession: true },
-    });
+    assert.deepEqual(settings[0], { twitchAdblockerInit: true });
     assert.equal(await (await firstAd).text(), '');
+    t.mock.timers.reset();
     assert.ok(port);
     const { port1, port2 } = new MessageChannel();
     const invalid = once(port1, 'message');
@@ -177,6 +183,9 @@ test(
     assert.deepEqual(await invalid, [undefined]);
     port1.close();
     assert.equal(gqlRequests, 1);
+    const posted = t.mock.method(port, 'postMessage');
+    await fetch(master);
+    assert.doesNotMatch(await (await fetch(track)).text(), /DATERANGE/);
     const readers = [page.fetch, globalThis.fetch];
     const checkAds = async (native: boolean) => {
       const before = nativeAds;
@@ -185,28 +194,47 @@ test(
       assert.equal(nativeAds - before, native ? 2 : 0);
     };
     await checkAds(false);
-    set({ paused: true });
+    await set({ paused: true });
     player.postMessage({
-      twitchAdblockerState: { bypass: false, revision: 1, hasSession: true, vod: 1 },
+      twitchAdblockerState: { bypass: false, revision: 1, hasSession: true, vod: false },
     });
     await checkAds(true);
     await page.fetch(master);
     await fetch(master);
-    set({});
+    await set({});
     assert.doesNotMatch(await (await page.fetch(track)).text(), /DATERANGE/);
     assert.equal(activity.at(-1), 'blocking');
-    set({ whitelist: ['demo'] });
+    await set({ whitelist: ['demo'] });
     assert.equal(activity.at(-1), 'idle');
     await checkAds(true);
     assert.equal(await (await fetch(track)).text(), marked);
-    set({});
-    sub(true);
+    await set({});
+    await sub(true);
     await checkAds(true);
-    sub(false);
+    await sub(false);
     await checkAds(false);
-    set({ stream: false });
+    await set({ stream: false });
     await checkAds(true);
-    set({});
+    await set({});
+
+    for (const url of [
+      'https://player.twitch.tv/?channel=preview',
+      'https://www.twitch.tv/popout/demo/player',
+      'https://www.twitch.tv/moderator/preview',
+      'https://www.twitch.tv/demo',
+    ]) {
+      location.href = url;
+      page.dispatchEvent(new Event('popstate'));
+      await once(port, 'message');
+      const preview = url.includes('preview');
+      await fetch(preview ? previewMaster : master);
+      assert.doesNotMatch(await (await fetch(preview ? previewTrack : track)).text(), /DATERANGE/);
+    }
+    assert.equal(
+      posted.mock.calls.some(({ arguments: [message] }) => message.channel),
+      false,
+    );
+    posted.mock.restore();
 
     trackBody = marked.replace(',live', ',Amazon|2');
     for (const read of readers) {
@@ -216,16 +244,14 @@ test(
       assert.equal((await read(segment)).headers.get('content-type'), 'video/mp2t');
     }
     for (const subscribed of [true, false]) {
-      const updated = once(port, 'message');
-      sub(subscribed, 'preview');
-      await updated;
+      await sub(subscribed, 'preview');
       for (const read of readers) {
         assert.equal((await read(segment)).headers.get('content-type'), 'video/mp2t');
         assert.equal((await (await read(previewTrack)).text()).includes('DATERANGE'), subscribed);
       }
     }
-    sub(true);
-    sub(false);
+    await sub(true);
+    await sub(false);
     assert.ok(!/demo|preview|fixture|whitelist|Authorization/.test(JSON.stringify(settings)));
     const started = new Promise<AbortSignal>((resolve) => {
       startProbe = resolve;

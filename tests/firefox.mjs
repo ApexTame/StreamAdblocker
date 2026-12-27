@@ -60,6 +60,9 @@ const kickMaster = 'https://test.us-west-2.playback.live-video.net/api/video/v1/
 const peacockAsset = { endpoints: [{ url: 'https://cdn.peacocktv.com/demo/master.mpd' }] };
 const youtubeUrl = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
 const twitchUrl = 'https://www.twitch.tv/demo';
+const twitchMaster = 'https://usher.ttvnw.net/api/v2/channel/hls/demo.m3u8';
+const twitchTrack = 'https://test.playlist.ttvnw.net/native.m3u8';
+const twitchLive = '#EXTM3U\n#EXTINF:2,live\nstream.ts\n#EXT-X-TWITCH-PREFETCH:next.ts';
 const kickUrl = 'https://kick.com/demo';
 const peacockUrl = 'https://www.peacocktv.com/watch';
 const json = (data) => ['application/json', JSON.stringify(data)];
@@ -73,6 +76,14 @@ const responses = {
   'https://www.youtube.com/cached-player': json(adPlayer),
   'https://www.youtube.com/pagead/adview': ['text/plain', 'youtube-ad-delivered'],
   [twitchUrl]: ['text/html', twitchPage],
+  [twitchMaster]: [
+    'application/vnd.apple.mpegurl',
+    '#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=1280x720\n' + twitchTrack,
+  ],
+  [twitchTrack]: [
+    'application/vnd.apple.mpegurl',
+    twitchLive + '\n#EXT-X-PART:DURATION=0.5,URI="/adsquared/part.m4s"',
+  ],
   'https://edge.ads.twitch.tv/v1/ad': ['text/plain', 'twitch-ad-delivered'],
   [kickUrl]: ['text/html', '<video id="video-player"></video>'],
   'https://kick.com/api/v2/channels/demo': json({
@@ -370,6 +381,8 @@ try {
     if (url === twitchUrl) {
       assert.equal(await readSlot(context), 'none');
       assert.equal(await fetchText(context, 'https://edge.ads.twitch.tv/v1/ad'), '');
+      await fetchText(context, twitchMaster);
+      assert.equal(await fetchText(context, twitchTrack), twitchLive);
     } else if (url === kickUrl) {
       const playback = await fetchText(context, 'https://web.kick.com/api/v1/stream/10/playback');
       assert.deepEqual(JSON.parse(playback), {

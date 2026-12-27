@@ -55,6 +55,8 @@ type BackupTier = 'all' | 'hd' | 'fallback';
 interface BackupFetchOptions {
   tier?: BackupTier;
   forceFresh?: boolean;
+  pendingUrl?: string | undefined;
+  canSwitch?: (body: string) => boolean;
 }
 
 interface MasterLoad {
@@ -260,7 +262,7 @@ export function createBackupPool({
     if (!list || signal?.aborted) return;
 
     const match = closestVariant(list, target);
-    if (!match) return;
+    if (!match || match.url === options.pendingUrl) return;
     if (options.tier === 'hd' && !isHdQuality(match, target)) return;
 
     const body = await fetchText(match.url, signal);
@@ -268,7 +270,9 @@ export function createBackupPool({
     if (body && !body.includes('#EXT-X-ENDLIST')) {
       try {
         const clean = resolveMedia(body, match.url);
-        if (clean) return { candidateId: candidate.id, variant: match, body: clean };
+        if (clean && (!options.canSwitch || options.canSwitch(clean))) {
+          return { candidateId: candidate.id, variant: match, body: clean };
+        }
       } catch {
         // Untrusted segment, map or prefetch URIs disqualify only this candidate.
       }
@@ -401,14 +405,7 @@ export function createBackupPool({
       const list = orderedCandidates(tier, options.forceFresh);
       if (!list.length) return;
 
-      let startOffset = 0;
-      if (pinned && list[0]?.id === pinned) {
-        const first = await tryCandidate(list[0], target, signal, options).catch(() => undefined);
-        if (first || signal?.aborted) return first;
-        startOffset = 1;
-      }
-
-      for (let offset = startOffset; offset < list.length; offset += PROBE_WAVE_SIZE) {
+      for (let offset = 0; offset < list.length; offset += PROBE_WAVE_SIZE) {
         if (signal?.aborted) return;
 
         const batch = list.slice(offset, offset + PROBE_WAVE_SIZE);

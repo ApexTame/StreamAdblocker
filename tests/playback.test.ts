@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 import {
   extractGqlHeaders,
   headersWithoutDeviceId,
@@ -69,7 +70,10 @@ function fixture() {
   const nativeSegments: string[] = [];
   const state = {
     native: windowAt(10) as string | Promise<string>,
-    backupBody: (name: string): string | Promise<string> => windowAt(name === 'backup1' ? 11 : 12),
+    backupBody: (name: string, signal?: AbortSignal | null): string | Promise<string> => {
+      signal?.throwIfAborted();
+      return windowAt(name === 'backup1' ? 11 : 12);
+    },
     archiveAvailable: false,
     archiveBody: [
       '#EXTM3U',
@@ -110,7 +114,7 @@ function fixture() {
       if (url.href.startsWith(cdn + 'backup')) {
         const name = url.pathname.split('/').at(-1)!.split('.')[0]!;
         backupRequests.push(name);
-        return new Response(await state.backupBody(name));
+        return new Response(await state.backupBody(name, init?.signal));
       }
       if (url.pathname.endsWith('.ts') || url.hostname === 'edge.ads.twitch.tv') {
         nativeSegments.push(url.pathname);
@@ -184,6 +188,199 @@ test('an untrusted HD segment disqualifies only that candidate', async () => {
   assert.equal(await poll(), windowAt(12));
   assert.ok(backupRequests.includes('backup1'));
   assert.equal(events.at(-1)?.source, 'backup');
+});
+
+test('ad prefetches and partial segments are removed before the first full ad segment', async () => {
+  const { fetch, state, events, poll, backupRequests } = fixture();
+  await fetch(master);
+  const live = [
+    windowAt(10),
+    '#EXT-X-PART:DURATION=0.5,URI="https://test.ttvnw.net/live/part.m4s"',
+    '#EXT-X-TWITCH-PREFETCH:https://test.ttvnw.net/live/11.ts?next=/stitched/preview',
+  ].join('\n');
+  const hints = [
+    '#EXT-X-TWITCH-PREFETCH:https://test.ttvnw.net/adsquared/11.ts',
+    '#EXT-X-PART:DURATION=0.5,URI="/stitched-ad/part.m4s"',
+    '#EXT-X-PRELOAD-HINT:TYPE=PART,URI="stitched/next.m4s"',
+  ].join('\n');
+  state.native = live + '\n' + hints;
+  assert.equal(await poll(), live);
+  assert.deepEqual(backupRequests, []);
+  assert.equal(events.length, 0);
+
+  state.native = ad(11);
+  state.backupBody = () => live + '\n' + hints;
+  assert.equal(await poll(), live);
+  assert.equal(events.at(-1)?.source, 'backup');
+});
+
+test('an unconfirmed prefetch during a blank fallback cannot blank the returning live stream', async () => {
+  const { fetch, state, poll, events } = fixture();
+  await fetch(master);
+  const next = 'https://test.ttvnw.net/12.ts';
+  state.native = ad(11) + '\n#EXT-X-TWITCH-PREFETCH:' + next;
+  state.backupBody = () => ad(11);
+  assert.doesNotMatch(await poll(), /PREFETCH/);
+  assert.equal(events.at(-1)?.source, 'blank');
+  state.native = windowAt(12);
+  assert.equal(await poll(), state.native);
+  assert.equal(await (await fetch(next)).text(), 'native');
+});
+
+test('opaque hints wait for live media after a discontinuity on native and backup streams', async () => {
+  const { fetch, state, poll, events } = fixture();
+  await fetch(master);
+  const boundary = windowAt(10) + '\n#EXT-X-DISCONTINUITY';
+  const hint = '\n#EXT-X-TWITCH-PREFETCH:https://test.ttvnw.net/opaque.ts';
+  state.native = boundary + hint;
+  assert.equal(await poll(), boundary);
+  assert.equal(events.length, 0);
+  state.native = boundary.replace('#EXTM3U', '#EXTM3U\n#EXT-X-DATERANGE:ID="stitched-ad-1"') + hint;
+  assert.equal(await poll(), boundary);
+
+  state.native = ad(11);
+  state.backupBody = () => boundary + hint;
+  assert.equal(await poll(), boundary);
+  state.native = boundary + '\n#EXTINF:2,live\nhttps://test.ttvnw.net/11.ts' + hint;
+  assert.equal(await poll(), state.native);
+});
+
+test('an old HD window cannot win the race against a current HD stream', async () => {
+  const { fetch, state, events, poll } = fixture();
+  await fetch(master);
+  await poll();
+
+  state.native = ad(11);
+  state.backupBody = (name) => (name === 'backup1' ? windowAt(6) : windowAt(11));
+  assert.equal(await poll(), windowAt(11));
+  assert.equal(events.at(-1)?.source, 'backup');
+});
+
+test('a lagging prewarmed HD session gets a fresh master before falling back', async () => {
+  const { fetch, state, poll, backupRequests } = fixture();
+  await fetch(master);
+  await poll();
+  state.native = ad(11);
+  let stale = true;
+  state.backupBody = (name) => {
+    if (name === 'backup2') return ad(11);
+    if (!stale) return windowAt(11);
+    stale = false;
+    return windowAt(6);
+  };
+  assert.equal(await poll(), windowAt(11));
+  assert.equal(backupRequests.filter((name) => name === 'backup1').length, 2);
+});
+
+test('a frozen HD playlist cannot win again after its stall deadline', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 20_000 });
+  const { fetch, state, events, poll } = fixture();
+  await fetch(master);
+  state.native = ad(11);
+  state.backupBody = () => windowAt(11);
+  assert.equal(await poll(), windowAt(11));
+
+  t.mock.timers.tick(5_000);
+  state.native = ad(14);
+  state.backupBody = async (name) => {
+    if (name === 'backup1') return windowAt(11);
+    await setImmediate();
+    return windowAt(14);
+  };
+  assert.equal(await poll(), windowAt(14));
+  assert.equal(events.at(-1)?.source, 'backup');
+});
+
+function mockPlaybackDeadlines(t: TestContext) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    const timer = new AbortController();
+    setTimeout(() => timer.abort(), ms);
+    return timer.signal;
+  });
+}
+
+test('a hung active playlist leaves time for another HD stream in the same poll', async (t) => {
+  const { fetch, state, events, poll } = fixture();
+  await fetch(master);
+  state.native = ad(11);
+  assert.equal(await poll(), windowAt(11));
+  mockPlaybackDeadlines(t);
+  const started = gate();
+  const switching = gate();
+  state.native = ad(12);
+  state.backupBody = async (name, signal) => {
+    if (name === 'backup2') {
+      switching.open();
+      await new Promise<void>((resolve) => setTimeout(resolve, 800));
+      signal?.throwIfAborted();
+      return windowAt(12);
+    }
+    started.open();
+    await once(signal!, 'abort');
+    throw signal!.reason;
+  };
+  const pending = poll();
+  await started.wait;
+  t.mock.timers.tick(1000);
+  await switching.wait;
+  t.mock.timers.tick(800);
+  assert.equal(await pending, windowAt(12));
+  assert.equal(events.at(-1)?.source, 'backup');
+});
+
+test('a hung backup gives way to the archive without duplicating or retrying the request', async (t) => {
+  const { fetch, state, events, poll, backupRequests } = fixture();
+  await fetch(master);
+  state.native = ad(11);
+  assert.equal(await poll(), windowAt(11));
+  mockPlaybackDeadlines(t);
+  state.archiveAvailable = true;
+  state.native = ad(12);
+  state.backupBody = async (name, signal) => {
+    if (name === 'backup2') return ad(12);
+    await once(signal!, 'abort');
+    throw signal!.reason;
+  };
+  backupRequests.length = 0;
+  const pending = poll();
+  await setImmediate();
+  for (const ms of [1000, 1500, 300]) {
+    t.mock.timers.tick(ms);
+    await setImmediate();
+  }
+  assert.ok((await pending).includes(cdn + '2.ts'));
+  assert.equal(backupRequests.filter((name) => name === 'backup1').length, 1);
+  backupRequests.length = 0;
+  state.native = ad(13);
+  state.archiveBody += '\n#EXTINF:10,\n3.ts';
+  assert.ok((await poll()).includes(cdn + '3.ts'));
+  assert.deepEqual(backupRequests, []);
+  assert.deepEqual(
+    events.map((event) => event.source),
+    ['backup', 'archive', 'archive'],
+  );
+});
+
+test('a slow winner from the previous break cannot hold up a faster HD stream', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 20_000 });
+  const { fetch, state, poll, events } = fixture();
+  await fetch(master);
+  state.native = ad(11);
+  assert.equal(await poll(), windowAt(11));
+  for (const seq of [12, 13, 14]) {
+    t.mock.timers.tick(2000);
+    state.native = windowAt(seq);
+    await poll();
+  }
+  assert.equal(events.at(-1)?.state, 'idle');
+  state.native = ad(15);
+  state.backupBody = async (name) => {
+    if (name === 'backup2') return windowAt(15);
+    await setImmediate();
+    return windowAt(14);
+  };
+  assert.equal(await poll(), windowAt(15));
 });
 
 test('an older native ad response cannot supersede a newer clean playlist', async () => {

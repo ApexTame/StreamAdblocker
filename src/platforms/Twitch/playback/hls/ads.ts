@@ -41,10 +41,10 @@ interface ParsedSegment {
 }
 
 const TITLE_AD_PATTERN = /(?:Amazon\||stitched(?:-ad)?\b|^DCM,)/i;
-const URI_AD_PATTERN = /\/(?:adsquared|stitched(?:-ad)?|_404|processing)(?:\/|\b)/i;
+const URI_AD_PATTERN = /(?:^|\/)(?:adsquared|stitched(?:-ad)?|_404|processing)(?:\/|\b)/i;
 // Fast raw-string pre-check so clean live playlists skip line-splitting and segment parsing.
 const ANY_AD_HINT_RE =
-  /Amazon\||stitched|DCM,|adsquared|_404|processing|EXT-X-CUE-|EXT-X-TWITCH-AD|X-TV-TWITCH-AD-|SCTE35-OUT|twitch-stitched|twitch-maf-ad|twitch-ad/i;
+  /Amazon\||stitched|DCM,|adsquared|_404|processing|EXT-X-CUE-|EXT-X-DISCONTINUITY\s|EXT-X-TWITCH-AD|X-TV-TWITCH-AD-|SCTE35-OUT|twitch-maf-ad|twitch-ad/i;
 
 const HINT_PREFIXES = ['#EXT-X-TWITCH-PREFETCH:', '#EXT-X-PART:', '#EXT-X-PRELOAD-HINT:'] as const;
 
@@ -75,11 +75,26 @@ function isHintLine(line: string): boolean {
   return HINT_PREFIXES.some((prefix) => line.startsWith(prefix));
 }
 
-function extractHintUri(line: string): string | undefined {
-  if (line.startsWith('#EXT-X-TWITCH-PREFETCH:')) {
-    return line.slice('#EXT-X-TWITCH-PREFETCH:'.length).trim();
-  }
-  return /URI="([^"]+)"/.exec(line)?.[1];
+function isAdUri(uri: string): boolean {
+  return URI_AD_PATTERN.test(uri.split(/[?#]/, 1)[0]!);
+}
+
+// The first ad prefetch can have an opaque URL before Twitch lists a full segment.
+export function createAdTagFilter() {
+  let pendingTransition = false;
+  return (line: string): boolean => {
+    if (line.startsWith('#EXTINF:') || line.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE:')) {
+      pendingTransition = false;
+      return false;
+    }
+    if (line === '#EXT-X-DISCONTINUITY' || isStitchedMarker(line)) pendingTransition = true;
+    if (!isHintLine(line)) return isAdDaterange(line);
+    if (pendingTransition) return true;
+    const uri = line.startsWith('#EXT-X-TWITCH-PREFETCH:')
+      ? line.slice('#EXT-X-TWITCH-PREFETCH:'.length).trim()
+      : quotedAttr(line, 'URI');
+    return isAdUri(uri);
+  };
 }
 
 export type BlankUriRegistrar = (uri: string, format?: BlankFormat) => void;
@@ -112,7 +127,7 @@ function isActiveAdMarker(line: string): boolean {
   return isAdDaterange(line) && !line.startsWith('#EXT-X-CUE-IN');
 }
 
-export function isAdDaterange(line: string): boolean {
+function isAdDaterange(line: string): boolean {
   if (line.startsWith('#EXT-X-CUE-OUT') || line.startsWith('#EXT-X-CUE-IN')) return true;
   if (line.startsWith('#EXT-X-TWITCH-AD')) return true;
   if (!line.startsWith('#EXT-X-DATERANGE:')) return false;
@@ -306,7 +321,7 @@ export function detectAds(body: string): AdDetection {
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i]!;
     const uri = trimmed[seg.uriLine]!;
-    let isAd = TITLE_AD_PATTERN.test(seg.title) || URI_AD_PATTERN.test(uri);
+    let isAd = TITLE_AD_PATTERN.test(seg.title) || isAdUri(uri);
 
     if (!isAd && stitched) {
       if (seg.title && seg.title.toLowerCase() !== 'live') {
@@ -355,7 +370,7 @@ export function detectAds(body: string): AdDetection {
     liveSegments > 0 &&
     adSegments[adSegments.length - 1] === adSegments.length - 1;
 
-  if (adSegments.length || trimmed.some(isAdDaterange)) {
+  if (adSegments.length || trimmed.some(createAdTagFilter())) {
     return {
       kind: adSegments.length ? 'ssai' : 'marked_live',
       adSegments,
@@ -386,47 +401,12 @@ export function isCleanBackup(body: string): boolean {
   return result.kind !== 'ssai' && !result.stitched;
 }
 
-export function stripAdMarkers(
-  body: string,
-  onBlankUri?: BlankUriRegistrar,
-  base?: string,
-): string {
-  const hasMap = body.includes('#EXT-X-MAP:');
-  const lines = body.split(/\r?\n/);
-  const output: string[] = [];
-  let afterStitchedEnd = false;
-
-  for (const raw of lines) {
-    const line = raw.trim();
-
-    if (isStitchedMarker(line)) {
-      afterStitchedEnd = true;
-      continue;
-    }
-
-    if (isAdDaterange(line)) continue;
-
-    if (afterStitchedEnd && isHintLine(line)) {
-      if (onBlankUri && base) {
-        const hintUri = extractHintUri(line);
-        registerMediaUri(
-          hintUri,
-          base,
-          onBlankUri,
-          hintUri ? inferSegmentFormat(hintUri, hasMap) : undefined,
-        );
-      }
-      continue;
-    }
-
-    if (line.startsWith('#EXTINF:')) {
-      afterStitchedEnd = false;
-    }
-
-    output.push(raw);
-  }
-
-  return output.join('\n');
+export function stripAdMarkers(body: string): string {
+  const isAdTag = createAdTagFilter();
+  return body
+    .split(/\r?\n/)
+    .filter((raw) => !isAdTag(raw.trim()))
+    .join('\n');
 }
 
 function adjustSequenceHeader(output: string[], tag: string, delta: number): boolean {
@@ -453,7 +433,7 @@ export function blankAdSegments(
   detection = detectAds(body),
 ): string {
   if (detection.kind === 'none') return body;
-  if (detection.kind === 'marked_live') return stripAdMarkers(body, onBlankUri, base);
+  if (detection.kind === 'marked_live') return stripAdMarkers(body);
 
   const lines = body.split(/\r?\n/);
   const trimmed = lines.map((line) => line.trim());
@@ -478,6 +458,7 @@ export function blankAdSegments(
     }
 
     const output: string[] = [];
+    const isAdTag = createAdTagFilter();
     let liveMapWritten = false;
 
     for (let i = 0; i < lines.length; i++) {
@@ -485,7 +466,7 @@ export function blankAdSegments(
       const raw = lines[i]!;
       const line = trimmed[i]!;
 
-      if (isAdDaterange(line) || line.startsWith('#EXT-X-START:')) continue;
+      if (isAdTag(line) || line.startsWith('#EXT-X-START:')) continue;
       if (line.startsWith('#EXT-X-MAP:') && i < firstLive.startLine) continue;
 
       if (i === firstLive.startLine && firstLive.mapLine && !liveMapWritten) {
@@ -505,7 +486,6 @@ export function blankAdSegments(
     }
   }
 
-  const hasPlaylistMap = body.includes('#EXT-X-MAP:');
   const adSet = new Set(detection.adSegments);
   const liveMaps = new Set<string>();
   const adMaps = new Set<string>();
@@ -538,16 +518,8 @@ export function blankAdSegments(
 
     if (isAdDaterange(line) || line.startsWith('#EXT-X-START:')) continue;
 
-    if (isHintLine(line)) {
-      const hintUri = extractHintUri(line);
-      registerMediaUri(
-        hintUri,
-        base,
-        onBlankUri,
-        hintUri ? inferSegmentFormat(hintUri, hasPlaylistMap) : undefined,
-      );
-      continue;
-    }
+    // A hint can become the first live segment. Omit it without registering a blank.
+    if (isHintLine(line)) continue;
 
     if (adUriLines.has(i) && URL.canParse(line, base)) {
       const resolved = new URL(line, base);

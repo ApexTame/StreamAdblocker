@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 import {
   findGapTarget,
   findLiveCatchUpTarget,
@@ -223,6 +224,121 @@ test('a blank with a lower sequence cannot revive the same stalled DVR window', 
     events.map((event) => event.source),
     ['archive', 'blank', 'blank', 'archive'],
   );
+});
+
+test('only new DVR chunks resume after a stall even when native segments advance faster', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 20_000 });
+  const { pool, poll, events } = setup();
+  pool.fetchCleanBackup = async () => undefined;
+  let dvr = '#EXTM3U\n#EXTINF:10,\n0.ts\n#EXTINF:10,\n1.ts';
+  pool.fetchArchivePlaylist = async () => ({ url: cdn + 'index-dvr.m3u8', body: dvr });
+  await poll(windowAt(100, 500));
+  await poll(windowAt(101, 501, true));
+  t.mock.timers.tick(13_000);
+  await poll(windowAt(107, 507, true));
+  await poll(windowAt(108, 508, true));
+  dvr += '\n#EXTINF:10,\n2.ts';
+  const resumed = await poll(windowAt(109, 509, true));
+  assert.match(resumed, /#EXT-X-MEDIA-SEQUENCE:109\n/);
+  assert.ok(resumed.includes(cdn + '2.ts'));
+  assert.ok(!resumed.includes(cdn + '1.ts'));
+  assert.equal(await poll(windowAt(110, 510, true)), resumed);
+  assert.deepEqual(
+    events.map((event) => event.source),
+    ['archive', 'blank', 'blank', 'archive', 'archive'],
+  );
+});
+
+test('a zero-based live session picks up after a pre-roll spent on the archive', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 20_000 });
+  const { pool, poll, events } = setup();
+  pool.fetchCleanBackup = async () => undefined;
+  let dvr = '#EXTM3U\n#EXTINF:10,\n0.ts\n#EXTINF:10,\n1.ts';
+  pool.fetchArchivePlaylist = async () => ({ url: cdn + 'index-dvr.m3u8', body: dvr });
+  const ad = windowAt(0, 500, true);
+  await poll(ad);
+  t.mock.timers.tick(10_000);
+  dvr += '\n#EXTINF:10,\n2.ts';
+  await poll(windowAt(1, 501, true));
+  pool.fetchCleanBackup = async () => ({ candidateId: 'hd', variant, body: windowAt(0, 5_000) });
+  t.mock.timers.tick(10_000);
+  await poll(windowAt(2, 502, true));
+  assert.equal(await poll(windowAt(3, 503, true)), windowAt(4, 5_000));
+  assert.equal(events.at(-1)?.source, 'backup');
+  assert.equal(await poll(windowAt(20, 5_001)), windowAt(5, 5_001));
+});
+
+test('joining a mid-roll at zero leaves the live timeline unseeded until video returns', async () => {
+  const { pool, poll } = setup();
+  const marker = '#EXT-X-DATERANGE:ID="stitched-ad-1",X-TV-TWITCH-AD-ROLL-TYPE="MIDROLL"';
+  pool.fetchCleanBackup = async () => undefined;
+  const ad = (i: number) => windowAt(i, 500 + i, true).replace('#EXTINF:', marker + '\n#EXTINF:');
+  const first = poll(ad(0));
+  const second = poll(ad(1));
+  assert.equal(await first, await second);
+  await poll(ad(2));
+  await poll(ad(3));
+  assert.equal(await poll(windowAt(0, 502)), windowAt(4, 502));
+  assert.equal(await poll(windowAt(1, 503)), windowAt(5, 503));
+});
+
+for (const source of ['backup', 'archive'] as const) {
+  test(`a slow but playable ${source} stays on screen while other live sources fail`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 20_000 });
+    const { pool, poll, state, events } = setup();
+    const bridge = {
+      candidateId: 'bridge',
+      variant: { ...variant, height: 480 },
+      body: windowAt(0, 501),
+    };
+    pool.fetchCleanBackup = async () => (source === 'backup' ? bridge : undefined);
+    const dvr = { url: cdn + 'index-dvr.m3u8', body: '#EXTM3U\n#EXTINF:10,\n0.ts' };
+    pool.fetchArchivePlaylist = async () => dvr;
+    await poll(windowAt(100, 500));
+    const previous = await poll(windowAt(101, 501, true));
+
+    const search = t.mock.method(pool, 'fetchCleanBackup', async () => undefined);
+    const slow = () => new Promise<void>((resolve) => setTimeout(resolve, 1_100));
+    state.read = async () => slow().then(() => bridge.body);
+    pool.fetchArchivePlaylist = async () => slow().then(() => dvr);
+    const pending = poll(windowAt(102, 502, true));
+    t.mock.timers.tick(1_000);
+    await setImmediate();
+    assert.ok(search.mock.callCount() > 0);
+    t.mock.timers.tick(100);
+    assert.equal(await pending, previous);
+    assert.deepEqual(
+      events.map((event) => event.source),
+      [source, source],
+    );
+    assert.deepEqual(state.blanks, []);
+  });
+}
+
+test('an HD upgrade within a DVR chunk cannot replay that chunk if the upgrade fails', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 20_000 });
+  const { pool, poll, state, events } = setup();
+  let dvr = '#EXTM3U\n#EXTINF:10,\n0.ts\n#EXTINF:10,\n1.ts';
+  pool.fetchArchivePlaylist = async () => ({ url: cdn + 'index-dvr.m3u8', body: dvr });
+  pool.fetchCleanBackup = async (_, __, options) => {
+    if (!options?.forceFresh) return;
+    const body = windowAt(0, 502);
+    if (options.canSwitch?.(body)) return { candidateId: 'hd', variant, body };
+  };
+  await poll(windowAt(100, 500));
+  await poll(windowAt(101, 501, true));
+  t.mock.timers.tick(10_000);
+  assert.equal(await poll(windowAt(102, 502, true)), windowAt(102, 502));
+  state.read = async () => windowAt(0, 502);
+  assert.equal(await poll(windowAt(103, 503, true)), windowAt(102, 502));
+  assert.equal(events.at(-1)?.source, 'backup');
+  state.read = async () => windowAt(1, 503, true);
+  await poll(windowAt(104, 504, true));
+  assert.equal(events.at(-1)?.source, 'blank');
+  dvr += '\n#EXTINF:10,\n2.ts';
+  const resumed = await poll(windowAt(105, 505, true));
+  assert.ok(resumed.includes(cdn + '2.ts'));
+  assert.ok(!resumed.includes(cdn + '1.ts'));
 });
 
 test('the gap jumper sleeps until a video plays and still crosses a stall', (t) => {

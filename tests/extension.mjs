@@ -427,7 +427,9 @@ await context.route('https://**/*', async (route) => {
     );
   }
   if (url === cdn + 'native.m3u8') return serve(nativeMedia);
-  if (url === cdn + 'fresh.m3u8') return serve(clean);
+  if (url === cdn + 'fresh.m3u8') {
+    return serve(clean + '\n#EXT-X-TWITCH-PREFETCH:' + cdn + 'adsquared/next.ts');
+  }
   if (url === avatarUrl) {
     return route.fulfill({
       body: Buffer.from(
@@ -776,8 +778,9 @@ try {
   // A short gap stays inside the same break.
   const readTrack = () =>
     evaluate(page, async (url) => (await fetch(url)).text(), cdn + 'native.m3u8');
-  nativeMedia = clean.replace('stream.ts', 'native-gap.ts');
-  assert.equal(await readTrack(), nativeMedia);
+  const gap = clean.replace('stream.ts', 'native-gap.ts');
+  nativeMedia = gap + '\n#EXT-X-PRELOAD-HINT:TYPE=PART,URI="stitched-ad/next.m4s"';
+  assert.equal(await readTrack(), gap);
   assert.equal(await badge.isVisible(), true);
   nativeMedia = ad.replace('Amazon|ad', 'Amazon|second');
   assert.equal(await readTrack(), clean);
