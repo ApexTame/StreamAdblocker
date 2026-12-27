@@ -1,3 +1,4 @@
+import { TWITCH_BASE_URL } from '../../platforms/Twitch/channel.ts';
 import { isRecord } from '../../shared/record.ts';
 
 export const GQL_URL = 'https://gql.twitch.tv/gql';
@@ -83,9 +84,9 @@ function isEdgeAdsHost(host: string): boolean {
 }
 
 export function isCsaiOrVodAdUrl(raw: string, pathname = ''): boolean {
-  if (!URL.canParse(raw, 'https://www.twitch.tv/')) return false;
+  if (!URL.canParse(raw, TWITCH_BASE_URL)) return false;
 
-  const host = new URL(raw, 'https://www.twitch.tv/').hostname.toLowerCase();
+  const host = new URL(raw, TWITCH_BASE_URL).hostname.toLowerCase();
   if (isEdgeAdsHost(host)) return true;
 
   const isAmazonAdHost = host === 'amazon-adsystem.com' || host.endsWith('.amazon-adsystem.com');

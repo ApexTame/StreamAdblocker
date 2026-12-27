@@ -1,3 +1,5 @@
+export const KICK_BASE_URL = 'https://kick.com';
+
 export type KickRoute =
   | { kind: 'channel'; channelSlug: string }
   | { kind: 'vod'; channelSlug: string; videoId: string }
@@ -108,7 +110,7 @@ export function resolveKickAvatarUrl(value: unknown): string | undefined {
   const normalized = trimmed.startsWith('//')
     ? `https:${trimmed}`
     : trimmed.startsWith('/')
-      ? `https://kick.com${trimmed}`
+      ? `${KICK_BASE_URL}${trimmed}`
       : trimmed;
   return isTrustedKickAvatarUrl(normalized) ? normalized : undefined;
 }

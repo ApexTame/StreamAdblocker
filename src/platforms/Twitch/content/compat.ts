@@ -1,3 +1,5 @@
+import { TWITCH_BASE_URL } from '../channel.ts';
+
 export const WORKER_SENTINEL = 'streamAdblocker.twitchWorker.v1';
 export const PAGE_SENTINEL = 'streamAdblocker.twitchPage.v1';
 
@@ -14,10 +16,7 @@ export type WorkerTargetDecision =
   | { action: 'patch-blob'; sourceText: string }
   | { action: 'patch-url'; scriptUrl: string };
 
-export function isTwitchPlayerWorkerUrl(
-  rawUrl: string,
-  baseUrl = 'https://www.twitch.tv/',
-): boolean {
+export function isTwitchPlayerWorkerUrl(rawUrl: string, baseUrl = TWITCH_BASE_URL): boolean {
   if (!rawUrl || !URL.canParse(rawUrl, baseUrl)) return false;
   const parsed = new URL(rawUrl, baseUrl);
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
@@ -34,10 +33,7 @@ export function extractImportedUrls(source: string): string[] {
   return urls;
 }
 
-export function isTwitchPlayerWorkerSource(
-  source: string,
-  baseUrl = 'https://www.twitch.tv/',
-): boolean {
+export function isTwitchPlayerWorkerSource(source: string, baseUrl = TWITCH_BASE_URL): boolean {
   if (!source) return false;
   for (const imported of extractImportedUrls(source)) {
     if (isTwitchPlayerWorkerUrl(imported, baseUrl)) return true;
@@ -50,7 +46,7 @@ export function classifyWorkerTarget(
   rawUrl: string,
   options?: WorkerOptions,
   sourceText?: string,
-  baseUrl = 'https://www.twitch.tv/',
+  baseUrl = TWITCH_BASE_URL,
   nestedSourceText?: string,
 ): WorkerTargetDecision {
   // Twitch's Amazon IVS player worker is always a classic script; skip module workers (e.g. extensions).

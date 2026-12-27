@@ -1,5 +1,9 @@
 import type { ChannelProfile } from '../../shared/channelProfiles.ts';
-import { normalizeKickChannelSlug, resolveKickAvatarUrl } from '../../platforms/Kick/channel.ts';
+import {
+  KICK_BASE_URL,
+  normalizeKickChannelSlug,
+  resolveKickAvatarUrl,
+} from '../../platforms/Kick/channel.ts';
 import { asRecord } from '../../shared/record.ts';
 
 export interface KickChannelResponse {
@@ -59,13 +63,13 @@ export async function fetchKickChannel(
   signal?: AbortSignal,
   cache?: RequestCache,
   request: typeof fetch = fetch,
-  origin = 'https://kick.com',
+  origin = KICK_BASE_URL,
 ): Promise<KickChannelResponse> {
   const init: RequestInit = { credentials: 'include' };
   if (signal !== undefined) init.signal = signal;
   if (cache !== undefined) init.cache = cache;
 
-  const baseOrigin = /^https:\/\/(?:www\.)?kick\.com$/u.test(origin) ? origin : 'https://kick.com';
+  const baseOrigin = /^https:\/\/(?:www\.)?kick\.com$/u.test(origin) ? origin : KICK_BASE_URL;
   const response = await request(`${baseOrigin}/api/v2/channels/${encodeURIComponent(slug)}`, init);
   if (!response.ok) {
     throw new Error(`Could not load the Kick channel (${response.status}).`);

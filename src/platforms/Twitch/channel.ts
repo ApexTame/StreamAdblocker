@@ -1,3 +1,5 @@
+export const TWITCH_BASE_URL = 'https://www.twitch.tv/';
+
 const RESERVED_PATHS = new Set([
   'directory',
   'downloads',
