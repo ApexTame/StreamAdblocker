@@ -1,5 +1,6 @@
 import { formatTime } from './format.ts';
-import type { Activity } from './types.ts';
+import { describeBlockedAds, nextLiveBlocking, resolveLiveBlocking } from './live.ts';
+import type { Activity, LiveBlocking } from './types.ts';
 
 declare const OVERLAY_HTML: string;
 declare const OVERLAY_CSS: string;
@@ -18,6 +19,10 @@ const PLAYER_CONTAINER_SELECTOR = [
 
 let styles: CSSStyleSheet | undefined;
 
+function setText(element: Element | null, text: string): void {
+  if (element && element.textContent !== text) element.textContent = text;
+}
+
 function mountOverlay(player: HTMLElement) {
   const host = document.createElement('div');
   host.setAttribute(OVERLAY_ATTR, 'blocking');
@@ -29,6 +34,8 @@ function mountOverlay(player: HTMLElement) {
   shadow.adoptedStyleSheets = [styles];
   // Only the local, build-time React template is inserted here.
   shadow.innerHTML = OVERLAY_HTML;
+  const ads = shadow.querySelector('.ta-badge-ads');
+  const quality = shadow.querySelector('.ta-badge-quality');
   const time = shadow.querySelector('time');
   const repositioned = getComputedStyle(player).position === 'static';
   const previousPosition = player.style.position;
@@ -38,11 +45,13 @@ function mountOverlay(player: HTMLElement) {
   return {
     attached: (target?: HTMLElement) => target === player && host.parentElement === player,
     connected: () => host.isConnected && player.isConnected,
-    update({ start, end }: OverlayTiming) {
+    update({ start, live }: OverlayActivity) {
+      const end = live?.endsAt;
       const now = performance.now();
       const seconds = end === undefined ? (now - start) / 1000 : Math.ceil((end - now) / 1000);
-      const text = formatTime(seconds);
-      if (time && time.textContent !== text) time.textContent = text;
+      setText(ads, describeBlockedAds(live));
+      setText(quality, resolveLiveBlocking(live, player)?.resolution ?? '');
+      setText(time, formatTime(seconds));
     },
     remove() {
       host.remove();
@@ -84,36 +93,34 @@ interface AdShieldOptions {
 }
 
 const OVERLAY_TICK_MS = 1_000;
-// Playlist-derived estimates move in whole segments, so only a larger change (a chained ad
-// break) moves a running countdown.
-const COUNTDOWN_DRIFT_MS = 8_000;
 
-interface OverlayTiming {
+/** Every time in here, also `live.endsAt`, is on the `performance.now()` clock. */
+interface OverlayActivity {
   id: string;
   start: number;
-  end: number | undefined;
   expires: number;
+  live: LiveBlocking | undefined;
 }
 
-export function nextOverlayTiming(
-  current: OverlayTiming | undefined,
-  { id, remainingSec }: Activity,
+export function nextOverlayActivity(
+  current: OverlayActivity | undefined,
+  event: Activity,
   now: number,
   ttlMs: number,
-): OverlayTiming {
+): OverlayActivity {
   // Hidden or disabled notices don't tick, so a past break can still be in memory.
-  const previous = current?.id === id && now < current.expires ? current : undefined;
-  let end = previous?.end;
-  if (remainingSec !== undefined) {
-    const next = now + remainingSec * 1_000;
-    if (end === undefined || Math.abs(next - end) > COUNTDOWN_DRIFT_MS) end = next;
-  }
-  return { id, start: previous?.start ?? now, end, expires: now + ttlMs };
+  const previous = current?.id === event.id && now < current.expires ? current : undefined;
+  return {
+    id: event.id,
+    start: previous?.start ?? now,
+    expires: now + ttlMs,
+    live: nextLiveBlocking(previous?.live, event, now),
+  };
 }
 
 export function createAdShield({ currentId, ttlMs = 6_000 }: AdShieldOptions): AdShield {
   let enabled = false;
-  let activity: OverlayTiming | undefined;
+  let activity: OverlayActivity | undefined;
   let overlay: ReturnType<typeof mountOverlay> | undefined;
   let timer: number | undefined;
 
@@ -197,7 +204,7 @@ export function createAdShield({ currentId, ttlMs = 6_000 }: AdShieldOptions): A
         if (activity?.id === event.id) clear();
         return;
       }
-      activity = nextOverlayTiming(activity, event, performance.now(), ttlMs);
+      activity = nextOverlayActivity(activity, event, performance.now(), ttlMs);
       if (enabled) {
         startTicking();
         sync(false);

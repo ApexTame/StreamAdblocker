@@ -4,12 +4,11 @@ import { createChannelProfiles, type ChannelProfile } from '../../../shared/chan
 import {
   allowChannelRequests,
   createSettingsWatcher,
-  nextLiveBlocking,
   reportTabBadge,
-  resolveLiveBlocking,
   serveStatus,
   watchNavigation,
 } from '../../../shared/bridge.ts';
+import { nextLiveBlocking, resolveLiveBlocking } from '../../../shared/live.ts';
 import { isRecord } from '../../../shared/record.ts';
 import { sanitizeDuration } from '../../../shared/settings.ts';
 import {

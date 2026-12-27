@@ -4,9 +4,10 @@ import {
   formatStatCount,
   formatTime,
 } from '../../shared/format.ts';
+import { liveAdLabel } from '../../shared/live.ts';
 import { UNTIL_RESUMED } from '../../shared/pause.ts';
 import { getPlatformInfo } from '../../shared/platforms.ts';
-import type { AdType, BlockSource, LiveBlocking } from '../../shared/types.ts';
+import type { BlockSource, LiveBlocking } from '../../shared/types.ts';
 import { pauseMinutesLeft } from './pause.ts';
 import { canTogglePower, type PowerTab, type PowerTarget } from './power.ts';
 
@@ -22,28 +23,6 @@ export interface LiveDetails {
   resolution?: string;
   remaining?: string;
 }
-
-const AD_TYPE_LABELS: Record<AdType, string> = {
-  preroll: 'Pre-roll ad',
-  midroll: 'Mid-roll ad',
-  commercial: 'Commercial',
-  csai: 'Client-side ad',
-  ssai: 'Stitched ad',
-  shorts: 'Shorts ad',
-};
-
-const SOURCE_AD_LABELS: Record<BlockSource, string> = {
-  backup: 'Stream ad',
-  archive: 'Stream ad',
-  blank: 'Stream ad',
-  embed: 'Commercial',
-  csai: 'Client-side ad',
-  live: 'Live ad',
-  vod: 'VOD ad',
-  video: 'Video ad',
-  endStream: 'End-of-stream ad',
-  banners: 'Banner ad',
-};
 
 const SOURCE_METHOD_LABELS: Partial<Record<BlockSource, string>> = {
   backup: 'Live backup',
@@ -68,11 +47,7 @@ export function describeLiveBlocking(
   now = Date.now(),
 ): LiveDetails | undefined {
   if (!live) return undefined;
-  const adType = live.adType
-    ? AD_TYPE_LABELS[live.adType]
-    : live.source
-      ? SOURCE_AD_LABELS[live.source]
-      : undefined;
+  const adType = liveAdLabel(live);
 
   let method = live.source ? SOURCE_METHOD_LABELS[live.source] : undefined;
   if (!method && live.adType === 'preroll' && (live.source === 'live' || live.source === 'vod')) {

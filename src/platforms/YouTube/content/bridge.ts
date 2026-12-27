@@ -5,10 +5,10 @@ import {
   createSettingsWatcher,
   createTabTracker,
   reportTabBadge,
-  resolveLiveBlocking,
   serveStatus,
   watchNavigation,
 } from '../../../shared/bridge.ts';
+import { resolveLiveBlocking } from '../../../shared/live.ts';
 import { isRecord } from '../../../shared/record.ts';
 import { isActivity, sanitizeSavedSec } from '../../../shared/types.ts';
 import { isTrustedYouTubeAvatarUrl, isYouTubeCreatorId, youtubeIdFromUrl } from '../channel.ts';

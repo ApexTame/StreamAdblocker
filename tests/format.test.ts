@@ -1,11 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  nextLiveBlocking,
-  readPlaybackResolution,
-  resolveLiveBlocking,
-} from '../src/shared/bridge.ts';
-import {
   formatBadgeCount,
   formatChannelName,
   formatDuration,
@@ -13,7 +8,13 @@ import {
   formatStatCount,
   formatTime,
 } from '../src/shared/format.ts';
-import { nextOverlayTiming } from '../src/shared/overlay.ts';
+import {
+  describeBlockedAds,
+  nextLiveBlocking,
+  readPlaybackResolution,
+  resolveLiveBlocking,
+} from '../src/shared/live.ts';
+import { nextOverlayActivity } from '../src/shared/overlay.ts';
 import {
   parsePlatformDurations,
   parsePlatformTotals,
@@ -78,17 +79,37 @@ test('formatStatCount, formatTime, and formatChannelName stay clean across edge 
 
 test('a notice keeps its countdown until expiry or a new break', () => {
   const event = { id: 'demo', state: 'blocking' } as const;
-  const first = nextOverlayTiming(undefined, { ...event, remainingSec: 15 }, 0, 6_000);
-  const sameBreak = nextOverlayTiming(first, { ...event, remainingSec: 12 }, 5_000, 6_000);
+  const first = nextOverlayActivity(undefined, { ...event, remainingSec: 15 }, 0, 6_000);
+  const sameBreak = nextOverlayActivity(first, { ...event, remainingSec: 12 }, 5_000, 6_000);
   assert.equal(sameBreak.start, 0);
-  assert.equal(sameBreak.end, 15_000);
+  assert.equal(sameBreak.live?.endsAt, 15_000);
   assert.equal(sameBreak.expires, 11_000);
   for (const now of [11_000, 30_000]) {
-    const next = nextOverlayTiming(sameBreak, event, now, 6_000);
+    const next = nextOverlayActivity(sameBreak, event, now, 6_000);
     assert.equal(next.start, now);
-    assert.equal(next.end, undefined);
+    assert.equal(next.live?.endsAt, undefined);
   }
-  assert.equal(nextOverlayTiming(first, { ...event, id: 'other' }, 500, 6_000).start, 500);
+  assert.equal(nextOverlayActivity(first, { ...event, id: 'other' }, 500, 6_000).start, 500);
+});
+
+test('a notice names the ads it blocks and drops what a new break does not know', () => {
+  assert.equal(describeBlockedAds(), 'Blocking ads');
+  assert.equal(describeBlockedAds({ resolution: '1080p' }), 'Blocking ads');
+  for (const [live, text] of [
+    [{ source: 'backup', adType: 'preroll' }, 'Blocking pre-roll ads'],
+    [{ source: 'backup', adType: 'midroll' }, 'Blocking mid-roll ads'],
+    [{ source: 'embed', adType: 'commercial' }, 'Blocking commercials'],
+    [{ source: 'backup' }, 'Blocking stream ads'],
+    [{ source: 'live' }, 'Blocking live ads'],
+    [{ source: 'vod' }, 'Blocking VOD ads'],
+  ] as const) {
+    assert.equal(describeBlockedAds(live), text);
+  }
+
+  const event = { id: 'demo', state: 'blocking', source: 'backup' } as const;
+  const first = nextOverlayActivity(undefined, { ...event, adType: 'midroll' }, 0, 6_000);
+  assert.equal(nextOverlayActivity(first, event, 5_000, 6_000).live?.adType, 'midroll');
+  assert.equal(nextOverlayActivity(first, event, 6_000, 6_000).live?.adType, undefined);
 });
 
 test('parseSettings preserves legacy storage and validates multi-platform flags', () => {

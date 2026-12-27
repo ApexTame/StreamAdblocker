@@ -751,12 +751,12 @@ try {
   // Toggling Adblocker notification ON shows the notice immediately on an already-open tab (no reload needed).
   await toggle('indicator');
   await expectScripts();
-  await badge.getByRole('status').getByText('Blocking ads').waitFor();
+  await badge.getByRole('status').getByText('Blocking stitched ads').waitFor();
   await page.reload();
   await waitForBadge(twitchTabId, '');
   assert.equal(await fromPage(), clean);
   await waitForBadge(twitchTabId, '1');
-  await badge.getByText('Blocking ads').waitFor();
+  await badge.getByText('Blocking stitched ads').waitFor();
   assert.equal(await badge.evaluate((node) => getComputedStyle(node).pointerEvents), 'none');
   const muted = () =>
     page.locator('video').evaluateAll((nodes) => nodes.map((video) => video.muted));
@@ -795,7 +795,7 @@ try {
     if (!readMaster) await evaluate(page, async (url) => (await fetch(url)).text(), master);
     assert.equal(await badge.count(), 0);
     assert.equal(await fromWorker(readMaster, true), clean);
-    await badge.getByText('Blocking ads').waitFor();
+    await badge.getByText('Blocking stitched ads').waitFor();
     await waitForBadge(twitchTabId, '1');
   }
 
@@ -882,7 +882,8 @@ try {
     );
     ws.close();
   });
-  await badge.getByText('Blocking ads').waitFor();
+  await badge.getByText('Blocking commercials').waitFor();
+  await badge.getByText('HD', { exact: true }).waitFor();
   // Twitch's commercial length turns the notice timer into a countdown.
   const readSeconds = async () => {
     const [minutes, seconds] = (await badge.locator('time').textContent()).split(':').map(Number);
@@ -968,7 +969,20 @@ try {
     ['https://stream.kick.com/ivs/v1/10/media/hls/clean0.ts'],
   );
   const kickNotice = kickPage.locator('[data-ta-ad-overlay="blocking"]');
-  await kickNotice.getByRole('status').getByText('Blocking ads').waitFor();
+  await kickNotice.getByRole('status').getByText('Blocking pre-roll ads').waitFor();
+  // The notice shows the quality the video really plays, also when it changes during the break.
+  for (const height of [480, 1080]) {
+    await evaluate(
+      kickPage,
+      (value) =>
+        Object.defineProperty(document.querySelector('.kick-player video'), 'videoHeight', {
+          configurable: true,
+          value,
+        }),
+      height,
+    );
+    await kickNotice.getByText(`${height}p`, { exact: true }).waitFor();
+  }
   await toggle('kick-indicator');
 
   await waitForBadge(kickTabId, '1');

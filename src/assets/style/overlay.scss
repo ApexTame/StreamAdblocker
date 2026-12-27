@@ -38,6 +38,16 @@
   white-space: nowrap;
   -webkit-font-smoothing: antialiased;
 
+  .ta-badge-quality {
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    color: #c9c9d0;
+
+    &:empty {
+      display: none;
+    }
+  }
+
   time {
     font-family: theme.$font-mono;
     font-weight: 500;

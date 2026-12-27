@@ -4,10 +4,10 @@ import {
   createSettingsWatcher,
   createTabTracker,
   reportTabBadge,
-  resolveLiveBlocking,
   serveStatus,
   watchNavigation,
 } from '../../../shared/bridge.ts';
+import { resolveLiveBlocking } from '../../../shared/live.ts';
 import { asRecord } from '../../../shared/record.ts';
 import { isActivity, sanitizeSavedSec } from '../../../shared/types.ts';
 import { kickChannelFromUrl, normalizeKickChannelSlug, resolveKickAvatarUrl } from '../channel.ts';
