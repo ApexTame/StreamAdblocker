@@ -144,7 +144,7 @@ test('one ad retries skip without counting again or writing audio settings acros
   assert.equal(state.video.currentTime, 30);
   tick(3000);
   assert.ok(click.mock.callCount() >= 2);
-  assert.deepEqual(events, [{ source: 'video' }]);
+  assert.deepEqual(events, [{ source: 'video', savedSec: 28 }]);
   state.video = makeVideo(true);
   state.ad = false;
   tick(200);
@@ -152,7 +152,10 @@ test('one ad retries skip without counting again or writing audio settings acros
   state.ad = true;
   update();
   tick(700);
-  assert.deepEqual(events, [{ source: 'video' }, { source: 'video' }]);
+  assert.deepEqual(events, [
+    { source: 'video', savedSec: 28 },
+    { source: 'video', savedSec: 28 },
+  ]);
 });
 
 test('stitched ads survive throttled checks and retry only safe ad seeks until a clean sample', (t) => {
@@ -172,7 +175,7 @@ test('stitched ads survive throttled checks and retry only safe ad seeks until a
   tick(3000);
   assert.deepEqual(seeks, [15, 15]);
   assert.equal(state.video.currentTime, 2);
-  assert.deepEqual(events, [{ source: 'video', adType: 'ssai' }]);
+  assert.deepEqual(events, [{ source: 'video', adType: 'ssai', savedSec: 13 }]);
   state.debug = 'SSAP, CONTENT';
   tick(700);
   state.debug = 'SSAP, AD';
@@ -304,4 +307,53 @@ test('an allowed creator keeps its pending ad-supported reload until the API is 
   assert.deepEqual(loads, [['demo', 12, undefined]]);
   assert.equal(ctx.adFreeVideos.has('demo'), false);
   assert.deepEqual(events, []);
+});
+
+test('a late-loaded ad duration credits time saved once without recounting the ad', (t) => {
+  const { state, start, events, tick } = setup(t, {
+    videoDetails: { videoId: 'demo', lengthSeconds: '120' },
+  });
+  state.ad = true;
+  state.video.duration = Number.NaN;
+  state.duration = Number.NaN;
+  start();
+  assert.deepEqual(events, [{ source: 'video' }]);
+  state.video.duration = 20;
+  state.video.currentTime = 1;
+  tick(300);
+  tick(600);
+  assert.deepEqual(events, [
+    { source: 'video' },
+    { source: 'video', savedSec: 19, timeOnly: true },
+  ]);
+});
+
+test('failed SSAP seeks credit nothing while consecutive ads in a pod each credit once', (t) => {
+  const { state, player, start, events, tick, update } = setup(t, {
+    videoDetails: { videoId: 'demo', lengthSeconds: '120' },
+  });
+  state.debug = 'SSAP, AD';
+  player.seekTo = () => {
+    throw new Error('seek failed');
+  };
+  start();
+  assert.deepEqual(events, [{ source: 'video', adType: 'ssai' }]);
+  state.debug = 'SSAP, CONTENT';
+  tick(700);
+
+  // Two back-to-back ads while ad-showing stays active both credit once.
+  events.length = 0;
+  state.ad = true;
+  state.video.duration = 30;
+  state.video.currentTime = 2;
+  update();
+  tick(700);
+  state.video.duration = 20;
+  state.video.currentTime = 0;
+  update();
+  tick(700);
+  assert.deepEqual(events, [
+    { source: 'video', savedSec: 28 },
+    { source: 'video', savedSec: 20, timeOnly: true },
+  ]);
 });

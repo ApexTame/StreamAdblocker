@@ -4,9 +4,12 @@ import { api } from '../../shared/api.ts';
 import { isRecord } from '../../shared/record.ts';
 import {
   BLOCKED_BY_PLATFORM_KEY,
+  parsePlatformDurations,
   parsePlatformTotals,
-  readPlatformTotals,
+  readPlatformStats,
   readSettings,
+  sanitizeDuration,
+  TIME_SAVED_BY_PLATFORM_KEY,
   type PlatformTotals,
   type Settings,
 } from '../../shared/settings.ts';
@@ -33,9 +36,11 @@ function readStatus(value: unknown): TabStatus | null {
   ) {
     return null;
   }
+  const savedSec = sanitizeDuration(value.savedSec);
   return {
     state,
     blocked,
+    ...(savedSec > 0 ? { savedSec } : {}),
     adPlaying,
     kinds: readAdCounts(value.kinds),
     live: state === 'blocking' ? readLiveBlocking(value.live) : undefined,
@@ -53,17 +58,27 @@ async function isCurrent(target: PopupTarget): Promise<boolean> {
 function useActiveTab(settings?: Settings) {
   const [target, setTarget] = useState<PopupTarget>();
   const [totals, setTotals] = useState<PlatformTotals>();
+  const [timeSaved, setTimeSaved] = useState<PlatformTotals>();
 
   useEffect(() => {
     const onChanged = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
-      const change = area === 'local' ? changes[BLOCKED_BY_PLATFORM_KEY] : undefined;
-      if (change) setTotals(parsePlatformTotals(change.newValue));
+      if (area !== 'local') return;
+      const blockedChange = changes[BLOCKED_BY_PLATFORM_KEY];
+      if (blockedChange) setTotals(parsePlatformTotals(blockedChange.newValue));
+      const timeChange = changes[TIME_SAVED_BY_PLATFORM_KEY];
+      if (timeChange) setTimeSaved(parsePlatformDurations(timeChange.newValue));
     };
     api.storage.onChanged.addListener(onChanged);
-    readPlatformTotals().then(
-      // A count that changed in the meantime is newer than this one.
-      (stored) => setTotals((current) => current ?? stored),
-      () => setTotals((current) => current ?? parsePlatformTotals(undefined)),
+    readPlatformStats().then(
+      // A stat that changed in the meantime is newer than this one.
+      (stored) => {
+        setTotals((current) => current ?? stored.blocked);
+        setTimeSaved((current) => current ?? stored.timeSaved);
+      },
+      () => {
+        setTotals((current) => current ?? parsePlatformTotals(undefined));
+        setTimeSaved((current) => current ?? parsePlatformDurations(undefined));
+      },
     );
     return () => api.storage.onChanged.removeListener(onChanged);
   }, []);
@@ -157,7 +172,7 @@ function useActiveTab(settings?: Settings) {
     };
   }, [settings]);
 
-  return { target, totals };
+  return { target, totals, timeSaved };
 }
 
 /** Renders again whenever the time left of a pause reads differently. */
@@ -189,7 +204,7 @@ export function usePopupState() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [changed, setChanged] = useState<ReloadTarget>();
-  const { target, totals } = useActiveTab(settings);
+  const { target, totals, timeSaved } = useActiveTab(settings);
   const tab = target && target !== 'all' ? target : undefined;
   const id = tab?.id;
   const url = tab?.url;
@@ -274,6 +289,7 @@ export function usePopupState() {
     settings,
     target,
     totals,
+    timeSaved,
     busy,
     error,
     changed: changed?.platform,

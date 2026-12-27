@@ -7,6 +7,8 @@ const sources = new Set<string>(BLOCK_SOURCES);
 const adTypes = new Set<string>(AD_TYPES);
 const RESOLUTION_RE = /^(?:\d{2,4}p|HD)$/;
 const MAX_LIVE_REMAINING_MS = 15 * 60_000;
+export const MAX_AD_DURATION_SEC = 600;
+const MAX_SAVED_SEC = 1_800;
 
 export type BlockSource = (typeof BLOCK_SOURCES)[number];
 
@@ -28,6 +30,8 @@ export interface Activity {
   quality?: string;
   resolution?: string;
   remainingSec?: number;
+  /** Known ad duration (seconds) saved by this event. */
+  savedSec?: number;
 }
 
 export interface LiveBlocking {
@@ -50,6 +54,8 @@ export interface TabStatus {
   state: ProtectionState;
   adPlaying: boolean;
   blocked: number;
+  /** Known ad time (seconds) saved on this tab. */
+  savedSec?: number | undefined;
   /** How much of it each switch blocked. */
   kinds: AdCounts;
   /** Active blocking details shown in the popup while an ad is being blocked. */
@@ -110,9 +116,14 @@ function isActivityId(value: unknown): value is string {
   return typeof value === 'string' && /^[a-zA-Z0-9_-]{1,100}$/.test(value);
 }
 
+export function sanitizeSavedSec(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return 0;
+  return Math.min(MAX_SAVED_SEC, Math.round(value * 1_000) / 1_000);
+}
+
 export function isActivity(value: unknown): value is Activity {
   if (!isRecord(value) || !isActivityId(value.id)) return false;
-  const { state, source, adType, quality, resolution, remainingSec } = value;
+  const { state, source, adType, quality, resolution, remainingSec, savedSec } = value;
   return (
     (state === 'blocking' || state === 'idle') &&
     (source === undefined || (typeof source === 'string' && sources.has(source))) &&
@@ -121,7 +132,9 @@ export function isActivity(value: unknown): value is Activity {
       (typeof quality === 'string' && /^[A-Za-z0-9]{1,12}$/.test(quality))) &&
     (resolution === undefined || isResolution(resolution)) &&
     (remainingSec === undefined ||
-      (typeof remainingSec === 'number' && Number.isFinite(remainingSec) && remainingSec >= 0))
+      (typeof remainingSec === 'number' && Number.isFinite(remainingSec) && remainingSec >= 0)) &&
+    (savedSec === undefined ||
+      (typeof savedSec === 'number' && Number.isFinite(savedSec) && savedSec >= 0))
   );
 }
 

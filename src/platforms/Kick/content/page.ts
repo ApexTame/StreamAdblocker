@@ -2,7 +2,12 @@ import { createAdShield } from '../../../shared/overlay.ts';
 import { savePageCache } from '../../../shared/pageCache.ts';
 import { readPauseHint } from '../../../shared/pause.ts';
 import { asRecord } from '../../../shared/record.ts';
-import type { Activity, AdType } from '../../../shared/types.ts';
+import {
+  MAX_AD_DURATION_SEC,
+  sanitizeSavedSec,
+  type Activity,
+  type AdType,
+} from '../../../shared/types.ts';
 import { getKickRoute, kickChannelFromUrl, normalizeKickChannelSlug } from '../channel.ts';
 import { installKickPlaybackInterceptor } from '../playback/playbackInterceptor.ts';
 import {
@@ -90,7 +95,12 @@ function isValidWorkerReport(value: unknown): value is KickWorkerReport {
         !/[?#]/u.test(segment.id) &&
         Number.isFinite(segment.duration) &&
         segment.duration > 0 &&
-        segment.duration <= 600,
+        segment.duration <= MAX_AD_DURATION_SEC &&
+        (segment.offset === undefined ||
+          (typeof segment.offset === 'number' &&
+            Number.isFinite(segment.offset) &&
+            segment.offset >= 0)) &&
+        (segment.preroll === undefined || typeof segment.preroll === 'boolean'),
     )
   );
 }
@@ -108,16 +118,32 @@ function reportActivity(activity: Activity): void {
   window.postMessage({ kickAdblockerActivity: activity }, location.origin);
 }
 
-function reportBlocked(kind: KickAdKind, channel: string, adType?: AdType): void {
+function reportBlocked(
+  kind: KickAdKind,
+  channel: string,
+  adType?: AdType,
+  savedSec?: number,
+): void {
+  const duration = sanitizeSavedSec(savedSec);
   if (kind === 'live' || kind === 'vod') {
     reportActivity({
       id: channel || kickChannelFromUrl(location.href) || 'kick',
       state: 'blocking',
       source: kind,
       ...(adType ? { adType } : {}),
+      ...(duration > 0 ? { savedSec: duration } : {}),
     });
   } else {
-    window.postMessage({ kickAdblockerAdBlocked: { kind, channel } }, location.origin);
+    window.postMessage(
+      {
+        kickAdblockerAdBlocked: {
+          kind,
+          channel,
+          ...(kind === 'endStream' && duration > 0 ? { savedSec: duration } : {}),
+        },
+      },
+      location.origin,
+    );
   }
 }
 
@@ -207,7 +233,16 @@ class KickPlayerWorker extends NativeWorker {
 
     if (!this.active || !isValidWorkerReport(message)) return;
     if (!policy(message.channel)[message.kind]) return;
-    reportBlocked(message.kind, message.channel, message.preroll ? 'preroll' : undefined);
+    // Live #EXT-X-GAP skips segments without replacing live video, and VOD mid-rolls may never be
+    // reached, so credit only leading VOD pre-rolls immediately skipped at startup.
+    const savedSec =
+      message.kind === 'vod'
+        ? message.segments.reduce(
+            (sum, segment) => sum + (segment.preroll ? segment.duration : 0),
+            0,
+          )
+        : 0;
+    reportBlocked(message.kind, message.channel, message.preroll ? 'preroll' : undefined, savedSec);
   };
 
   private readonly release = (): void => {
@@ -260,7 +295,7 @@ function syncPageWatchers(): void {
 installKickPlaybackInterceptor(window, {
   policy,
   signal: () => cancellation.signal,
-  onVodBlocked: (channel) => reportBlocked('vod', channel),
+  onVodBlocked: (channel, savedSec) => reportBlocked('vod', channel, undefined, savedSec),
   onProfile: (profile) => {
     window.postMessage({ kickAdblockerProfile: profile }, location.origin);
   },

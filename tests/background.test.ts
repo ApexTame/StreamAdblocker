@@ -195,12 +195,102 @@ test('tab status keeps validated live details only while actively blocking', asy
     channel: 'abcdef',
     state: 'ready',
     blocked: 1,
+    savedSec: 28.4,
     live: { source: 'video', resolution: '1080p' },
   });
   const idle = (await send({ type: 'status', tabId: tab.id })) as {
     state: string;
+    savedSec?: number;
     live?: unknown;
   };
   assert.equal(idle.state, 'ready');
+  assert.equal(idle.savedSec, 28.4);
   assert.equal(idle.live, undefined);
+
+  readCounters = async () => ({ channel: 'abcdef', state: 'ready', blocked: 1, savedSec: -5 });
+  const invalidSaved = (await send({ type: 'status', tabId: tab.id })) as { savedSec?: number };
+  assert.equal(invalidSaved.savedSec, undefined);
+});
+
+test('badge reports batch blocked counts and validated time saved into storage', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const writes: Record<string, unknown>[] = [];
+  t.mock.method(storage.local, 'set', async (values: Record<string, unknown>) => {
+    writes.push(structuredClone(values));
+  });
+
+  receive(
+    { type: 'badge', blocked: 1, delta: 1, savedSec: 15.25, state: 'blocking' },
+    sender,
+    () => {},
+  );
+  receive(
+    { type: 'badge', blocked: 1, delta: 0, savedSec: 8.5, state: 'blocking' },
+    sender,
+    () => {},
+  );
+  receive(
+    { type: 'badge', blocked: 0, delta: 1, savedSec: 60, state: 'subscribed', subscribed: true },
+    {
+      ...sender,
+      url: 'https://www.twitch.tv/demo',
+      tab: { id: 8, url: 'https://www.twitch.tv/demo' },
+    },
+    () => {},
+  );
+  receive(
+    { type: 'badge', blocked: 2, delta: 0, savedSec: 5000, state: 'ready' },
+    sender,
+    () => {},
+  );
+
+  t.mock.timers.tick(1_000);
+  await settle();
+  assert.equal(writes.length, 1);
+  assert.deepEqual(writes[0], {
+    blockedByPlatform: { twitch: 0, kick: 0, peacock: 0, youtube: 1 },
+    timeSavedByPlatform: { twitch: 0, kick: 0, peacock: 0, youtube: 1823.75 },
+  });
+
+  // Time-only updates write only timeSavedByPlatform without touching blockedByPlatform.
+  receive(
+    { type: 'badge', blocked: 2, delta: 0, savedSec: 4, state: 'blocking' },
+    sender,
+    () => {},
+  );
+  t.mock.timers.tick(1_000);
+  await settle();
+  assert.deepEqual(writes[1], {
+    timeSavedByPlatform: { twitch: 0, kick: 0, peacock: 0, youtube: 1827.75 },
+  });
+
+  // A failed write preserves unsaved revisions and serializes with subsequent writes.
+  let failNext = true;
+  t.mock.method(storage.local, 'set', async (values: Record<string, unknown>) => {
+    if (failNext) {
+      failNext = false;
+      throw new Error('quota');
+    }
+    writes.push(structuredClone(values));
+  });
+  receive(
+    { type: 'badge', blocked: 3, delta: 1, savedSec: 6, state: 'blocking' },
+    sender,
+    () => {},
+  );
+  t.mock.timers.tick(1_000);
+  await settle();
+  assert.equal(writes.length, 2);
+
+  receive(
+    { type: 'badge', blocked: 3, delta: 0, savedSec: 4, state: 'blocking' },
+    sender,
+    () => {},
+  );
+  t.mock.timers.tick(1_000);
+  await settle();
+  assert.deepEqual(writes[2], {
+    blockedByPlatform: { twitch: 0, kick: 0, peacock: 0, youtube: 2 },
+    timeSavedByPlatform: { twitch: 0, kick: 0, peacock: 0, youtube: 1837.75 },
+  });
 });

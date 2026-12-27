@@ -3,6 +3,7 @@ export {
   detectAds,
   isCleanBackup,
   stripAdMarkers,
+  type AdDetection,
   type BlankUriRegistrar,
 } from './hls/ads.ts';
 export {

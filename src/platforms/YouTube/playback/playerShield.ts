@@ -1,5 +1,6 @@
 import { isAntiAdblockPlayabilityError } from '../../../api/YouTube/prune.ts';
 import { asRecord } from '../../../shared/record.ts';
+import { MAX_AD_DURATION_SEC } from '../../../shared/types.ts';
 import type { YouTubeHookContext, YouTubeRecoveryMode } from './types.ts';
 
 const SKIP_BUTTON_SELECTOR = [
@@ -46,6 +47,7 @@ interface ShieldState {
   enforcementSearchDue: boolean;
   lastEnforcementSearchAt: number;
   activeAd: 'class' | 'ssap' | undefined;
+  reportedAdKey: string | undefined;
   hiddenErrors: Map<HTMLElement, string>;
   handledEnforcement: boolean;
   recoveryVideoId: string;
@@ -69,6 +71,7 @@ function createShieldState(): ShieldState {
     enforcementSearchDue: true,
     lastEnforcementSearchAt: Number.NEGATIVE_INFINITY,
     activeAd: undefined,
+    reportedAdKey: undefined,
     hiddenErrors: new Map(),
     handledEnforcement: false,
     recoveryVideoId: '',
@@ -96,6 +99,7 @@ function trackPlayerElements(state: ShieldState, observer: MutationObserver): vo
   if (player !== state.player) {
     state.player = player;
     state.activeAd = undefined;
+    state.reportedAdKey = undefined;
     state.lastSsapCheckAt = Number.NEGATIVE_INFINITY;
     if (player) observer.observe(player, { attributeFilter: ['class'] });
   }
@@ -422,27 +426,59 @@ function recoverUnplayableResponse(
   return true;
 }
 
+function adInstanceKey(
+  video: HTMLVideoElement | null,
+  ssapAd: boolean,
+  adEnd: number | undefined,
+): string | undefined {
+  if (adEnd === undefined) return undefined;
+  const src = video?.currentSrc || video?.src || '';
+  return `${ssapAd ? 'ssap' : 'class'}:${src}:${Math.round(adEnd * 10)}`;
+}
+
 function skipActiveAd(
   player: YouTubePlayerElement,
   video: HTMLVideoElement | null,
   ssapAd: boolean,
   response: unknown,
-): void {
+): { adKey: string | undefined; savedSec: number | undefined } {
+  let adEnd: number | undefined;
+  let savedSec: number | undefined;
   if (video) {
-    const adEnd = readAdEnd(player, video, ssapAd, readContentSeconds(response));
+    adEnd = readAdEnd(player, video, ssapAd, readContentSeconds(response));
     if (adEnd !== undefined && ssapAd) {
       try {
         const current = player.getProgressState?.()?.current;
-        if (typeof current === 'number' && adEnd - current > 1) player.seekTo?.(adEnd, true);
+        if (
+          typeof current === 'number' &&
+          Number.isFinite(current) &&
+          adEnd - current > 1 &&
+          typeof player.seekTo === 'function'
+        ) {
+          player.seekTo(adEnd, true);
+          savedSec = adEnd - current;
+        }
       } catch {
         // Ignore player seek errors if the internal API is mid-transition.
       }
     } else if (adEnd !== undefined && video.currentTime < adEnd - 0.1) {
+      const skipped = adEnd - Math.max(0, video.currentTime);
       video.currentTime = adEnd;
+      savedSec = skipped;
     }
   }
 
   player.querySelector<HTMLElement>(SKIP_BUTTON_SELECTOR)?.click();
+  return {
+    adKey: adInstanceKey(video, ssapAd, adEnd),
+    savedSec:
+      savedSec !== undefined &&
+      Number.isFinite(savedSec) &&
+      savedSec > 0 &&
+      savedSec <= MAX_AD_DURATION_SEC
+        ? savedSec
+        : undefined,
+  };
 }
 
 // Returns true when an ad or recovery is in progress and needs a follow-up check.
@@ -457,6 +493,7 @@ function inspectPlayer(state: ShieldState, ctx: YouTubeHookContext): boolean {
   if (!config.video || !player) {
     restoreErrors(state);
     state.activeAd = undefined;
+    state.reportedAdKey = undefined;
     if (!checkEnforcement) return false;
   }
   const response = player && readPlayerResponse(player);
@@ -469,6 +506,7 @@ function inspectPlayer(state: ShieldState, ctx: YouTubeHookContext): boolean {
     restoreErrors(state);
     state.enforcementSearchDue = false;
     state.activeAd = undefined;
+    state.reportedAdKey = undefined;
     ctx.setRecoveryMode(undefined);
     return false;
   }
@@ -479,6 +517,7 @@ function inspectPlayer(state: ShieldState, ctx: YouTubeHookContext): boolean {
   if (ctx.allowsAds(response)) {
     restoreErrors(state);
     state.activeAd = undefined;
+    state.reportedAdKey = undefined;
     ctx.setRecoveryMode(undefined);
     // The creator is only known once the video has loaded, so load it again with its ads.
     if (videoId && typeof player.loadVideoById === 'function' && ctx.adFreeVideos.delete(videoId)) {
@@ -501,13 +540,22 @@ function inspectPlayer(state: ShieldState, ctx: YouTubeHookContext): boolean {
   if (adClass || ssapAd) {
     const entering = !state.activeAd;
     state.activeAd = adClass ? 'class' : 'ssap';
-    skipActiveAd(player, video, !adClass, response);
-    if (entering)
-      ctx.onBlocked(adClass ? { source: 'video' } : { source: 'video', adType: 'ssai' });
+    const { adKey, savedSec: skippedSec } = skipActiveAd(player, video, !adClass, response);
+    const savedSec = adKey !== undefined && adKey !== state.reportedAdKey ? skippedSec : undefined;
+    if (savedSec !== undefined && adKey !== undefined) state.reportedAdKey = adKey;
+    if (entering || savedSec !== undefined) {
+      ctx.onBlocked({
+        source: 'video',
+        ...(adClass ? {} : { adType: 'ssai' }),
+        ...(savedSec !== undefined ? { savedSec } : {}),
+        ...(!entering ? { timeOnly: true } : {}),
+      });
+    }
     return true;
   }
 
   state.activeAd = undefined;
+  state.reportedAdKey = undefined;
   if (config.banners) {
     player.querySelector<HTMLElement>(OVERLAY_CLOSE_SELECTOR)?.click();
   }
@@ -601,6 +649,7 @@ export function startYouTubePlayerShield(ctx: YouTubeHookContext): {
 
   const onNavigate = (): void => {
     state.activeAd = undefined;
+    state.reportedAdKey = undefined;
     state.lastSsapCheckAt = Number.NEGATIVE_INFINITY;
     state.flexy = null;
     state.domChanged = true;

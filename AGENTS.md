@@ -7,7 +7,7 @@ Stream Adblocker blocks video, Shorts, VOD, banner, and overlay ads on Twitch, K
 - **Keep viewing unobstructed, HD, and low-latency.** Never cover the video or alter viewer mute/volume state during ad breaks. Always prioritize real-time HD live backup streams first, step down to real-time low-latency (`fast_bread=true`) live fallbacks while automatically upgrading back to HD live backups once clean, and reserve delayed HD live archives (`index-dvr.m3u8`) as a last-resort fallback before blank segments so latency stays in sync with chat.
 - **Stay zero-proxy and lightweight.** Keep all requests directly between the browser and each streaming platform. Avoid repeated DOM scans, background polling leaks, and heavy runtime bundles in page/worker hooks.
 - **Support both browsers.** Account for Chromium and Firefox differences in MV3 background runtimes (`service_worker` vs. `scripts`), `scripting`, `declarativeNetRequest`, and `action` badge APIs.
-- **Respect saved state and privacy.** Persist only user preferences and local blocked counts in `chrome.storage.local`. Never log or copy channel names, whitelists, tokens, or auth headers into debug info or commits.
+- **Respect saved state and privacy.** Persist only user preferences, local blocked counts, and local time saved in `chrome.storage.local`. Never log or copy channel names, whitelists, tokens, or auth headers into debug info or commits.
 
 Find the root cause, make the smallest correct change, and remove complexity that no longer serves it. Follow the maintainer's scope and explain real platform constraints clearly.
 

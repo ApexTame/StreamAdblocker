@@ -3,12 +3,14 @@ import { once } from 'node:events';
 import test, { describe, it } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { installCsaiXhrBlocker } from '../src/platforms/Twitch/content/xhrBlock.ts';
+import { installHermesObserver } from '../src/platforms/Twitch/content/hermesHook.ts';
 import {
   classifyWorkerTarget,
   isTwitchPlayerWorkerSource,
   isTwitchPlayerWorkerUrl,
   WORKER_SENTINEL,
 } from '../src/platforms/Twitch/content/compat.ts';
+import type { Activity } from '../src/shared/types.ts';
 import { installGlobals, mockBridge, MockXhr } from './browser.ts';
 
 const ad = 'https://edge.ads.twitch.tv/v1/ad';
@@ -240,19 +242,42 @@ test(
 );
 
 test('incomplete Twitch profiles are retried after a cooldown and late blocking events are ignored', async (t) => {
-  t.mock.timers.enable({ apis: ['Date'] });
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
   let requests = 0;
-  const { read, change, post } = mockBridge(t, 'https://www.twitch.tv/demo');
+  const { read, change, post, messages } = mockBridge(t, 'https://www.twitch.tv/demo');
   t.mock.method(globalThis, 'fetch', async () => {
     requests++;
     return Response.json({ data: { user: { displayName: 'Demo' } } });
   });
   await import('../src/platforms/Twitch/content/bridge.ts');
-  const block = () => post({ twitchAdblockerActivity: { id: 'demo', state: 'blocking' } });
+  const block = (patch: Partial<Activity> = {}) =>
+    post({ twitchAdblockerActivity: { id: 'demo', state: 'blocking', ...patch } });
   await setImmediate();
-  block();
+  block({ savedSec: 2 });
+  // Mid-break polls update local tab status immediately without waking the background every poll.
+  block({ savedSec: 4 });
+  block({ savedSec: 2 });
   assert.equal((await read()).state, 'blocking');
+  assert.equal((await read()).blocked, 1);
+  assert.equal((await read()).savedSec, 8);
+  assert.deepEqual(
+    messages.filter((m) => m.type === 'badge' && (m.delta || m.savedSec)),
+    [{ type: 'badge', blocked: 1, delta: 1, savedSec: 2, state: 'blocking', subscribed: false }],
+  );
+  // Returning to idle flushes all buffered saved time in a single message.
+  post({ twitchAdblockerActivity: { id: 'demo', state: 'idle', savedSec: 3 } });
+  assert.equal((await read()).state, 'ready');
+  assert.equal((await read()).blocked, 1);
+  assert.equal((await read()).savedSec, 11);
+  assert.deepEqual(
+    messages.filter((m) => m.type === 'badge' && (m.delta || m.savedSec)),
+    [
+      { type: 'badge', blocked: 1, delta: 1, savedSec: 2, state: 'blocking', subscribed: false },
+      { type: 'badge', blocked: 1, delta: 0, savedSec: 9, state: 'ready', subscribed: false },
+    ],
+  );
   assert.equal(requests, 1);
+  block();
   change({ whitelist: { newValue: ['demo'] } });
   block();
   assert.equal((await read()).state, 'ready');
@@ -262,6 +287,76 @@ test('incomplete Twitch profiles are retried after a cooldown and late blocking 
   t.mock.timers.tick(61_000);
   await read();
   assert.equal(requests, 2);
+});
+
+test('Hermes commercial observer ignores duplicate notices and returns credited time for late HLS handoff', (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1_000 });
+  t.mock.method(performance, 'now', () => Date.now());
+  const sockets: EventTarget[] = [];
+  const urls: string[] = [];
+  class FakeWebSocket extends EventTarget {
+    constructor(url: string) {
+      super();
+      urls.push(url);
+      sockets.push(this);
+    }
+  }
+  const win = {
+    WebSocket: FakeWebSocket,
+    setInterval,
+    clearInterval,
+    setTimeout,
+    clearTimeout,
+  };
+  installGlobals(t, { window: win });
+  const events: Activity[] = [];
+  const clear = installHermesObserver({
+    getChannel: () => 'demo',
+    shouldTrack: () => true,
+    onActivity: (event) => events.push(event),
+  });
+  t.after(() => clear());
+
+  new win.WebSocket('wss://hermes.twitch.tv/v1');
+  assert.deepEqual(urls, ['wss://hermes.twitch.tv/v1']);
+  const sendCommercial = (length: number) =>
+    sockets[0]!.dispatchEvent(
+      new MessageEvent('message', { data: JSON.stringify({ type: 'commercial', length }) }),
+    );
+
+  // Full 30s break ignores a duplicate notice arriving at 20s and still credits 30s exact.
+  sendCommercial(30);
+  assert.equal(events.at(-1)?.state, 'blocking');
+  assert.equal(events.at(-1)?.savedSec, undefined);
+  t.mock.timers.tick(20_000);
+  sendCommercial(30);
+  t.mock.timers.tick(10_000);
+  assert.equal(events.at(-1)?.state, 'idle');
+  assert.equal(
+    events.reduce((sum, event) => sum + (event.savedSec ?? 0), 0),
+    30,
+  );
+
+  // Early handoff to HLS after 3s credits nothing and reports 0 already credited.
+  events.length = 0;
+  sendCommercial(60);
+  t.mock.timers.tick(3_000);
+  assert.equal(clear(), 0);
+  assert.equal(
+    events.reduce((sum, event) => sum + (event.savedSec ?? 0), 0),
+    0,
+  );
+
+  // Late handoff after the 8s heartbeat returns the 8s already credited so page.ts can deduct overlap.
+  events.length = 0;
+  sendCommercial(60);
+  t.mock.timers.tick(8_000);
+  t.mock.timers.tick(2_000);
+  assert.equal(clear(), 8);
+  assert.equal(
+    events.reduce((sum, event) => sum + (event.savedSec ?? 0), 0),
+    8,
+  );
 });
 
 const workerUrl = 'https://static.twitchcdn.net/assets/amazon-ivs-wasmworker.min-abc.js';

@@ -1,4 +1,3 @@
-const MIN_DURATION_SEC = 15;
 const MAX_DURATION_SEC = 300;
 
 interface CommercialEvent {
@@ -9,7 +8,9 @@ interface CommercialEvent {
 function readDurationSec(payload: Record<string, unknown>): number | undefined {
   const raw = payload.length ?? payload.duration ?? payload.duration_seconds;
   if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return;
-  return Math.min(MAX_DURATION_SEC, Math.max(MIN_DURATION_SEC, Math.round(raw)));
+  const rounded = Math.round(raw);
+  if (rounded <= 0) return;
+  return Math.min(MAX_DURATION_SEC, rounded);
 }
 
 function isCommercialType(value: unknown): boolean {

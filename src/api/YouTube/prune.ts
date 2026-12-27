@@ -1,4 +1,6 @@
+import { addBounded } from '../../shared/bounded.ts';
 import { asRecord } from '../../shared/record.ts';
+import { MAX_AD_DURATION_SEC } from '../../shared/types.ts';
 import { classifyYouTubeRequest, isYouTubeFeedApiUrl } from './endpoints.ts';
 import {
   compilePruneRules,
@@ -93,16 +95,22 @@ export interface RewriteOptions {
   allowsAds?: (payload: unknown) => boolean;
   /** Videos whose player response was requested without ads. */
   adFreeVideos?: ReadonlySet<string>;
+  /** Active video ID on the page; when set, only matching responses credit time saved. */
+  activeVideoId?: string | undefined;
+  /** Bounded set of already-credited video+ad keys across repeated player responses. */
+  creditedAdIds?: Set<string> | undefined;
 }
 
 export interface DynamicPruneOutcome {
   prunedCount: number;
   source?: 'video' | 'banners';
+  savedSec?: number;
 }
 
 export interface RewriteOutcome {
   text: string;
   prunedCount: number;
+  savedSec?: number;
 }
 
 function hasAnyFeedAdKey(rec: Record<string, unknown>): boolean {
@@ -182,13 +190,195 @@ export function pruneYouTubeParsedText(payload: unknown, options: RewriteOptions
   return pruneYouTubeFeedPayload(payload);
 }
 
+function parsePositiveSeconds(value: unknown, scale = 1): number | undefined {
+  const raw = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : NaN;
+  const seconds = raw * scale;
+  return Number.isFinite(seconds) && seconds > 0 && seconds <= MAX_AD_DURATION_SEC
+    ? seconds
+    : undefined;
+}
+
+function stringProp(rec: Record<string, unknown>, key: string): string | undefined {
+  const value = rec[key];
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+interface AdDurationState {
+  videoId: string | undefined;
+  seenIds: Set<string>;
+  creditedAdIds: Set<string> | undefined;
+  anonIndex: number;
+}
+
+function claimAdDuration(
+  state: AdDurationState,
+  seconds: number | undefined,
+  skipOffsetSec: number | undefined,
+  ids: readonly (string | undefined)[],
+): number {
+  if (seconds === undefined) return 0;
+  // Cap skippable ads at their mandatory wait before the skip button appears.
+  const effective = skipOffsetSec !== undefined ? Math.min(seconds, skipOffsetSec) : seconds;
+  if (!(effective > 0)) return 0;
+
+  const knownIds = ids.filter((id): id is string => Boolean(id));
+  const keys =
+    knownIds.length > 0 ? knownIds : [`anon:${state.anonIndex++}:${Math.round(effective * 10)}`];
+  for (const key of keys) {
+    const scoped = state.videoId ? `${state.videoId}:${key}` : key;
+    if (state.seenIds.has(key) || state.creditedAdIds?.has(scoped)) return 0;
+  }
+  for (const key of keys) {
+    state.seenIds.add(key);
+    if (state.creditedAdIds) {
+      addBounded(state.creditedAdIds, state.videoId ? `${state.videoId}:${key}` : key, 256);
+    }
+  }
+  return effective;
+}
+
+function extractAdDurationFromPlayerResponse(
+  value: unknown,
+  state: AdDurationState,
+  skipOffsetSec: number | undefined,
+  fallbackId?: string,
+): number {
+  let parsed: unknown = value;
+  if (typeof value === 'string') {
+    if (!value.includes('lengthSeconds')) return 0;
+    try {
+      parsed = nativeJsonParse(value);
+    } catch {
+      return 0;
+    }
+  }
+  const details = asRecord(asRecord(parsed)?.videoDetails);
+  if (!details) return 0;
+  return claimAdDuration(state, parsePositiveSeconds(details.lengthSeconds), skipOffsetSec, [
+    stringProp(details, 'videoId'),
+    fallbackId,
+  ]);
+}
+
+function collectAdDurations(
+  node: unknown,
+  state: AdDurationState,
+  depth = 0,
+  contextId?: string,
+  inVideoAd = false,
+): number {
+  if (depth > MAX_DEPTH || !node || typeof node !== 'object') return 0;
+  if (Array.isArray(node)) {
+    let total = 0;
+    for (const item of node) {
+      total += collectAdDurations(item, state, depth + 1, undefined, inVideoAd);
+    }
+    return total;
+  }
+
+  const rec = node as Record<string, unknown>;
+  const meta = asRecord(rec.adLayoutMetadata);
+  const nodeId =
+    stringProp(rec, 'externalVideoId') ??
+    stringProp(rec, 'adVideoId') ??
+    stringProp(rec, 'videoId') ??
+    stringProp(rec, 'layoutId') ??
+    (meta && stringProp(meta, 'layoutId')) ??
+    contextId;
+  const skipOffsetSec = parsePositiveSeconds(rec.skipOffsetMilliseconds, 1 / 1_000);
+
+  let total = 0;
+  let creditedHere = false;
+  const credit = (seconds: number | undefined, id?: string): boolean => {
+    const added = claimAdDuration(state, seconds, skipOffsetSec, [id, nodeId]);
+    if (added <= 0) return false;
+    total += added;
+    creditedHere = true;
+    return true;
+  };
+
+  if ('playerResponse' in rec) {
+    const sec = extractAdDurationFromPlayerResponse(
+      rec.playerResponse,
+      state,
+      skipOffsetSec,
+      nodeId,
+    );
+    if (sec > 0) {
+      total += sec;
+      creditedHere = true;
+    }
+  }
+  if (!creditedHere && 'videoDetails' in rec) {
+    const details = asRecord(rec.videoDetails);
+    if (details) {
+      credit(parsePositiveSeconds(details.lengthSeconds), stringProp(details, 'videoId'));
+    }
+  }
+  if (!creditedHere && typeof rec.playerVars === 'string') {
+    const raw = rec.playerVars;
+    if (raw.includes('player_response') || raw.includes('length_seconds')) {
+      const params = new URLSearchParams(raw);
+      const nested = params.get('player_response');
+      if (nested) {
+        const sec = extractAdDurationFromPlayerResponse(nested, state, skipOffsetSec, nodeId);
+        if (sec > 0) {
+          total += sec;
+          creditedHere = true;
+        }
+      }
+      if (!creditedHere) {
+        const id = params.get('video_id') ?? params.get('ad_id') ?? undefined;
+        credit(parsePositiveSeconds(params.get('length_seconds')), id);
+      }
+    }
+  }
+  if (!creditedHere) {
+    const explicit =
+      parsePositiveSeconds(rec.adDurationSeconds) ??
+      parsePositiveSeconds(rec.adDurationMs, 1 / 1_000) ??
+      (inVideoAd ? parsePositiveSeconds(rec.lengthSeconds) : undefined);
+    credit(explicit);
+  }
+
+  for (const key in rec) {
+    if (key === 'playerResponse' || key === 'videoDetails') continue;
+    const value = rec[key];
+    if (!value || typeof value !== 'object') continue;
+    const childIsVideoAd = key === 'instreamVideoAdRenderer' || key === 'videoAdRenderer';
+    total += collectAdDurations(value, state, depth + 1, nodeId, childIsVideoAd);
+  }
+  return total;
+}
+
+function extractPlayerAdDurationSec(
+  response: Record<string, unknown>,
+  options: RewriteOptions,
+): number {
+  const details = asRecord(response.videoDetails);
+  const videoId = details ? stringProp(details, 'videoId') : undefined;
+  if (options.activeVideoId !== undefined && videoId !== options.activeVideoId) return 0;
+  const state: AdDurationState = {
+    videoId,
+    seenIds: new Set(),
+    creditedAdIds: options.creditedAdIds,
+    anonIndex: 0,
+  };
+  let total = 0;
+  for (const key of PLAYER_AD_KEYS) {
+    if (key in response) total += collectAdDurations(response[key], state);
+  }
+  return total;
+}
+
 function pruneVideo(
   payload: unknown,
   options: RewriteOptions,
   player = true,
   shorts = true,
-): PruneResult {
+): PruneResult & { savedSec: number } {
   let prunedCount = 0;
+  let savedSec = 0;
   let changed = false;
   // A get_watch or PBJ batch can contain videos from different creators.
   for (const entry of Array.isArray(payload) ? payload : [payload]) {
@@ -197,6 +387,7 @@ function pruneVideo(
     if (player) {
       for (const response of [record, asRecord(record.playerResponse)]) {
         if (!response) continue;
+        savedSec += extractPlayerAdDurationSec(response, options);
         if (keepRefusedVideo(response)) changed = true;
         if (removeForcedMute(response, options.adFreeVideos)) changed = true;
       }
@@ -204,7 +395,7 @@ function pruneVideo(
     }
     if (shorts) prunedCount += pruneCompiledRules(record, SHORTS_PRUNE_RULES).prunedCount;
   }
-  return { changed: changed || prunedCount > 0, prunedCount };
+  return { changed: changed || prunedCount > 0, prunedCount, savedSec };
 }
 
 export function pruneYouTubeDynamicObject(
@@ -217,16 +408,20 @@ export function pruneYouTubeDynamicObject(
     return { prunedCount: 0 };
   }
 
-  const videoPruned = options.video ? pruneVideo(payload, options).prunedCount : 0;
+  const video = options.video ? pruneVideo(payload, options) : { prunedCount: 0, savedSec: 0 };
   let feedPruned = 0;
 
   if (options.banners && ((url && isYouTubeFeedApiUrl(url, base)) || hasFeedMarker(payload))) {
     feedPruned = pruneYouTubeFeedPayload(payload).prunedCount;
   }
 
-  const total = videoPruned + feedPruned;
+  const total = video.prunedCount + feedPruned;
   if (total === 0) return { prunedCount: 0 };
-  return { prunedCount: total, source: videoPruned ? 'video' : 'banners' };
+  return {
+    prunedCount: total,
+    source: video.prunedCount ? 'video' : 'banners',
+    ...(video.savedSec > 0 ? { savedSec: video.savedSec } : {}),
+  };
 }
 
 // Cleans player and Shorts responses before the page reads them. Feeds are not handled here:
@@ -253,10 +448,14 @@ export function rewriteYouTubeJsonText(
     return undefined;
   }
 
-  const { changed, prunedCount } = pruneVideo(parsed, options, wantPlayer, wantShorts);
+  const { changed, prunedCount, savedSec } = pruneVideo(parsed, options, wantPlayer, wantShorts);
   if (!changed) return undefined;
 
-  return { text: prefix + JSON.stringify(parsed), prunedCount };
+  return {
+    text: prefix + JSON.stringify(parsed),
+    prunedCount,
+    ...(savedSec > 0 ? { savedSec } : {}),
+  };
 }
 
 // Matches YouTube's UNPLAYABLE anti-adblock error payload (while excluding real captchas).

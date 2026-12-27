@@ -21,6 +21,8 @@ export interface KickPreferences extends KickPolicy {
 export interface BlockedAdSegment {
   id: string;
   duration: number;
+  offset?: number;
+  preroll?: boolean;
 }
 
 export const KICK_WORKER_PROTOCOL = '__ta_kick_worker__';

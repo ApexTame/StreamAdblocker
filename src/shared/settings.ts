@@ -80,11 +80,37 @@ const defaults: Settings = {
 
 export type PlatformTotals = Record<PlatformId, number>;
 
+export interface PlatformStats {
+  blocked: PlatformTotals;
+  timeSaved: PlatformTotals;
+}
+
 const TOTAL_BLOCKED_KEY = 'totalBlocked';
 export const BLOCKED_BY_PLATFORM_KEY = 'blockedByPlatform';
+export const TIME_SAVED_BY_PLATFORM_KEY = 'timeSavedByPlatform';
+const MAX_TOTAL_SAVED_SEC = 1e12;
 
 export function sanitizeCount(raw: unknown): number {
   return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+}
+
+export function sanitizeDuration(raw: unknown): number {
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0
+    ? Math.min(MAX_TOTAL_SAVED_SEC, Math.round(raw * 1_000) / 1_000)
+    : 0;
+}
+
+export function parsePlatformDurations(raw: unknown): PlatformTotals {
+  if (typeof raw === 'object' && raw !== null) {
+    const candidate = raw as Record<string, unknown>;
+    return {
+      twitch: sanitizeDuration(candidate.twitch),
+      kick: sanitizeDuration(candidate.kick),
+      peacock: sanitizeDuration(candidate.peacock),
+      youtube: sanitizeDuration(candidate.youtube),
+    };
+  }
+  return { twitch: 0, kick: 0, peacock: 0, youtube: 0 };
 }
 
 export function parsePlatformTotals(raw: unknown, legacyTotal?: unknown): PlatformTotals {
@@ -258,14 +284,24 @@ export async function readSettings(): Promise<Settings> {
   );
 }
 
-export async function readPlatformTotals(): Promise<PlatformTotals> {
+export async function readPlatformStats(): Promise<PlatformStats> {
   const values = await api.storage.local.get({
     [BLOCKED_BY_PLATFORM_KEY]: null,
     [TOTAL_BLOCKED_KEY]: 0,
+    [TIME_SAVED_BY_PLATFORM_KEY]: null,
   });
-  return parsePlatformTotals(values[BLOCKED_BY_PLATFORM_KEY], values[TOTAL_BLOCKED_KEY]);
+  return {
+    blocked: parsePlatformTotals(values[BLOCKED_BY_PLATFORM_KEY], values[TOTAL_BLOCKED_KEY]),
+    timeSaved: parsePlatformDurations(values[TIME_SAVED_BY_PLATFORM_KEY]),
+  };
 }
 
-export async function writePlatformTotals(totals: PlatformTotals): Promise<void> {
-  await api.storage.local.set({ [BLOCKED_BY_PLATFORM_KEY]: totals });
+export async function writePlatformStats(
+  blocked?: PlatformTotals,
+  timeSaved?: PlatformTotals,
+): Promise<void> {
+  const update: Record<string, PlatformTotals> = {};
+  if (blocked) update[BLOCKED_BY_PLATFORM_KEY] = blocked;
+  if (timeSaved) update[TIME_SAVED_BY_PLATFORM_KEY] = timeSaved;
+  if (Object.keys(update).length > 0) await api.storage.local.set(update);
 }

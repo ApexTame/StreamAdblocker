@@ -13,6 +13,7 @@ const PAUSED = { ...ACTIVE, paused: true };
 async function fixture(t: TestContext) {
   const location = new URL('https://www.youtube.com/live_chat');
   const activities: unknown[] = [];
+  const timeSaved: unknown[] = [];
   const network = { body: RAW as BodyInit };
   let deliver: (event: object) => void;
   class RealmResponse extends Response {}
@@ -33,8 +34,12 @@ async function fixture(t: TestContext) {
     addEventListener(type: string, listener: (event: object) => void) {
       if (type === 'message') deliver = listener;
     },
-    postMessage(message: { youtubeAdblockerActivity?: unknown }) {
+    postMessage(message: {
+      youtubeAdblockerActivity?: unknown;
+      youtubeAdblockerTimeSaved?: unknown;
+    }) {
       if (message.youtubeAdblockerActivity) activities.push(message.youtubeAdblockerActivity);
+      if (message.youtubeAdblockerTimeSaved) timeSaved.push(message.youtubeAdblockerTimeSaved);
     },
     async fetch(url: string) {
       return Object.defineProperty(new RealmResponse(network.body), 'url', { value: url });
@@ -51,11 +56,11 @@ async function fixture(t: TestContext) {
   const message = (data: unknown, origin = location.origin) =>
     deliver({ source: realm, origin, data });
   const configure = (settings: unknown) => message({ youtubeAdblockerSettings: settings });
-  return { realm, activities, network, configure, message, xhr: new RealmXhr() };
+  return { realm, activities, timeSaved, network, configure, message, xhr: new RealmXhr() };
 }
 
 test('YouTube ignores malformed settings while paused and deduplicates interleaved sources', async (t) => {
-  const { realm, activities, configure, message } = await fixture(t);
+  const { realm, activities, timeSaved, configure, message } = await fixture(t);
   t.mock.method(performance, 'now', () => 100);
   configure(PAUSED);
   message('unrelated');
@@ -76,10 +81,19 @@ test('YouTube ignores malformed settings while paused and deduplicates interleav
   assert.equal(await (await realm.fetch(PLAYER)).text(), '{"ok":true}');
   realm.JSON.parse('{"contents":[{"adSlotRenderer":{}}]}');
   assert.equal(await (await realm.fetch(AD)).text(), '');
+  // A known ad duration arriving within the 2.5s dedup window still reports saved time once,
+  // and a repeated response for the same video+ad does not double-count.
+  const adPayload = () => ({
+    videoDetails: { videoId: 'vid1' },
+    adPlacements: [{ instreamVideoAdRenderer: { externalVideoId: 'ad1', lengthSeconds: '15' } }],
+  });
+  realm.ytInitialPlayerResponse = adPayload();
+  realm.ytInitialPlayerResponse = adPayload();
   assert.deepEqual(activities, [
     { id: 'youtube', source: 'video', state: 'blocking' },
     { id: 'youtube', source: 'banners', state: 'blocking' },
   ]);
+  assert.deepEqual(timeSaved, [{ id: 'youtube', source: 'video', savedSec: 15 }]);
 });
 
 test('YouTube banners alone leave midroll and ad playback fetch and XHR requests intact', async (t) => {

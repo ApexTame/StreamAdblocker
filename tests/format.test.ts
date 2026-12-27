@@ -8,13 +8,24 @@ import {
 import {
   formatBadgeCount,
   formatChannelName,
+  formatDuration,
   formatResolution,
   formatStatCount,
   formatTime,
 } from '../src/shared/format.ts';
 import { nextOverlayTiming } from '../src/shared/overlay.ts';
-import { parsePlatformTotals, parseSettings } from '../src/shared/settings.ts';
-import { isActivity, isAdBlockedEvent, readLiveBlocking } from '../src/shared/types.ts';
+import {
+  parsePlatformDurations,
+  parsePlatformTotals,
+  parseSettings,
+  sanitizeDuration,
+} from '../src/shared/settings.ts';
+import {
+  isActivity,
+  isAdBlockedEvent,
+  readLiveBlocking,
+  sanitizeSavedSec,
+} from '../src/shared/types.ts';
 
 test('formatBadgeCount formats toolbar counts compactly', () => {
   assert.equal(formatBadgeCount(0), '');
@@ -44,6 +55,25 @@ test('formatStatCount, formatTime, and formatChannelName stay clean across edge 
   for (const invalid of [0, -1080, 9, 10000, Number.NaN, Infinity]) {
     assert.equal(formatResolution(invalid), undefined);
   }
+  for (const empty of [-5, 0, 0.4, Number.NaN, Infinity, -Infinity]) {
+    assert.equal(formatDuration(empty), '');
+  }
+  assert.equal(formatDuration(0.5), '1s');
+  assert.equal(formatDuration(2), '2s');
+  assert.equal(formatDuration(59.4), '59s');
+  assert.equal(formatDuration(59.6), '1m');
+  assert.equal(formatDuration(60), '1m');
+  assert.equal(formatDuration(61), '1m 1s');
+  assert.equal(formatDuration(180), '3m');
+  assert.equal(formatDuration(3599), '59m 59s');
+  assert.equal(formatDuration(3599.6), '1h');
+  assert.equal(formatDuration(3600), '1h');
+  assert.equal(formatDuration(3659), '1h');
+  assert.equal(formatDuration(5400), '1h 30m');
+  assert.equal(formatDuration(86_399), '23h 59m');
+  assert.equal(formatDuration(86_400), '1d');
+  assert.equal(formatDuration(90_000), '1d 1h');
+  assert.equal(formatDuration(172_800), '2d');
 });
 
 test('a notice keeps its countdown until expiry or a new break', () => {
@@ -121,6 +151,24 @@ test('parsePlatformTotals keeps Twitch, Kick, Peacock, and YouTube counts separa
   );
 });
 
+test('parsePlatformDurations and saved-time sanitizers keep millisecond precision and reject bogus values', () => {
+  assert.deepEqual(parsePlatformDurations(undefined), {
+    twitch: 0,
+    kick: 0,
+    peacock: 0,
+    youtube: 0,
+  });
+  assert.deepEqual(
+    parsePlatformDurations({ twitch: 12.5014, kick: -3, peacock: 'bad', youtube: 45.6789 }),
+    { twitch: 12.501, kick: 0, peacock: 0, youtube: 45.679 },
+  );
+  assert.equal(sanitizeDuration(Infinity), 0);
+  assert.equal(sanitizeDuration(1e13), 1e12);
+  assert.equal(sanitizeSavedSec(-1), 0);
+  assert.equal(sanitizeSavedSec(4.1674), 4.167);
+  assert.equal(sanitizeSavedSec(9999), 1800);
+});
+
 test('activity reports reject unknown sources and invalid IDs', () => {
   const event = { id: 'demo', state: 'blocking' };
   for (const source of [
@@ -144,6 +192,13 @@ test('activity reports reject unknown sources and invalid IDs', () => {
   assert.equal(isActivity({ ...event, adType: 'unknown' }), false);
   assert.equal(isActivity({ ...event, resolution: '1080p!' }), false);
   assert.equal(isActivity({ ...event, resolution: 'HD' }), true);
+  assert.equal(isActivity({ ...event, savedSec: 0 }), true);
+  assert.equal(isActivity({ ...event, savedSec: 30.5 }), true);
+  assert.equal(isActivity({ ...event, savedSec: 1800 }), true);
+  assert.equal(isActivity({ ...event, savedSec: 2500 }), true);
+  for (const invalid of [-1, Number.NaN, Infinity, '30']) {
+    assert.equal(isActivity({ ...event, savedSec: invalid }), false);
+  }
   assert.equal(isAdBlockedEvent({ kind: 'csai' }), true);
   for (const id of ['', 'invalid/route', 42, 'a'.repeat(101)]) {
     assert.equal(isActivity({ ...event, id }), false);

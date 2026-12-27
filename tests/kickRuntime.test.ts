@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
+import { installKickPlaybackInterceptor } from '../src/platforms/Kick/playback/playbackInterceptor.ts';
 import {
   KICK_WORKER_PROTOCOL,
   type KickWorkerReport,
 } from '../src/platforms/Kick/playback/types.ts';
+import { startKickNativeBlocker } from '../src/platforms/Kick/player/nativeBlocker.ts';
 import { installGlobals, mockBridge } from './browser.ts';
 
 const vodMedia = 'https://stream.kick.com/media/hls/main.m3u8';
@@ -249,18 +251,178 @@ test('Kick retries incomplete profiles and ignores late reports after navigation
   assert.equal((await read()).avatar, 'https://kick.com/images/user/avatar.webp');
   assert.equal(lookups, 2);
 
-  const ad = (kind: string, channel?: string) =>
-    post({ kickAdblockerAdBlocked: { kind, channel } });
+  const ad = (kind: string, channel?: string, savedSec?: number) =>
+    post({
+      kickAdblockerAdBlocked: {
+        kind,
+        channel,
+        ...(savedSec !== undefined ? { savedSec } : {}),
+      },
+    });
   location.pathname = '/next';
   ad('banners', 'demo');
   ad('endStream', 'demo');
   ad('endStream');
   assert.equal((await read()).blocked, 0);
+  assert.equal((await read()).savedSec, 0);
   assert.equal(
     messages.some(({ delta }) => delta === 1),
     false,
   );
-  ad('banners', 'next');
-  ad('endStream', 'next');
-  assert.deepEqual((await read()).kinds, { banners: 1, endStream: 1 });
+  // Banners never count as saved time, while endStream post-rolls and HLS activities carry known durations.
+  ad('banners', 'next', 30);
+  ad('endStream', 'next', 15);
+  post({ kickAdblockerActivity: { id: 'next', state: 'blocking', source: 'vod', savedSec: 12.5 } });
+  // Oversized savedSec (>1800s) is clamped instead of dropping the blocked report.
+  post({
+    kickAdblockerActivity: { id: 'next', state: 'blocking', source: 'vod', savedSec: 2_400 },
+  });
+  assert.deepEqual((await read()).kinds, { banners: 1, endStream: 1, vod: 2 });
+  assert.equal((await read()).savedSec, 1_827.5);
+  assert.deepEqual(
+    messages.filter((m) => m.savedSec).map((m) => m.savedSec),
+    [15, 12.5, 1_800],
+  );
+});
+
+test('Kick VOD interceptor and native ad player report known ad durations without guessing', async (t) => {
+  const manifestUrl = 'https://web.kick.com/api/v1/stream/manifest.m3u8?init=tok';
+  const variantUrl =
+    'https://d26yk4zpyhjeeq.cloudfront.net/v1/manifest/abc123/production-kick-vod/sess-1/0.m3u8';
+  const cleanMaster = 'https://stream.kick.com/0ad6/ivs/v1/999/2026/media/hls/master.m3u8';
+  const playbackUrl = 'https://web.kick.com/api/v1/stream/42/playback';
+  const vodReports: Array<[string, number | undefined]> = [];
+
+  const page = {
+    location: new URL('https://kick.com/demo/videos/vid-2'),
+    fetch: async (input: RequestInfo | URL) => {
+      const href = String(input);
+      if (href === playbackUrl) {
+        return Response.json({
+          video_session: { video_series: 'demo', video_stream_status: 'vod', video_id: 'vid-2' },
+          playback_url: {
+            vod: manifestUrl,
+            thumbnail: '',
+            imasdk: 'https://imasdk.googleapis.com',
+          },
+        });
+      }
+      if (href === manifestUrl) {
+        return new Response(`#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5000000\n${variantUrl}`);
+      }
+      if (href === variantUrl) {
+        return new Response(
+          [
+            '#EXTM3U',
+            '#EXT-X-VERSION:3',
+            '#EXTINF:4.5,',
+            '../../../../segment/abc123/production-kick-vod/sess-1/0/0',
+            '#EXTINF:3.5,',
+            '../../../../segment/abc123/production-kick-vod/sess-1/0/1',
+            '#EXTINF:12.5,',
+            'https://stream.kick.com/0ad6/ivs/v1/999/2026/media/hls/1080p60/0.ts',
+            // Unreached VOD mid-roll after content must not be credited upfront.
+            '#EXTINF:30.0,',
+            '../../../../segment/abc123/production-kick-vod/sess-1/0/2',
+          ].join('\n'),
+        );
+      }
+      return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5000000\n1080p.m3u8');
+    },
+  } as unknown as Window;
+
+  const controller = new AbortController();
+  installKickPlaybackInterceptor(page, {
+    policy: () => ({ live: true, vod: true, endStream: true, banners: true }),
+    signal: () => controller.signal,
+    onVodBlocked: (channel, savedSec) => vodReports.push([channel, savedSec]),
+  });
+
+  const rewritten = (await (await page.fetch(playbackUrl)).json()) as {
+    playback_url: { vod: string };
+  };
+  assert.equal(rewritten.playback_url.vod, cleanMaster);
+  assert.deepEqual(vodReports, [['demo', 8]]);
+
+  // Worker VOD quality switch (rendition 0 -> rendition 1) must not recount the same ad segments.
+  const baseVod =
+    'https://d26yk4zpyhjeeq.cloudfront.net/v1/manifest/abc123/production-kick-vod/sess-1/';
+  const makeVodVariant = (rendition: number) =>
+    [
+      '#EXTM3U',
+      '#EXT-X-VERSION:3',
+      '#EXTINF:5.0,',
+      `../../../../segment/abc123/production-kick-vod/sess-1/${rendition}/0`,
+      '#EXTINF:12.0,',
+      `https://stream.kick.com/0ad6/ivs/v1/999/2026/media/hls/${rendition}/0.ts`,
+    ].join('\n');
+  const vodWorker = await startWorker(t, async (input) => {
+    const href = String(input);
+    return new Response(makeVodVariant(href.endsWith('/1.m3u8') ? 1 : 0));
+  });
+  await vodWorker.read(baseVod + '0.m3u8');
+  await vodWorker.read(baseVod + '1.m3u8');
+  assert.equal(vodWorker.reports.length, 1);
+  assert.equal(vodWorker.reports[0]?.segments[0]?.preroll, true);
+
+  // Native ad player teardown reports remaining seconds from active manager and caps outliers.
+  const nativeReports: Array<[string, string, string | undefined, number | undefined]> = [];
+  let destroyed = 0;
+  const fiber = {
+    type: (props: { enabled: boolean }) => props.enabled,
+    memoizedProps: {
+      config: { position: 'preroll', contentType: 'live', targeting: { creator_name: 'demo' } },
+      enabled: true,
+      contentVolume: 1,
+      controlLabels: {},
+    },
+    memoizedState: {
+      memoizedState: {
+        current: {
+          destroy: () => {
+            destroyed++;
+          },
+          getRemainingTime: () => 22.5,
+          setVolume() {},
+        },
+      },
+      next: null,
+    },
+    stateNode: null,
+    child: null,
+    sibling: null,
+  };
+  const doc = Object.assign(new EventTarget(), {
+    hidden: false,
+    __reactContainer$test: {
+      stateNode: {
+        current: { child: fiber, sibling: null, memoizedProps: null, type: null, stateNode: null },
+      },
+    },
+    documentElement: {},
+  });
+  const nativePage = {
+    location: new URL('https://kick.com/demo'),
+    document: doc,
+  } as unknown as Window;
+  const rafQueue: FrameRequestCallback[] = [];
+  installGlobals(t, {
+    Element: class {},
+    window: { setTimeout, clearTimeout },
+    MutationObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    requestAnimationFrame: (callback: FrameRequestCallback) => rafQueue.push(callback),
+    cancelAnimationFrame() {},
+  });
+  const blocker = startKickNativeBlocker(
+    nativePage,
+    () => ({ live: true, vod: true, endStream: true, banners: true }),
+    (kind, channel, adType, savedSec) => nativeReports.push([kind, channel, adType, savedSec]),
+  );
+  for (const callback of rafQueue.splice(0)) callback(0);
+  blocker.dispose();
+  assert.equal(destroyed, 1);
+  assert.deepEqual(nativeReports, [['live', 'demo', 'preroll', 22.5]]);
 });

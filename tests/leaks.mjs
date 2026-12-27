@@ -441,7 +441,10 @@ async function visitPopups(url, { site, page, tabId }) {
         return document.title;
       }, site);
       await popup.waitForFunction(() => globalThis.notified, undefined, { polling: 50 });
-      await line.filter({ hasText: new RegExp(expected + '$') }).waitFor();
+      await line
+        .locator('.ta-truncate')
+        .filter({ hasText: new RegExp(expected + '$') })
+        .waitFor();
     } finally {
       await popup.close();
     }

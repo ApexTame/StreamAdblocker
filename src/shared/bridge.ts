@@ -11,6 +11,7 @@ import type { PlatformId } from './platforms.ts';
 import {
   parseSettings,
   readSettings,
+  sanitizeDuration,
   settingsKey,
   usesBannerStyles,
   type Settings,
@@ -18,6 +19,7 @@ import {
 import {
   isAdKind,
   isResolution,
+  sanitizeSavedSec,
   STATUS_PORT,
   type Activity,
   type AdCounts,
@@ -28,6 +30,7 @@ import {
 interface BadgeReport {
   blocked: number;
   delta: number;
+  savedSec?: number;
   state: 'ready' | 'blocking' | 'subscribed';
   subscribed?: boolean;
   creatorId?: string | undefined;
@@ -81,6 +84,7 @@ interface TabStats {
   channel: string | undefined;
   state: 'ready' | 'blocking';
   blocked: number;
+  savedSec: number;
   kinds: AdCounts;
   live?: LiveBlocking | undefined;
 }
@@ -152,18 +156,20 @@ export function resolveLiveBlocking(
 /** Counts blocked ads for the current channel or video and starts over when it changes. */
 export function createTabTracker(
   readChannel: () => string | undefined,
-  report: (stats: TabStats, delta: number) => void,
+  report: (stats: TabStats, delta: number, savedDelta: number) => void,
 ): {
   current: () => TabStats;
   sync: () => string | undefined;
   report: () => void;
-  count: (kind?: AdKind) => void;
+  count: (kind?: AdKind, savedSec?: number) => void;
+  addSavedTime: (savedSec: number) => void;
   record: (activity: Activity) => void;
 } {
   const fresh = (channel?: string): TabStats => ({
     channel,
     state: 'ready',
     blocked: 0,
+    savedSec: 0,
     kinds: {},
   });
   let stats = fresh(readChannel());
@@ -174,13 +180,22 @@ export function createTabTracker(
     if (stats.state === 'ready' && !stats.live) return;
     stats.state = 'ready';
     stats.live = undefined;
-    report(stats, 0);
+    report(stats, 0, 0);
   }
 
-  function count(kind?: AdKind): void {
+  function count(kind?: AdKind, savedSec = 0): void {
+    const added = sanitizeSavedSec(savedSec);
     stats.blocked += 1;
+    if (added > 0) stats.savedSec = sanitizeDuration(stats.savedSec + added);
     if (kind) stats.kinds[kind] = (stats.kinds[kind] ?? 0) + 1;
-    report(stats, 1);
+    report(stats, 1, added);
+  }
+
+  function addSavedTime(savedSec: number): void {
+    const added = sanitizeSavedSec(savedSec);
+    if (added <= 0) return;
+    stats.savedSec = sanitizeDuration(stats.savedSec + added);
+    report(stats, 0, added);
   }
 
   return {
@@ -190,12 +205,13 @@ export function createTabTracker(
       if (stats.channel !== channel) {
         window.clearTimeout(idleTimer);
         stats = fresh(channel);
-        report(stats, 0);
+        report(stats, 0, 0);
       }
       return channel;
     },
-    report: () => report(stats, 0),
+    report: () => report(stats, 0, 0),
     count,
+    addSavedTime,
     record(activity) {
       if (activity.state !== 'blocking') {
         settle();
@@ -203,7 +219,10 @@ export function createTabTracker(
       }
       stats.state = 'blocking';
       stats.live = nextLiveBlocking(stats.live, activity);
-      count(isAdKind(activity.source) ? activity.source : undefined);
+      count(
+        isAdKind(activity.source) ? activity.source : undefined,
+        sanitizeSavedSec(activity.savedSec),
+      );
       window.clearTimeout(idleTimer);
       idleTimer = window.setTimeout(settle, BLOCKING_IDLE_MS);
     },

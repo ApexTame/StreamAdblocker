@@ -46,6 +46,16 @@ export function PowerPanel({ tab, on, paused, summary, live, busy, onToggle }: P
         <span className="ta-truncate" title={summary.text}>
           {summary.text}
         </span>
+        {summary.detail && (
+          <>
+            <span className="ta-power-sep" aria-hidden="true">
+              ·
+            </span>
+            <span className="ta-power-detail" title="Time saved here">
+              {summary.detail}
+            </span>
+          </>
+        )}
       </p>
       {live && (
         <div className="ta-live" aria-label="Live blocking details">

@@ -7,17 +7,19 @@ import type { PlatformId } from '../shared/platforms.ts';
 import { isRecord } from '../shared/record.ts';
 import {
   parseSettings,
-  readPlatformTotals,
+  readPlatformStats,
   readSettings,
   sanitizeCount,
+  sanitizeDuration,
   settingsKey,
-  writePlatformTotals,
-  type PlatformTotals,
+  writePlatformStats,
+  type PlatformStats,
   type Settings,
 } from '../shared/settings.ts';
 import {
   readAdCounts,
   readLiveBlocking,
+  sanitizeSavedSec,
   type ProtectionState,
   type TabStatus,
 } from '../shared/types.ts';
@@ -147,34 +149,65 @@ function refresh(settings?: Settings) {
   return pending;
 }
 
-// Several tabs can block ads at once, so their counts share one write a second.
+// Several tabs can block ads at once, so their counts and saved time share one write a second.
 const TOTALS_WRITE_MS = 1_000;
 const pendingDeltas = new Map<PlatformId, number>();
-let storedTotals: Promise<PlatformTotals> | undefined;
+const pendingSavedSec = new Map<PlatformId, number>();
+let storedStats: Promise<PlatformStats> | undefined;
+let blockedRev = 0;
+let savedBlockedRev = 0;
+let timeRev = 0;
+let savedTimeRev = 0;
+let statsWriteChain = Promise.resolve();
 let totalsTimer: ReturnType<typeof setTimeout> | undefined;
 
-function addTotalBlocked(platform: PlatformId, delta: number) {
-  if (delta === 0) return;
-  pendingDeltas.set(platform, (pendingDeltas.get(platform) ?? 0) + Math.min(delta, 50));
+function addTotalBlocked(platform: PlatformId, delta: number, savedSec = 0) {
+  if (delta === 0 && savedSec === 0) return;
+  if (delta > 0) {
+    pendingDeltas.set(platform, (pendingDeltas.get(platform) ?? 0) + Math.min(delta, 50));
+  }
+  if (savedSec > 0) {
+    pendingSavedSec.set(platform, (pendingSavedSec.get(platform) ?? 0) + savedSec);
+  }
   totalsTimer ??= setTimeout(() => {
     totalsTimer = undefined;
-    void writeTotals();
+    statsWriteChain = statsWriteChain.then(writeTotals, writeTotals);
   }, TOTALS_WRITE_MS);
 }
 
 async function writeTotals() {
-  storedTotals ??= readPlatformTotals();
-  let totals: PlatformTotals;
+  storedStats ??= readPlatformStats();
+  let stats: PlatformStats;
   try {
-    totals = await storedTotals;
+    stats = await storedStats;
   } catch {
-    storedTotals = undefined;
+    storedStats = undefined;
     return;
   }
-  for (const [id, count] of pendingDeltas) totals[id] += count;
+  if (pendingDeltas.size > 0) blockedRev += 1;
+  if (pendingSavedSec.size > 0) timeRev += 1;
+  for (const [id, count] of pendingDeltas) stats.blocked[id] += count;
+  for (const [id, seconds] of pendingSavedSec) {
+    stats.timeSaved[id] = sanitizeDuration(stats.timeSaved[id] + seconds);
+  }
   pendingDeltas.clear();
-  // After a failed write, the next one still holds these counts.
-  await writePlatformTotals(totals).catch(() => {});
+  pendingSavedSec.clear();
+  const targetBlockedRev = blockedRev;
+  const targetTimeRev = timeRev;
+  const writeBlocked = targetBlockedRev > savedBlockedRev;
+  const writeTime = targetTimeRev > savedTimeRev;
+  if (!writeBlocked && !writeTime) return;
+  // Snapshot before writing so concurrent deltas never mutate an in-flight payload.
+  const blockedSnapshot = writeBlocked ? { ...stats.blocked } : undefined;
+  const timeSnapshot = writeTime ? { ...stats.timeSaved } : undefined;
+  // After a failed write, the next one still sees the unsaved revision and retries.
+  await writePlatformStats(blockedSnapshot, timeSnapshot).then(
+    () => {
+      if (writeBlocked) savedBlockedRev = Math.max(savedBlockedRev, targetBlockedRev);
+      if (writeTime) savedTimeRev = Math.max(savedTimeRev, targetTimeRev);
+    },
+    () => {},
+  );
 }
 
 /** Adds the styles to a page that was opened while they were off. */
@@ -372,10 +405,12 @@ async function tabStatus(tabId: number): Promise<TabStatus> {
   if (tabBadgeGen.get(tabId) === gen) {
     await updateTabBadge(tabId, blocked, state);
   }
+  const savedSec = sanitizeDuration(current?.savedSec);
   return {
     state,
     adPlaying: current?.adPlaying === true,
     blocked,
+    ...(savedSec > 0 ? { savedSec } : {}),
     kinds: readAdCounts(current?.kinds),
     live: state === 'blocking' ? readLiveBlocking(current?.live) : undefined,
     creatorId: isYouTubeCreatorId(current?.creatorId) ? current.creatorId : undefined,
@@ -424,6 +459,7 @@ api.runtime.onMessage.addListener((message, sender, reply) => {
   if (message.type === 'badge' && tabId !== undefined && frameId === 0) {
     const blocked = sanitizeCount(message.blocked);
     const delta = sanitizeCount(message.delta);
+    const savedSec = sanitizeSavedSec(message.savedSec);
     const blocking = message.state === 'blocking';
     const subscribed = message.subscribed === true || message.state === 'subscribed';
     const url = sender.tab?.url ?? sender.url ?? '';
@@ -432,7 +468,7 @@ api.runtime.onMessage.addListener((message, sender, reply) => {
     const channel = channelFromUrl(platform, url);
     const gen = bumpBadgeGen(tabId);
     rememberTabCount(tabId, channel, message);
-    if (!subscribed) addTotalBlocked(platform, delta);
+    if (!subscribed) addTotalBlocked(platform, delta, savedSec);
     void getSettingsCached().then((settings) => {
       if (tabBadgeGen.get(tabId) !== gen) return;
       const effectiveState = resolveProtectionState(

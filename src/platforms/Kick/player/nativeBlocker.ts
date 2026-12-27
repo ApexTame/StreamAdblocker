@@ -1,5 +1,5 @@
 import { asRecord } from '../../../shared/record.ts';
-import type { AdType } from '../../../shared/types.ts';
+import { MAX_AD_DURATION_SEC, type AdType } from '../../../shared/types.ts';
 import { getKickRoute, normalizeKickChannelSlug } from '../channel.ts';
 import type { KickAdKind, KickPolicy } from '../playback/types.ts';
 import { patchReactRenderer, watchReactComponents, type ReactFiber } from './reactHook.ts';
@@ -111,9 +111,13 @@ function hasFilledGptBanner(page: Window, slot: Record<string, unknown>): boolea
 }
 
 // Release Kick's native ad view SDK state without ever touching the content IVS player.
-function teardownNativeAdPlayer(fiber: ReactFiber, destroyManager: boolean): boolean {
+function teardownNativeAdPlayer(
+  fiber: ReactFiber,
+  destroyManager: boolean,
+): { stopped: boolean; savedSec: number } {
   let resetView: (() => void) | undefined;
-  let stoppedActiveAd = false;
+  let stopped = false;
+  let savedSec = 0;
 
   for (let hook = fiber.memoizedState; hook; hook = hook.next) {
     const state = asRecord(
@@ -134,7 +138,10 @@ function teardownNativeAdPlayer(fiber: ReactFiber, destroyManager: boolean): boo
           typeof remaining === 'number' && Number.isFinite(remaining) && remaining > 0;
         manager.destroy();
         state!.current = null;
-        stoppedActiveAd ||= isPlaying;
+        if (isPlaying) {
+          stopped = true;
+          savedSec += Math.min(remaining, MAX_AD_DURATION_SEC);
+        }
       } catch {
         // Ignore already-disposed SDK instances so remaining hooks still clean up.
       }
@@ -155,13 +162,13 @@ function teardownNativeAdPlayer(fiber: ReactFiber, destroyManager: boolean): boo
     // Detached ad views must not prevent renderer restoration or sibling host cleanup.
   }
 
-  return stoppedActiveAd;
+  return { stopped, savedSec };
 }
 
 export function startKickNativeBlocker(
   page: Window,
   policy: (channel: string) => KickPolicy,
-  onBlocked: (kind: KickAdKind, channel: string, adType?: AdType) => void,
+  onBlocked: (kind: KickAdKind, channel: string, adType?: AdType, savedSec?: number) => void,
 ): { dispose: () => void } {
   let active = true;
 
@@ -202,11 +209,13 @@ export function startKickNativeBlocker(
           },
       );
 
-      if (teardownNativeAdPlayer(fiber, true)) {
+      const teardown = teardownNativeAdPlayer(fiber, true);
+      if (teardown.stopped) {
         onBlocked(
           placement.kind,
           placement.channel,
           placement.kind === 'endStream' ? undefined : 'preroll',
+          teardown.savedSec > 0 ? teardown.savedSec : undefined,
         );
       }
 

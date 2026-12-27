@@ -1,3 +1,4 @@
+import { MAX_AD_DURATION_SEC } from '../../../shared/types.ts';
 import type { BlockedAdSegment } from './types.ts';
 
 export interface KickPlaylistRewriteResult {
@@ -77,14 +78,22 @@ export function rewriteKickAds(
 
   if (!entries.length || !entries.some((entry) => entry.isAd)) return unchanged;
 
-  const blockedSegments: BlockedAdSegment[] = entries
-    .filter((entry) => entry.isAd && entry.duration <= 600)
-    .map((entry) => ({
-      id: `${entry.url.hostname}${entry.url.pathname}`,
-      duration: entry.duration,
-    }));
-
   const firstContentIndex = entries.findIndex((entry) => !entry.isAd);
+  const blockedSegments: BlockedAdSegment[] = [];
+  let offset = 0;
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index]!;
+    if (entry.isAd && entry.duration <= MAX_AD_DURATION_SEC) {
+      blockedSegments.push({
+        id: `${entry.url.hostname}${entry.url.pathname}`,
+        duration: entry.duration,
+        offset,
+        ...(firstContentIndex > 0 && index < firstContentIndex ? { preroll: true } : {}),
+      });
+    }
+    offset += entry.duration;
+  }
+
   const hasComplexTags =
     /#EXT-X-(?:KEY|MAP|BYTERANGE|PART|PRELOAD-HINT|SKIP|DATERANGE|START|GAP|I-FRAMES-ONLY)(?::|\s|$)/u.test(
       body,

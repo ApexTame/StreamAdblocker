@@ -1,4 +1,9 @@
-import { formatChannelName, formatStatCount, formatTime } from '../../shared/format.ts';
+import {
+  formatChannelName,
+  formatDuration,
+  formatStatCount,
+  formatTime,
+} from '../../shared/format.ts';
 import { UNTIL_RESUMED } from '../../shared/pause.ts';
 import { getPlatformInfo } from '../../shared/platforms.ts';
 import type { AdType, BlockSource, LiveBlocking } from '../../shared/types.ts';
@@ -8,6 +13,7 @@ import { canTogglePower, type PowerTab, type PowerTarget } from './power.ts';
 export interface TabSummary {
   tone?: 'alert';
   text: string;
+  detail?: string;
 }
 
 export interface LiveDetails {
@@ -113,5 +119,9 @@ export function summarizeTab(tab: PowerTarget, on: boolean, pausedUntil = 0): Ta
   if (status.state === 'blocking') return { text: 'Blocking an ad now' };
   if (status.blocked <= 0) return { text: `No ads so far on ${name}` };
   const label = status.blocked === 1 ? 'ad blocked' : 'ads blocked';
-  return { text: `${formatStatCount(status.blocked)} ${label} on ${name}` };
+  const saved = formatDuration(status.savedSec ?? 0);
+  return {
+    text: `${formatStatCount(status.blocked)} ${label} on ${name}`,
+    ...(saved ? { detail: `${saved} saved` } : {}),
+  };
 }

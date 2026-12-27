@@ -5,11 +5,12 @@ import { ChangelogView } from './views/ChangelogView.tsx';
 import { HomeView } from './views/HomeView.tsx';
 
 export function Popup() {
-  const { settings, target, totals, busy, error, changed, save, reload } = usePopupState();
+  const { settings, target, totals, timeSaved, busy, error, changed, save, reload } =
+    usePopupState();
   const [view, setView] = useState<'home' | 'changelog' | 'returned'>('home');
   const [picked, setPicked] = useState<PlatformId>();
 
-  if (!settings || !totals) {
+  if (!settings || !totals || !timeSaved) {
     return (
       <main className="ta-loading" role="status">
         <span>{error || 'Loading…'}</span>
@@ -23,6 +24,7 @@ export function Popup() {
     <HomeView
       settings={settings}
       totals={totals}
+      timeSaved={timeSaved}
       target={target}
       picked={picked}
       onSelect={setPicked}

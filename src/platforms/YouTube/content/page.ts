@@ -51,12 +51,22 @@ function installYouTubePage(): void {
     if (state.paused || !state.config[event.source]) return;
     const id = youtubeIdFromUrl(location.href) ?? 'youtube';
     const now = performance.now();
+    const savedSec = event.savedSec && event.savedSec > 0 ? event.savedSec : undefined;
     // Deduplicate simultaneous player JSON prune + ad-request blocks for the same video load.
     if (state.reportedId !== id) {
       state.reportedId = id;
       state.reportedAt = { video: -Infinity, banners: -Infinity };
     }
-    if (now - state.reportedAt[event.source] < 2_500) return;
+    const withinDedup = now - state.reportedAt[event.source] < 2_500;
+    if (withinDedup || event.timeOnly) {
+      if (savedSec !== undefined) {
+        window.postMessage(
+          { youtubeAdblockerTimeSaved: { id, source: event.source, savedSec } },
+          location.origin,
+        );
+      }
+      return;
+    }
     state.reportedAt[event.source] = now;
 
     const activity: Activity = {
@@ -64,6 +74,7 @@ function installYouTubePage(): void {
       state: 'blocking',
       source: event.source,
       ...(event.adType ? { adType: event.adType } : {}),
+      ...(savedSec !== undefined ? { savedSec } : {}),
     };
     window.postMessage({ youtubeAdblockerActivity: activity }, location.origin);
   }
@@ -89,6 +100,8 @@ function installYouTubePage(): void {
       return creatorId !== undefined && state.allowedCreators.has(creatorId);
     },
     adFreeVideos: new Set(),
+    activeVideoId: () => youtubeIdFromUrl(location.href),
+    creditedAdIds: new Set(),
     onBlocked: reportBlocked,
     onProfile: (payload) => {
       const profile = readProfile(payload);

@@ -474,6 +474,11 @@ try {
       worker,
       async () => (await chrome.storage.local.get('blockedByPlatform')).blockedByPlatform,
     );
+  const readTimeSaved = () =>
+    evaluate(
+      worker,
+      async () => (await chrome.storage.local.get('timeSavedByPlatform')).timeSavedByPlatform,
+    );
   await expectScripts();
 
   const matchedRules = await evaluate(worker, async () => {
@@ -568,10 +573,11 @@ try {
     [16, 28, 63, 255],
   );
 
-  // Bridge reads the channel's jtvnw.net profile picture and display name from the page.
+  // Bridge reads the channel's jtvnw.net profile picture, display name, and known ad duration.
   const counters = await readCounters(twitchTabId);
   assert.equal(counters.avatar, avatarUrl);
   assert.equal(counters.displayName, 'demo');
+  assert.equal(counters.savedSec, 2);
   assert.deepEqual(counters.kinds, { video: 3 });
 
   // Badge stays hidden by default so viewing is completely unobstructed.
@@ -608,13 +614,16 @@ try {
     assert.equal(await savedTheme(), undefined);
   }
 
-  // Home shows every platform enabled by default with separate local counts.
-  await popup.waitForFunction(() =>
-    /^3 blocked$/.test(document.querySelector('.ta-total')?.textContent ?? ''),
+  // Home shows every platform enabled by default with separate local counts and known time saved.
+  await popup.waitForFunction(
+    () =>
+      document.querySelector('.ta-total-blocked')?.textContent === '3 blocked' &&
+      document.querySelector('.ta-total-saved')?.textContent === '2s saved',
   );
   const blockedByPlatform = await readTotals();
   assert.deepEqual(blockedByPlatform, { twitch: 3, kick: 0, peacock: 0, youtube: 0 });
-  const twitchTotal = '3 blocked';
+  assert.deepEqual(await readTimeSaved(), { twitch: 2, kick: 0, peacock: 0, youtube: 0 });
+  const twitchTotal = '3 blocked · 2s saved';
 
   // Shows the options of one platform at a time.
   const openOptions = async (name) => {
@@ -967,7 +976,9 @@ try {
     evaluate(popup, (tabId) => chrome.runtime.sendMessage({ type: 'status', tabId }), id);
   const kickStatus = await readStatus(kickTabId);
   assert.equal(kickStatus.blocked, 1);
+  assert.equal(kickStatus.savedSec, 5);
   assert.deepEqual(kickStatus.kinds, { vod: 1 });
+  await expectEventually(async () => (await readTimeSaved())?.kick, 5);
   await kickPage.close();
 
   await checkPlatformToggle('kick');
@@ -1050,8 +1061,11 @@ try {
 
   const peacockTabId = await tabIdFor(peacockPage);
   await waitForBadge(peacockTabId, '1');
-  assert.deepEqual((await readCounters(peacockTabId)).kinds, { vod: 1 });
+  const peacockCounters = await readCounters(peacockTabId);
+  assert.deepEqual(peacockCounters.kinds, { vod: 1 });
+  assert.equal(peacockCounters.savedSec, 0);
   await peacockPage.close();
+  assert.equal((await readTimeSaved())?.peacock, 0);
 
   await openOptions('Peacock');
   await checkPlatformToggle('peacock');
@@ -1372,6 +1386,7 @@ try {
   await liveDetails.getByText('Live backup').waitFor();
   await liveDetails.getByText('720p').waitFor();
   assert.ok(await evaluate(pausePopup, () => document.documentElement.scrollHeight <= 600));
+  assert.ok(await evaluate(pausePopup, () => document.documentElement.scrollWidth <= 340));
   await delay(1_500);
   const idleRequests = await statusRequests();
   assert.ok(idleRequests > 0 && idleRequests <= 3, `${idleRequests} status requests`);
@@ -1382,12 +1397,32 @@ try {
   await tabLine.getByText('No ads so far on Demo').waitFor();
   assert.equal(await liveDetails.count(), 0);
   const before = await readTotals();
-  assert.equal(await pausePopup.locator('.ta-total').textContent(), totalLabel(before));
+  assert.equal(await pausePopup.locator('.ta-total-blocked').textContent(), totalLabel(before));
   assert.deepEqual(await readCsai(page), blockedAd);
   await tabLine.getByText('1 ad blocked on Demo').waitFor();
+  assert.equal(await tabLine.locator('.ta-power-detail').count(), 0);
+  // Long channel names with a saved-time detail must truncate without widening the 340px popup.
+  await evaluate(page, () => {
+    globalThis.postMessage(
+      { twitchAdblockerProfile: { channel: 'demo', displayName: 'A'.repeat(30) } },
+      globalThis.location.origin,
+    );
+    globalThis.postMessage(
+      { twitchAdblockerActivity: { id: 'demo', state: 'idle', savedSec: 185 } },
+      globalThis.location.origin,
+    );
+  });
+  await tabLine.locator('.ta-power-detail').getByText('3m 5s saved').waitFor();
+  assert.ok(await evaluate(pausePopup, () => document.documentElement.scrollWidth <= 340));
+  await evaluate(page, () => {
+    globalThis.postMessage(
+      { twitchAdblockerProfile: { channel: 'demo', displayName: 'demo' } },
+      globalThis.location.origin,
+    );
+  });
   const after = { ...before, twitch: before.twitch + 1 };
   await pausePopup.waitForFunction(
-    (expected) => document.querySelector('.ta-total')?.textContent === expected,
+    (expected) => document.querySelector('.ta-total-blocked')?.textContent === expected,
     totalLabel(after),
   );
   assert.deepEqual(await readTotals(), after);
@@ -1429,6 +1464,7 @@ try {
   await pausePopup.waitForFunction(() => document.activeElement?.role === 'combobox');
   assert.equal(await pauseBox.textContent(), '30 min left');
   assert.ok(await evaluate(pausePopup, () => document.documentElement.scrollHeight <= 600));
+  assert.ok(await evaluate(pausePopup, () => document.documentElement.scrollWidth <= 340));
 
   await banner.waitFor();
   await waitForBadge(twitchTabId, '');
@@ -1638,7 +1674,9 @@ try {
       [30, true, []],
     );
     await waitForBadge(id, '1');
-    assert.deepEqual((await readCounters(id)).kinds, { video: 1 });
+    const shieldCounters = await readCounters(id);
+    assert.deepEqual(shieldCounters.kinds, { video: 1 });
+    assert.equal(shieldCounters.savedSec, 25);
     await evaluate(shield, () => {
       const video = document.querySelector('video');
       video.outerHTML = video.muted ? '<video></video>' : '<video muted></video>';
@@ -1662,8 +1700,10 @@ try {
     );
   }
   await shield.close();
+  await expectEventually(async () => (await readTimeSaved())?.youtube, 50);
 
   await openOptions('YouTube');
+  assert.match(await popup.locator('.ta-option-count').textContent(), /50s saved$/);
   await toggle('youtube-video');
   assert.deepEqual(await enabledRules(), ['display', 'youtube_display']);
   await toggle('youtube-video');

@@ -9,12 +9,13 @@ import {
   watchNavigation,
 } from '../../../shared/bridge.ts';
 import { asRecord } from '../../../shared/record.ts';
-import { isActivity } from '../../../shared/types.ts';
+import { isActivity, sanitizeSavedSec } from '../../../shared/types.ts';
 import { kickChannelFromUrl, normalizeKickChannelSlug, resolveKickAvatarUrl } from '../channel.ts';
 
 const tracker = createTabTracker(
   () => kickChannelFromUrl(location.href),
-  ({ blocked, state }, delta) => reportTabBadge({ blocked, delta, state }),
+  ({ blocked, state }, delta, savedSec) =>
+    reportTabBadge({ blocked, delta, ...(savedSec > 0 ? { savedSec } : {}), state }),
 );
 const profiles = createChannelProfiles({
   current: () => tracker.current().channel,
@@ -90,7 +91,10 @@ window.addEventListener('message', (event) => {
   const adEvent = asRecord(event.data.kickAdblockerAdBlocked);
   if (adEvent && (adEvent.kind === 'endStream' || adEvent.kind === 'banners')) {
     if (adEvent.channel !== (syncChannel() ?? '')) return;
-    tracker.count(adEvent.kind);
+    tracker.count(
+      adEvent.kind,
+      adEvent.kind === 'endStream' ? sanitizeSavedSec(adEvent.savedSec) : 0,
+    );
     return;
   }
 

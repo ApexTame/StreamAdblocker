@@ -1,5 +1,5 @@
 import mark from '../../../assets/icons/mark.svg?inline';
-import { formatStatCount } from '../../../shared/format.ts';
+import { formatDuration, formatStatCount } from '../../../shared/format.ts';
 import { getPlatformInfo, PLATFORMS, type PlatformId } from '../../../shared/platforms.ts';
 import type { PlatformTotals, Settings } from '../../../shared/settings.ts';
 import { FooterBar } from '../../components/FooterBar.tsx';
@@ -17,6 +17,7 @@ import { describeLiveBlocking, summarizeTab } from '../tabSummary.ts';
 interface HomeViewProps {
   settings: Settings;
   totals: PlatformTotals;
+  timeSaved: PlatformTotals;
   target: PopupTarget;
   picked: PlatformId | undefined;
   onSelect: (id: PlatformId) => void;
@@ -32,6 +33,7 @@ interface HomeViewProps {
 export function HomeView({
   settings,
   totals,
+  timeSaved,
   target,
   picked,
   onSelect,
@@ -47,6 +49,8 @@ export function HomeView({
   const selected = picked ?? tab?.platform ?? 'twitch';
   const optionsBusy = busy || (target === undefined && !picked);
   const total = PLATFORMS.reduce((sum, { id }) => sum + totals[id], 0);
+  const totalSaved = PLATFORMS.reduce((sum, { id }) => sum + timeSaved[id], 0);
+  const totalSavedText = formatDuration(totalSaved);
 
   const canToggle = canTogglePower(target);
   const on = isBlockingHere(settings, target);
@@ -68,7 +72,16 @@ export function HomeView({
       <header className="ta-header">
         <img src={mark} alt="" width={26} height={26} />
         <h1>Stream Adblocker</h1>
-        <span className="ta-total">{total > 0 && `${formatStatCount(total)} blocked`}</span>
+        <span className="ta-total">
+          {total > 0 && (
+            <span className="ta-total-blocked">{`${formatStatCount(total)} blocked`}</span>
+          )}
+          {totalSavedText && (
+            <span className="ta-total-saved" title="Time saved from known ad durations">
+              {`${totalSavedText} saved`}
+            </span>
+          )}
+        </span>
         <ThemeButton />
       </header>
 
@@ -92,6 +105,7 @@ export function HomeView({
         platform={getPlatformInfo(selected)}
         enabled={settings.platforms[selected]}
         blocked={totals[selected]}
+        savedSec={timeSaved[selected]}
         counts={active && tab?.platform === selected ? tab.status?.kinds : undefined}
         options={platformOptions(settings, selected)}
         busy={optionsBusy}

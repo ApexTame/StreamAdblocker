@@ -57,6 +57,7 @@ function installTwitchPage(): void {
   let route = channelFromUrl(location.href);
   let bypass = paused;
   let catchUp: { channel: string; until?: number } | undefined;
+  let hermesOverlapDebt: { channel: string; sec: number } | undefined;
 
   const isBypassed = (channel: string) =>
     paused || whitelist.has(channel) || subscribedChannels.has(channel);
@@ -92,18 +93,44 @@ function installTwitchPage(): void {
       (activity.state === 'blocking' && isBypassed(activity.id))
     )
       return;
-    if (activity.source && activity.source !== 'embed') clearHermes();
+    let outgoing = activity;
+    if (activity.source && activity.source !== 'embed') {
+      const alreadyCredited = clearHermes();
+      if (alreadyCredited > 0) {
+        hermesOverlapDebt = {
+          channel: activity.id,
+          sec:
+            (hermesOverlapDebt?.channel === activity.id ? hermesOverlapDebt.sec : 0) +
+            alreadyCredited,
+        };
+      }
+      if (
+        activity.savedSec &&
+        activity.savedSec > 0 &&
+        hermesOverlapDebt?.channel === activity.id &&
+        hermesOverlapDebt.sec > 0
+      ) {
+        const overlap = Math.min(activity.savedSec, hermesOverlapDebt.sec);
+        hermesOverlapDebt.sec -= overlap;
+        const remaining = activity.savedSec - overlap;
+        outgoing = { ...activity };
+        if (remaining > 0) outgoing.savedSec = remaining;
+        else delete outgoing.savedSec;
+      }
+    } else if (activity.state === 'idle' && hermesOverlapDebt?.channel === activity.id) {
+      hermesOverlapDebt = undefined;
+    }
     // Seeking IVS during real-time playback can cause buffering.
     if (
-      activity.state === 'blocking' &&
-      (activity.source === 'archive' || activity.source === 'blank')
+      outgoing.state === 'blocking' &&
+      (outgoing.source === 'archive' || outgoing.source === 'blank')
     ) {
-      catchUp = { channel: activity.id };
-    } else if (activity.state === 'idle' && catchUp?.channel === activity.id) {
+      catchUp = { channel: outgoing.id };
+    } else if (outgoing.state === 'idle' && catchUp?.channel === outgoing.id) {
       catchUp.until ??= Date.now() + 10_000;
     }
-    shield.report(activity);
-    window.postMessage({ twitchAdblockerActivity: activity }, location.origin);
+    shield.report(outgoing);
+    window.postMessage({ twitchAdblockerActivity: outgoing }, location.origin);
   }
 
   const nativeFetch = window.fetch.bind(window);
@@ -139,6 +166,7 @@ function installTwitchPage(): void {
       route = nextRoute;
       bypass = nextBypass;
       catchUp = undefined;
+      hermesOverlapDebt = undefined;
       clearHermes();
       shield.clear();
       if (bypass && route) reportActivity({ id: route, state: 'idle' });

@@ -4,7 +4,7 @@ import { createBackupPool, type BackupCandidate, type BackupPool } from './backu
 import { blankSegmentResponse, createBlankRegistry } from './blank.ts';
 import { isCsaiOrVodAdUrl, type GqlHeaders, type GqlTransport } from '../../../api/Twitch/gql.ts';
 import { isPlaylistHost, playlistKey, streamFromUrl, variants, type Variant } from './hls.ts';
-import { recovery } from './recovery.ts';
+import { createAdCreditLedger, recovery, type AdCreditLedger } from './recovery.ts';
 
 function replaceBody(response: Response, text: string) {
   const headers = new Headers(response.headers);
@@ -33,6 +33,7 @@ interface ChannelSession {
   controller: AbortController;
   pool?: BackupPool;
   filters: WeakMap<TrackMeta, ReturnType<typeof recovery>>;
+  ledger: AdCreditLedger;
 }
 
 export interface PlaybackOptions {
@@ -92,6 +93,7 @@ export function filterPlaylists(
     const session = sessions.get(channel) ?? {
       controller: new AbortController(),
       filters: new WeakMap(),
+      ledger: createAdCreditLedger(),
     };
     sessions.delete(channel);
     sessions.set(channel, session);
@@ -190,7 +192,7 @@ export function filterPlaylists(
     }
     if (!track) return request(input, init);
     const { channel, target, masterUrl } = track;
-    const { filters, controller } = getSession(channel);
+    const { filters, controller, ledger } = getSession(channel);
     const generation = controller.signal;
     if (prepareChannel) await prepareChannel(channel);
     if (generation.aborted) return request(input, init);
@@ -211,6 +213,7 @@ export function filterPlaylists(
           channel,
           target,
           pool: getPool(channel, masterUrl),
+          ledger,
           onBlankUri: (uri, format) => {
             if (current()) blanks.add(uri, channel, format);
           },

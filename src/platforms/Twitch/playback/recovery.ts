@@ -1,3 +1,4 @@
+import { addBounded } from '../../../shared/bounded.ts';
 import { formatResolution } from '../../../shared/format.ts';
 import type { Activity, AdType, BlockSource } from '../../../shared/types.ts';
 import { isHdQuality, type BackupPool, type BackupResult } from './backups.ts';
@@ -9,6 +10,7 @@ import {
   isCleanBackup,
   resolveMedia,
   stripAdMarkers,
+  type AdDetection,
   type BlankUriRegistrar,
   type Variant,
 } from './hls.ts';
@@ -52,6 +54,69 @@ function qualityTag(variant?: Variant): string {
   return variant.height >= 720 ? 'HD' : `${variant.height}p`;
 }
 
+function adSegmentKey(uri: string, base: string): string {
+  if (URL.canParse(uri, base)) {
+    const resolved = new URL(uri, base);
+    return `${resolved.origin}${resolved.pathname}`;
+  }
+  return uri;
+}
+
+/** Merges [start, end] into sorted disjoint ranges and returns only the newly covered ms. */
+function claimTimeRange(ranges: Array<[number, number]>, start: number, end: number): number {
+  if (!(end > start)) return 0;
+  let uncovered = 0;
+  let cursor = start;
+  let mergeStart = start;
+  let mergeEnd = end;
+  const next: Array<[number, number]> = [];
+  let inserted = false;
+
+  for (const [rStart, rEnd] of ranges) {
+    if (rEnd < start - 1) {
+      next.push([rStart, rEnd]);
+      continue;
+    }
+    if (rStart > end + 1) {
+      if (!inserted) {
+        next.push([mergeStart, mergeEnd]);
+        inserted = true;
+      }
+      next.push([rStart, rEnd]);
+      continue;
+    }
+    if (rStart > cursor) uncovered += Math.min(rStart, end) - cursor;
+    if (rEnd > cursor) cursor = Math.min(rEnd, end);
+    mergeStart = Math.min(mergeStart, rStart);
+    mergeEnd = Math.max(mergeEnd, rEnd);
+  }
+  if (cursor < end) uncovered += end - cursor;
+  if (!inserted) next.push([mergeStart, mergeEnd]);
+  if (next.length > 64) next.splice(0, next.length - 64);
+  ranges.length = 0;
+  ranges.push(...next);
+  return uncovered;
+}
+
+export interface AdCreditLedger {
+  seenSegments: Set<string>;
+  seenPlannedIds: Set<string>;
+  creditedRanges: Array<[number, number]>;
+}
+
+export function createAdCreditLedger(): AdCreditLedger {
+  return {
+    seenSegments: new Set(),
+    seenPlannedIds: new Set(),
+    creditedRanges: [],
+  };
+}
+
+interface AdCreditContext {
+  detection: AdDetection;
+  playlistUrl: string;
+}
+
 interface PendingUpgrade {
   result: BackupResult;
   fetchedAt: number;
@@ -68,6 +133,7 @@ export interface RecoveryOptions {
   channel: string;
   target: Variant;
   pool: BackupPool;
+  ledger?: AdCreditLedger;
   onBlankUri: BlankUriRegistrar;
   onActivity?: ((event: Activity) => void) | undefined;
 }
@@ -79,6 +145,7 @@ export function recovery({
   channel,
   target,
   pool,
+  ledger = createAdCreditLedger(),
   onBlankUri,
   onActivity,
 }: RecoveryOptions) {
@@ -115,6 +182,44 @@ export function recovery({
     active = false;
   }
 
+  function consumeAdDurations(
+    { detection, playlistUrl }: AdCreditContext,
+    source: BlockSource,
+  ): number {
+    let total = 0;
+    if (detection.kind === 'ssai') {
+      for (const seg of detection.adMedia) {
+        let addedSec = 0;
+        if (seg.time !== undefined) {
+          addedSec =
+            claimTimeRange(ledger.creditedRanges, seg.time, seg.time + seg.duration * 1_000) /
+            1_000;
+        } else {
+          const key = adSegmentKey(seg.uri, playlistUrl);
+          if (!ledger.seenSegments.has(key)) {
+            addBounded(ledger.seenSegments, key, 1_024);
+            addedSec = seg.duration;
+          }
+        }
+        // Blank fallback does not deliver stream video during the break, so it saves no viewing time.
+        if (source !== 'blank' && addedSec > 0) total += addedSec;
+      }
+      return total;
+    }
+    if (detection.kind === 'marked_live' && !detection.stitched && detection.activeMarker) {
+      for (const marker of detection.plannedAds) {
+        if (marker.start !== undefined && marker.end !== undefined) {
+          const addedSec = claimTimeRange(ledger.creditedRanges, marker.start, marker.end) / 1_000;
+          if (addedSec > 0) total += addedSec;
+        } else if (!ledger.seenPlannedIds.has(marker.id)) {
+          addBounded(ledger.seenPlannedIds, marker.id, 256);
+          total += marker.duration;
+        }
+      }
+    }
+    return total;
+  }
+
   function isAdvancing(
     text: string,
     end: number | undefined,
@@ -138,7 +243,13 @@ export function recovery({
     if (response.ok) return { url: variant.url, body: await response.text() };
   }
 
-  function recordOutput(text: string, source?: BlockSource, quality?: string, resolution?: string) {
+  function recordOutput(
+    text: string,
+    source?: BlockSource,
+    quality?: string,
+    resolution?: string,
+    credit?: AdCreditContext,
+  ) {
     const end = lastSequence(text);
     if (end !== undefined) {
       if (lastSeq !== end) advancedAt = Date.now();
@@ -148,6 +259,7 @@ export function recovery({
     if (source) {
       changed = true;
       active = true;
+      const savedSec = credit ? consumeAdDurations(credit, source) : 0;
       onActivity?.({
         id: channel,
         state: 'blocking',
@@ -156,12 +268,17 @@ export function recovery({
         ...(quality ? { quality } : {}),
         ...(resolution ? { resolution } : {}),
         ...(remainingSec !== undefined ? { remainingSec } : {}),
+        ...(savedSec > 0 ? { savedSec } : {}),
       });
     }
     return text;
   }
 
-  function acceptBackup(found: BackupResult, switching = true): string | undefined {
+  function acceptBackup(
+    found: BackupResult,
+    switching = true,
+    credit?: AdCreditContext,
+  ): string | undefined {
     if (found.body.includes('#EXT-X-ENDLIST')) return;
     let clean: string | undefined;
     try {
@@ -191,12 +308,14 @@ export function recovery({
       'backup',
       qualityTag(found.variant),
       formatResolution(found.variant.height),
+      credit,
     );
   }
 
   function acceptArchive(
     native: string,
     archive: { url: string; body: string; variant?: Variant },
+    credit?: AdCreditContext,
   ): string | undefined {
     if (archive.body.includes('#EXT-X-ENDLIST')) return;
     const nextSeq = (lastSeq ?? lastSequence(native) ?? 0) + 1;
@@ -226,14 +345,15 @@ export function recovery({
       'archive',
       'Archive',
       archive.variant ? formatResolution(archive.variant.height) : undefined,
+      credit,
     );
   }
 
-  function consumeUpgrade(): string | undefined {
+  function consumeUpgrade(credit?: AdCreditContext): string | undefined {
     const ready = pendingUpgrade;
     pendingUpgrade = undefined;
     if (ready && Date.now() - ready.fetchedAt <= UPGRADE_MAX_AGE_MS) {
-      return acceptBackup(ready.result);
+      return acceptBackup(ready.result, true, credit);
     }
   }
 
@@ -275,6 +395,7 @@ export function recovery({
     signal?: AbortSignal | null,
   ): Promise<string> {
     const detection = detectAds(body);
+    const credit: AdCreditContext = { detection, playlistUrl };
     const now = Date.now();
     remainingSec = detection.remainingSec;
 
@@ -286,7 +407,13 @@ export function recovery({
         cleanCount = 0;
         breakAdType = detection.rollType ?? breakAdType ?? 'csai';
         pool.prewarm();
-        return recordOutput(cleaned, 'csai', qualityTag(target), formatResolution(target.height));
+        return recordOutput(
+          cleaned,
+          'csai',
+          qualityTag(target),
+          formatResolution(target.height),
+          credit,
+        );
       }
       seenLive = true;
       if (++cleanCount >= 3 && now - lastAd >= 6000) clearBreakState();
@@ -325,7 +452,7 @@ export function recovery({
     const fromArchive = !!archiveState?.playing;
 
     if (backup || fromArchive) {
-      const ready = consumeUpgrade();
+      const ready = consumeUpgrade(credit);
       if (ready) return ready;
       if (fromArchive || (backup && !isHdQuality(backup.variant, target)))
         startUpgradeProbe(fromArchive, signal);
@@ -335,16 +462,16 @@ export function recovery({
         : await pool.fetchArchivePlaylist(target, limited).catch(() => undefined);
       signal?.throwIfAborted();
       if (current !== latest) return latest.result!;
-      const upgraded = consumeUpgrade();
+      const upgraded = consumeUpgrade(credit);
       if (upgraded) return upgraded;
       if (backup) {
         const text = polled?.body;
-        const accepted = text && acceptBackup({ ...backup, body: text }, false);
+        const accepted = text && acceptBackup({ ...backup, body: text }, false, credit);
         if (accepted) return accepted;
         pool.invalidateCandidate(backup.candidateId, !!text && !isCleanBackup(text));
         activeBackup = undefined;
       } else if (polled) {
-        const accepted = acceptArchive(native, polled);
+        const accepted = acceptArchive(native, polled, credit);
         if (accepted) return accepted;
       }
       cancelUpgrade();
@@ -358,8 +485,8 @@ export function recovery({
           : limited;
       const found = await pool.fetchCleanBackup(target, budget, { tier }).catch(() => undefined);
       signal?.throwIfAborted();
-      if (found && !budget.aborted) {
-        const accepted = acceptBackup(found);
+      if (found && !budget.aborted && current === latest) {
+        const accepted = acceptBackup(found, true, credit);
         if (accepted) return accepted;
       }
     }
@@ -367,8 +494,8 @@ export function recovery({
     if (!fromArchive && !limited.aborted) {
       const archive = await pool.fetchArchivePlaylist(target, limited).catch(() => undefined);
       signal?.throwIfAborted();
-      if (archive && !limited.aborted) {
-        const accepted = acceptArchive(native, archive);
+      if (archive && !limited.aborted && current === latest) {
+        const accepted = acceptArchive(native, archive, credit);
         if (accepted) return accepted;
       }
     }
@@ -376,7 +503,13 @@ export function recovery({
     if (current !== latest) return latest.result!;
     // Retry live first but keep the DVR cursor so a frozen window cannot be renumbered.
     if (archiveState) archiveState.playing = false;
-    return recordOutput(blankAdSegments(native, playlistUrl, onBlankUri, detection), 'blank');
+    return recordOutput(
+      blankAdSegments(native, playlistUrl, onBlankUri, detection),
+      'blank',
+      undefined,
+      undefined,
+      credit,
+    );
   }
 
   return (id: number, body: string, playlistUrl: string, signal?: AbortSignal | null) => {

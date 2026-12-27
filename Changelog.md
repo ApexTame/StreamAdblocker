@@ -1,5 +1,6 @@
 # December 27, 2026
 
+- Added: Time saved tracking calculated strictly from known ad durations across Twitch, Kick, and YouTube, shown in the popup header, per-platform stats, and current-tab summary.
 - Added: Live blocking details in the popup, showing the ad type, blocking method, actual playback resolution, and remaining ad duration while an ad is being blocked.
 
 # December 26, 2026

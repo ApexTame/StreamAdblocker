@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { formatStatCount } from '../../shared/format.ts';
+import { formatDuration, formatStatCount } from '../../shared/format.ts';
 import type { PlatformInfo } from '../../shared/platforms.ts';
 import type { AdCounts } from '../../shared/types.ts';
 import { Icon } from '../elements/Icon.tsx';
@@ -10,6 +10,7 @@ interface PlatformOptionsProps {
   platform: PlatformInfo;
   enabled: boolean;
   blocked: number;
+  savedSec?: number;
   /** What each switch blocked on the current tab. */
   counts?: AdCounts | undefined;
   options: PlatformOption[];
@@ -23,6 +24,7 @@ export function PlatformOptions({
   platform,
   enabled,
   blocked,
+  savedSec = 0,
   counts = {},
   options,
   busy,
@@ -30,12 +32,19 @@ export function PlatformOptions({
   onToggle,
   onToggleOption,
 }: PlatformOptionsProps) {
+  const savedText = formatDuration(savedSec);
+
   return (
     <div className="ta-options" role="group" aria-label={`${platform.name} options`}>
       <label className="ta-option" data-main>
         <span>{platform.name}</span>
-        <span className="ta-option-count">
+        <span
+          className="ta-option-count"
+          title={savedText ? 'Blocked ads and time saved from known ad durations' : undefined}
+        >
           {blocked > 0 && `${formatStatCount(blocked)} blocked`}
+          {blocked > 0 && savedText && ' · '}
+          {savedText && `${savedText} saved`}
         </span>
         <Switch
           id={`platform-${platform.id}`}

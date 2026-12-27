@@ -97,15 +97,30 @@ function setResponse(
 }
 
 function rewriteOptions(ctx: YouTubeHookContext): RewriteOptions {
-  return { ...ctx.getConfig(), allowsAds: ctx.allowsAds, adFreeVideos: ctx.adFreeVideos };
+  return {
+    ...ctx.getConfig(),
+    allowsAds: ctx.allowsAds,
+    adFreeVideos: ctx.adFreeVideos,
+    activeVideoId: ctx.activeVideoId?.(),
+    creditedAdIds: ctx.creditedAdIds,
+  };
 }
 
 function cleanResponse(parsed: unknown, url: string, ctx: YouTubeHookContext): unknown {
   ctx.onProfile(parsed);
-  const { source } = pruneYouTubeDynamicObject(parsed, rewriteOptions(ctx), url, location.href);
+  const { source, savedSec } = pruneYouTubeDynamicObject(
+    parsed,
+    rewriteOptions(ctx),
+    url,
+    location.href,
+  );
   if (source) {
     const shorts = source === 'video' && classifyYouTubeRequest(url, location.href) === 'shorts';
-    ctx.onBlocked(shorts ? { source, adType: 'shorts' } : { source });
+    ctx.onBlocked({
+      source,
+      ...(shorts ? { adType: 'shorts' } : {}),
+      ...(savedSec ? { savedSec } : {}),
+    });
   }
   return parsed;
 }
@@ -127,11 +142,13 @@ function attachXhrRewrite(xhr: XMLHttpRequest, request: XhrRequest, ctx: YouTube
       location.href,
     );
     if (!rewritten) return;
-    const { text, prunedCount } = rewritten;
+    const { text, prunedCount, savedSec } = rewritten;
     if (setResponse(xhr, request, text) && prunedCount > 0) {
-      ctx.onBlocked(
-        request.kind === 'shorts' ? { source: 'video', adType: 'shorts' } : { source: 'video' },
-      );
+      ctx.onBlocked({
+        source: 'video',
+        ...(request.kind === 'shorts' ? { adType: 'shorts' } : {}),
+        ...(savedSec ? { savedSec } : {}),
+      });
     }
   };
   xhr.addEventListener('readystatechange', onReady, true);
@@ -170,11 +187,17 @@ function installFetchHook(realm: Window, ctx: YouTubeHookContext): void {
     let reported = false;
     const rewrite = (original: string): string | undefined => {
       const rewritten = rewriteYouTubeJsonText(original, rawUrl, rewriteOptions(ctx), base);
-      if (rewritten && rewritten.prunedCount > 0 && !reported) {
-        reported = true;
-        ctx.onBlocked(
-          kind === 'shorts' ? { source: 'video', adType: 'shorts' } : { source: 'video' },
-        );
+      if (rewritten && rewritten.prunedCount > 0) {
+        if (!reported) {
+          reported = true;
+          ctx.onBlocked({
+            source: 'video',
+            ...(kind === 'shorts' ? { adType: 'shorts' } : {}),
+            ...(rewritten.savedSec ? { savedSec: rewritten.savedSec } : {}),
+          });
+        } else if (rewritten.savedSec) {
+          ctx.onBlocked({ source: 'video', savedSec: rewritten.savedSec, timeOnly: true });
+        }
       }
       return rewritten?.text;
     };

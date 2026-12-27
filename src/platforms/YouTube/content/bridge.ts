@@ -10,7 +10,7 @@ import {
   watchNavigation,
 } from '../../../shared/bridge.ts';
 import { isRecord } from '../../../shared/record.ts';
-import { isActivity } from '../../../shared/types.ts';
+import { isActivity, sanitizeSavedSec } from '../../../shared/types.ts';
 import { isTrustedYouTubeAvatarUrl, isYouTubeCreatorId, youtubeIdFromUrl } from '../channel.ts';
 
 const OWNER_NAME_SELECTORS = [
@@ -39,12 +39,13 @@ let allowedCreators: readonly string[] = [];
 
 const tracker = createTabTracker(
   () => youtubeIdFromUrl(location.href),
-  ({ channel, blocked, state }, delta) => {
+  ({ channel, blocked, state }, delta, savedSec) => {
     const creatorId = channel ? knownCreators.get(channel) : undefined;
     allowChannelRequests(creatorId !== undefined && allowedCreators.includes(creatorId));
     reportTabBadge({
       blocked,
       delta,
+      ...(savedSec > 0 ? { savedSec } : {}),
       state,
       creatorId,
     });
@@ -110,6 +111,16 @@ window.addEventListener('message', (event) => {
         tracker.report();
       }
     }
+    return;
+  }
+
+  const timeSaved = event.data.youtubeAdblockerTimeSaved;
+  if (
+    isRecord(timeSaved) &&
+    (timeSaved.source === 'video' || timeSaved.source === 'banners') &&
+    timeSaved.id === (tracker.sync() ?? 'youtube')
+  ) {
+    tracker.addSavedTime(sanitizeSavedSec(timeSaved.savedSec));
     return;
   }
 

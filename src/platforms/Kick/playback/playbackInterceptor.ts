@@ -2,19 +2,38 @@ import { extractKickChannelProfile, type KickChannelProfile } from '../../../api
 import { createLiveAdSource } from '../../../api/Kick/liveSource.ts';
 import { createVodAdSource, inspectVodAdSegments } from '../../../api/Kick/vodSource.ts';
 import { asRecord } from '../../../shared/record.ts';
+import { MAX_AD_DURATION_SEC } from '../../../shared/types.ts';
 import { getKickRoute, normalizeKickChannelSlug } from '../channel.ts';
-import { replaceResponseBody, type KickPolicy } from './types.ts';
+import { replaceResponseBody, type BlockedAdSegment, type KickPolicy } from './types.ts';
 
 export interface PlaybackInterceptorOptions {
   policy: (channel: string) => KickPolicy;
   signal: () => AbortSignal;
-  onVodBlocked: (channel: string) => void;
+  onVodBlocked: (channel: string, savedSec?: number) => void;
   onProfile?: (profile: KickChannelProfile) => void;
 }
 
 const AD_SDK_KEYS = ['ima_sdk', 'google_ads_sdk', 'pal_sdk'] as const;
 const PLAYBACK_REWRITE_TIMEOUT_MS = 4_500;
 const VOD_SEGMENT_INSPECT_TIMEOUT_MS = 5_000;
+
+// Credit only leading VOD pre-rolls immediately skipped at startup, not unreached mid-rolls.
+function sumPrerollDurations(segments: readonly BlockedAdSegment[]): number {
+  const seen = new Set<string>();
+  let total = 0;
+  for (const segment of segments) {
+    if (!segment.preroll || seen.has(segment.id)) continue;
+    seen.add(segment.id);
+    if (
+      Number.isFinite(segment.duration) &&
+      segment.duration > 0 &&
+      segment.duration <= MAX_AD_DURATION_SEC
+    ) {
+      total += segment.duration;
+    }
+  }
+  return total;
+}
 
 export function isKickPlaybackEndpoint(url: URL): boolean {
   return (
@@ -193,7 +212,9 @@ export function installKickPlaybackInterceptor(
         ) {
           // Count only confirmed ad segments present in the replaced manifest, not disabled SDK flags.
           if (vodResult?.inspectedSegments) {
-            if (vodResult.inspectedSegments.length) options.onVodBlocked(channel);
+            if (vodResult.inspectedSegments.length) {
+              options.onVodBlocked(channel, sumPrerollDurations(vodResult.inspectedSegments));
+            }
           } else {
             inspectVodAdSegments(
               previousSource,
@@ -201,8 +222,9 @@ export function installKickPlaybackInterceptor(
               deadline(VOD_SEGMENT_INSPECT_TIMEOUT_MS),
             )
               .then((segments) => {
-                if (segments.length && stillCurrent() && options.policy(channel).vod)
-                  options.onVodBlocked(channel);
+                if (segments.length && stillCurrent() && options.policy(channel).vod) {
+                  options.onVodBlocked(channel, sumPrerollDurations(segments));
+                }
               })
               .catch(() => undefined);
           }

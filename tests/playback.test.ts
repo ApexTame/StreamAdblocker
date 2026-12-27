@@ -839,6 +839,9 @@ test('parseCommercialEvent extracts Hermes/PubSub ad break durations and ignores
 
   const clamped = JSON.stringify({ type: 'commercial', length: 999 });
   assert.deepEqual(parseCommercialEvent(clamped), { durationSec: 300 });
+  assert.deepEqual(parseCommercialEvent(JSON.stringify({ type: 'commercial', length: 5 })), {
+    durationSec: 5,
+  });
 
   assert.equal(
     parseCommercialEvent(
@@ -1080,4 +1083,162 @@ test('keeps 4s-segment HD backups active past 4.5s, aligns discontinuity-sequenc
   t.mock.timers.tick(7_000);
   state.native = makeLongWindow(118, 103, 2);
   assert.equal(await poll(), makeLongWindow(103));
+});
+
+test('Twitch recovery counts known SSAI segment and planned CSAI durations once and excludes blank fallback', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100_000 });
+  const { fetch, state, events, poll } = fixture();
+  await fetch(master);
+  await poll();
+
+  const at = (sec: number) => new Date(Date.UTC(2026, 0, 1) + sec * 1000).toISOString();
+  const seg = (n: number, startSec: number, duration = 2, title = `Amazon|ad-${n}`) =>
+    `#EXT-X-PROGRAM-DATE-TIME:${at(startSec)}\n#EXTINF:${duration},${title}\nhttps://test.ttvnw.net/${n}.ts`;
+  const stitchedHeader = `#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:20\n#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="${at(40)}",DURATION=30,X-TV-TWITCH-AD-POD-FILLED-DURATION="30",X-TV-TWITCH-AD-POD-POSITION="0"`;
+
+  // Pre-announced stitched marker over live video does not double-count before SSAI segments arrive.
+  state.native = `${stitchedHeader}\n${seg(19, 38, 2, 'live')}`;
+  await poll();
+  assert.equal(events.at(-1)?.source, 'csai');
+  assert.equal(events.at(-1)?.savedSec, undefined);
+
+  // Rolling SSAI window counts each unique ad segment once across polls.
+  state.backupBody = () => windowAt(21);
+  state.native = `${stitchedHeader}\n${seg(20, 40, 2)}\n${seg(21, 42, 2)}`;
+  await poll();
+  assert.equal(events.at(-1)?.source, 'backup');
+  assert.equal(events.at(-1)?.savedSec, 4);
+
+  state.native = `${stitchedHeader}\n${seg(20, 40, 2)}\n${seg(21, 42, 2)}\n${seg(22, 44, 4.167)}`;
+  state.backupBody = () => windowAt(22);
+  await poll();
+  assert.equal(events.at(-1)?.savedSec, 4.167);
+
+  // Blank fallback marks segments handled without crediting time saved, even if backup returns next poll.
+  state.backupBody = () => ad(23);
+  state.native = `${stitchedHeader}\n${seg(22, 44, 4.167)}\n${seg(23, 48.167, 2)}`;
+  await poll();
+  assert.equal(events.at(-1)?.source, 'blank');
+  assert.equal(events.at(-1)?.savedSec, undefined);
+
+  t.mock.timers.tick(10_000);
+  state.backupBody = () => windowAt(24);
+  state.native = `${stitchedHeader}\n${seg(23, 48.167, 2)}\n${seg(24, 50.167, 2)}`;
+  await poll();
+  assert.equal(events.at(-1)?.source, 'backup');
+  assert.equal(events.at(-1)?.savedSec, 2);
+
+  // Ending the break clears seen segments so a future break can credit again.
+  for (let i = 0; i < 3; i++) {
+    t.mock.timers.tick(3_000);
+    state.native = windowAt(30 + i);
+    await poll();
+  }
+  assert.equal(events.at(-1)?.state, 'idle');
+
+  // Non-stitched twitch-maf-ad with PLANNED-DURATION merges overlapping ranges and avoids SSAI double-credit.
+  state.native = [
+    '#EXTM3U',
+    '#EXT-X-MEDIA-SEQUENCE:40',
+    `#EXT-X-DATERANGE:ID="maf-1",CLASS="twitch-maf-ad",START-DATE="${at(200)}",PLANNED-DURATION=60.000`,
+    `#EXT-X-DATERANGE:ID="maf-2",CLASS="twitch-maf-ad",START-DATE="${at(200)}",PLANNED-DURATION=60.000`,
+    `#EXT-X-DATERANGE:ID="maf-3",CLASS="twitch-maf-ad",START-DATE="${at(230)}",PLANNED-DURATION=60.000`,
+    '#EXTINF:2,live',
+    'https://test.ttvnw.net/40.ts',
+  ].join('\n');
+  await poll();
+  assert.equal(events.at(-1)?.source, 'csai');
+  assert.equal(events.at(-1)?.savedSec, 90);
+  await poll();
+  assert.equal(events.at(-1)?.source, 'csai');
+  assert.equal(events.at(-1)?.savedSec, undefined);
+
+  // SSAI segments inside an already-credited planned range do not double-count.
+  state.backupBody = () => windowAt(42);
+  state.native = `#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:41\n#EXT-X-PROGRAM-DATE-TIME:${at(210)}\n#EXTINF:2,Amazon|ad-41\nhttps://test.ttvnw.net/41.ts`;
+  await poll();
+  assert.equal(events.at(-1)?.source, 'backup');
+  assert.equal(events.at(-1)?.savedSec, undefined);
+});
+
+test('Twitch does not recount ad segments across quality switches, master reloads, or short clean gaps', async () => {
+  const events: Activity[] = [];
+  const at = (sec: number) => new Date(Date.UTC(2026, 0, 1) + sec * 1000).toISOString();
+  const seg = (n: number, quality: string, title = `Amazon|ad-${n}`) =>
+    `#EXT-X-PROGRAM-DATE-TIME:${at(n * 2)}\n#EXTINF:2,${title}\nhttps://test.ttvnw.net/${quality}/${n}.ts`;
+  const multiMaster = [
+    '#EXTM3U',
+    '#EXT-X-STREAM-INF:RESOLUTION=1920x1080,CODECS="avc1.4d40",FRAME-RATE=60',
+    cdn + 'native1080.m3u8',
+    '#EXT-X-STREAM-INF:RESOLUTION=1280x720,CODECS="avc1.4d40",FRAME-RATE=60',
+    cdn + 'native720.m3u8',
+  ].join('\n');
+  let body1080 = '';
+  let body720 = '';
+  let backupSeq = 20;
+
+  const fetch = filterPlaylists(
+    async (input, init) => {
+      const url = new URL(String(input));
+      if (url.hostname === 'gql.twitch.tv') {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        return tokenResponse(body.variables);
+      }
+      if (url.hostname === 'usher.ttvnw.net') {
+        if (url.searchParams.get('sig') === 'sig-site-android') {
+          return new Response(
+            [
+              '#EXTM3U',
+              '#EXT-X-STREAM-INF:RESOLUTION=1920x1080,CODECS="avc1.4d40",FRAME-RATE=60',
+              cdn + 'b1080.m3u8',
+              '#EXT-X-STREAM-INF:RESOLUTION=1280x720,CODECS="avc1.4d40",FRAME-RATE=60',
+              cdn + 'b720.m3u8',
+            ].join('\n'),
+          );
+        }
+        return new Response(multiMaster);
+      }
+      if (url.href === cdn + 'native1080.m3u8') return new Response(body1080);
+      if (url.href === cdn + 'native720.m3u8') return new Response(body720);
+      if (url.href.startsWith(cdn + 'b')) return new Response(windowAt(backupSeq++));
+      return new Response('not found', { status: 404 });
+    },
+    {
+      candidates: [hd],
+      onActivity: (event) => events.push(event),
+    },
+  );
+
+  const credited = () => events.reduce((sum, event) => sum + (event.savedSec ?? 0), 0);
+  await fetch(master);
+
+  // 6s break on 1080p, switch to 720p, then reload master: still 6s total.
+  body1080 = `#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:10\n${seg(10, '1080')}\n${seg(11, '1080')}\n${seg(12, '1080')}`;
+  body720 = `#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:10\n${seg(10, '720')}\n${seg(11, '720')}\n${seg(12, '720')}`;
+  await (await fetch(cdn + 'native1080.m3u8')).text();
+  assert.equal(credited(), 6);
+  await (await fetch(cdn + 'native720.m3u8')).text();
+  assert.equal(credited(), 6);
+  await fetch(master + '&reload=1');
+  await (await fetch(cdn + 'native1080.m3u8')).text();
+  assert.equal(credited(), 6);
+
+  // Short clean gap (two trailing-live polls trigger clearBreakState) followed by a new 2s ad
+  // while the old 6s segments are still in the window must total 8s, not 14s.
+  const trailing = [
+    '#EXTM3U',
+    '#EXT-X-MEDIA-SEQUENCE:10',
+    seg(10, '1080'),
+    seg(11, '1080'),
+    seg(12, '1080'),
+    seg(13, '1080', 'live'),
+    seg(14, '1080', 'live'),
+    seg(15, '1080', 'live'),
+  ].join('\n');
+  body1080 = trailing;
+  await (await fetch(cdn + 'native1080.m3u8')).text();
+  await (await fetch(cdn + 'native1080.m3u8')).text();
+  body1080 = `${trailing}\n${seg(16, '1080')}`;
+  await (await fetch(cdn + 'native1080.m3u8')).text();
+  assert.equal(credited(), 8);
 });

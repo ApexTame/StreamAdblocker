@@ -7,14 +7,23 @@
 }
 
 .ta-total {
+  display: grid;
+  justify-items: end;
   margin-left: auto;
   font-size: 12.5px;
+  line-height: 1.2;
   font-variant-numeric: tabular-nums;
   color: var(--ta-muted);
+  white-space: nowrap;
+
+  &-saved {
+    font-size: 11px;
+  }
 }
 
 .ta-power {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   justify-items: center;
   // Room for the rings around the button.
   padding-top: 22px;
@@ -86,6 +95,13 @@
       border-radius: 50%;
       object-fit: cover;
     }
+  }
+
+  &-sep,
+  &-detail {
+    flex: none;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
   }
 }
 
@@ -225,6 +241,7 @@
     font-weight: 400;
     font-variant-numeric: tabular-nums;
     color: var(--ta-muted);
+    white-space: nowrap;
 
     + .ta-switch {
       margin-left: 0;

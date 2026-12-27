@@ -1,11 +1,27 @@
+import { MAX_AD_DURATION_SEC } from '../../../../shared/types.ts';
 import type { BlankFormat } from '../blank.ts';
 import { isMediaHost } from './manifest.ts';
 
 type AdClass = 'none' | 'marked_live' | 'ssai';
 
+interface AdSegmentMedia {
+  uri: string;
+  duration: number;
+  time?: number | undefined;
+}
+
+interface PlannedAdMarker {
+  id: string;
+  duration: number;
+  start?: number | undefined;
+  end?: number | undefined;
+}
+
 export interface AdDetection {
   kind: AdClass;
   adSegments: number[];
+  adMedia: AdSegmentMedia[];
+  plannedAds: PlannedAdMarker[];
   liveSegments: number;
   trailingLiveOnly: boolean;
   stitched: boolean;
@@ -215,6 +231,28 @@ function detectRollType(lines: string[]): 'preroll' | 'midroll' | undefined {
   return undefined;
 }
 
+function collectPlannedAds(lines: string[]): PlannedAdMarker[] {
+  const markers: PlannedAdMarker[] = [];
+  for (const line of lines) {
+    if (!line.startsWith('#EXT-X-DATERANGE:')) continue;
+    if (quotedAttr(line, 'CLASS') !== 'twitch-maf-ad') continue;
+    const planned = numericAttr(line, 'PLANNED-DURATION');
+    const duration =
+      Number.isFinite(planned) && planned > 0 ? planned : numericAttr(line, 'DURATION');
+    if (!Number.isFinite(duration) || duration <= 0 || duration > MAX_AD_DURATION_SEC) continue;
+    const startDate = quotedAttr(line, 'START-DATE');
+    const start = Date.parse(startDate);
+    const id = quotedAttr(line, 'ID') || startDate;
+    if (!id) continue;
+    markers.push({
+      id,
+      duration,
+      ...(Number.isFinite(start) ? { start, end: start + duration * 1_000 } : {}),
+    });
+  }
+  return markers;
+}
+
 // Every ad in a Twitch pod repeats the whole pod's length, and the pod's first marker stays
 // listed until the break ends. Measured against the newest segment instead of the viewer's
 // clock, which can be wrong.
@@ -246,6 +284,8 @@ export function detectAds(body: string): AdDetection {
     return {
       kind: 'none',
       adSegments: [],
+      adMedia: [],
+      plannedAds: [],
       liveSegments: 0,
       trailingLiveOnly: false,
       stitched: false,
@@ -261,6 +301,7 @@ export function detectAds(body: string): AdDetection {
     : { ranges: [], sources: [] };
 
   const adSegments: number[] = [];
+  const adMedia: AdSegmentMedia[] = [];
 
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i]!;
@@ -289,7 +330,20 @@ export function detectAds(body: string): AdDetection {
       }
     }
 
-    if (isAd) adSegments.push(i);
+    if (isAd) {
+      adSegments.push(i);
+      if (
+        Number.isFinite(seg.duration) &&
+        seg.duration > 0 &&
+        seg.duration <= MAX_AD_DURATION_SEC
+      ) {
+        adMedia.push({
+          uri,
+          duration: seg.duration,
+          ...(seg.time !== undefined ? { time: seg.time } : {}),
+        });
+      }
+    }
   }
 
   const activeMarker = trimmed.some(isActiveAdMarker);
@@ -305,6 +359,8 @@ export function detectAds(body: string): AdDetection {
     return {
       kind: adSegments.length ? 'ssai' : 'marked_live',
       adSegments,
+      adMedia,
+      plannedAds: adSegments.length ? [] : collectPlannedAds(trimmed),
       liveSegments,
       trailingLiveOnly,
       stitched,
@@ -316,6 +372,8 @@ export function detectAds(body: string): AdDetection {
   return {
     kind: 'none',
     adSegments,
+    adMedia: [],
+    plannedAds: [],
     liveSegments,
     trailingLiveOnly: false,
     stitched: false,

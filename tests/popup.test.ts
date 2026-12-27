@@ -325,8 +325,20 @@ test('tab status reads as one plain sentence', (t) => {
     summarizeTab({ ...tab, status: { ...status, ...patch } }, on);
   assert.equal(read().text, 'No ads so far on Demo');
   assert.equal(read({ blocked: 1 }).text, '1 ad blocked on Demo');
+  assert.equal(read({ blocked: 1 }).detail, undefined);
+  assert.equal(read({ blocked: 1, savedSec: 0.4 }).detail, undefined);
+  assert.deepEqual(read({ blocked: 1, savedSec: 15 }), {
+    text: '1 ad blocked on Demo',
+    detail: '15s saved',
+  });
+  assert.deepEqual(read({ blocked: 3, savedSec: 185 }), {
+    text: '3 ads blocked on Demo',
+    detail: '3m 5s saved',
+  });
   assert.equal(read({ blocked: 14 }).text, '14 ads blocked on Demo');
-  assert.equal(read({ state: 'blocking' }).text, 'Blocking an ad now');
+  assert.deepEqual(read({ state: 'blocking', blocked: 1, savedSec: 30 }), {
+    text: 'Blocking an ad now',
+  });
   assert.equal(read({ adPlaying: true }).tone, 'alert');
   assert.equal(summarizeTab(tab, true, NOW + 30 * 60_000).text, 'Resumes in 30 min');
   assert.equal(summarizeTab(tab, true, NOW + 6_000).text, 'Resumes in 1 min');

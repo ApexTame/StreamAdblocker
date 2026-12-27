@@ -571,3 +571,128 @@ test('streamed get_watch objects are released before the next one arrives', () =
   assert.equal(decode(rewriter.push(encode('ond":2}]'))), '{"second":2}]');
   assert.deepEqual(rewriter.flush(), []);
 });
+
+test('YouTube pruning extracts known ad durations once, ignoring offsets, skip timers, and prefetches', () => {
+  const payload = {
+    videoDetails: { videoId: 'content1234', lengthSeconds: '1200' },
+    adPlacements: [
+      {
+        adPlacementRenderer: {
+          config: {
+            adPlacementConfig: {
+              adTimeOffset: { offsetStartMilliseconds: '300000', offsetEndMilliseconds: '300000' },
+            },
+          },
+          renderer: {
+            linearAdSequenceRenderer: {
+              linearAds: [
+                {
+                  instreamVideoAdRenderer: {
+                    externalVideoId: 'adOne',
+                    skipOffsetMilliseconds: 5000,
+                    playerVars: 'video_id=adOne&length_seconds=15',
+                  },
+                },
+                {
+                  instreamVideoAdRenderer: {
+                    externalVideoId: 'adTwo',
+                    playerResponse: JSON.stringify({
+                      videoDetails: { videoId: 'adTwo', lengthSeconds: '6' },
+                    }),
+                  },
+                },
+              ],
+            },
+          },
+        },
+      },
+      {
+        adPlacementRenderer: {
+          renderer: {
+            adBreakServiceRenderer: { durationMs: 999_000 },
+          },
+        },
+      },
+    ],
+    // Same adOne duplicated inside adSlots must not be counted twice.
+    adSlots: [
+      {
+        adSlotRenderer: {
+          fulfillmentContent: {
+            fulfilledLayout: {
+              playerBytesAdLayoutRenderer: {
+                adLayoutMetadata: { layoutId: 'layout-1' },
+                renderingContent: {
+                  instreamVideoAdRenderer: {
+                    externalVideoId: 'adOne',
+                    playerResponse: { videoDetails: { videoId: 'adOne', lengthSeconds: '15' } },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      {
+        adSlotRenderer: {
+          fulfillmentContent: {
+            fulfilledLayout: {
+              playerBytesAdLayoutRenderer: {
+                renderingContent: {
+                  instreamVideoAdRenderer: {
+                    externalVideoId: 'adThree',
+                    adDurationMs: 12_500,
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    ],
+  };
+
+  // Skippable adOne caps at its 5s skip offset; unskippable adTwo (6s) and adThree (12.5s) keep full duration.
+  const rewritten = rewriteYouTubeJsonText(
+    JSON.stringify(payload),
+    'https://www.youtube.com/youtubei/v1/player',
+    videoOnly,
+  );
+  assert.equal(rewritten?.savedSec, 23.5);
+
+  const creditedAdIds = new Set<string>();
+  const scoped = { ...videoOnly, activeVideoId: 'content1234', creditedAdIds };
+  assert.equal(pruneYouTubeDynamicObject(structuredClone(payload), scoped).savedSec, 23.5);
+  // Repeated player response for the same video must not recount already-credited ads.
+  assert.equal(pruneYouTubeDynamicObject(structuredClone(payload), scoped).savedSec, undefined);
+
+  // A /player prefetch for another video is still pruned but credits no time to the active video.
+  const otherVideo = structuredClone(payload);
+  otherVideo.videoDetails.videoId = 'otherVid999';
+  const prefetchedResult = pruneYouTubeDynamicObject(otherVideo, scoped);
+  assert.equal(prefetchedResult.source, 'video');
+  assert.equal(prefetchedResult.savedSec, undefined);
+
+  // Prefetched recommended videos must not credit time saved.
+  const prefetch = {
+    endpoint: {
+      watchEndpoint: {
+        unserializedPrefetchData: {
+          playerResponse: {
+            adPlacements: [
+              { instreamVideoAdRenderer: { externalVideoId: 'pfAd', lengthSeconds: '30' } },
+            ],
+          },
+        },
+      },
+    },
+  };
+  assert.equal(pruneYouTubeDynamicObject(prefetch, videoOnly).savedSec, undefined);
+
+  // Allowed creators save 0 seconds because ads are kept.
+  const allowed = structuredClone(payload);
+  assert.equal(
+    pruneYouTubeDynamicObject(allowed, { ...videoOnly, allowsAds: () => true }).savedSec,
+    undefined,
+  );
+});

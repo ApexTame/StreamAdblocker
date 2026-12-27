@@ -110,11 +110,13 @@ export function installYouTubeInitialDataHook(
     if (!value || typeof value !== 'object') return value;
     if (player) ctx.onProfile(value);
     const { video, banners } = ctx.getConfig();
-    const { source } = pruneYouTubeDynamicObject(value, {
+    const { source, savedSec } = pruneYouTubeDynamicObject(value, {
       video,
       banners: false,
       allowsAds: ctx.allowsAds,
       adFreeVideos: ctx.adFreeVideos,
+      activeVideoId: ctx.activeVideoId?.(),
+      creditedAdIds: ctx.creditedAdIds,
     });
     if (player && source) {
       const profile = extractYouTubePlayerProfile(value);
@@ -123,7 +125,7 @@ export function installYouTubeInitialDataHook(
         addBounded(ctx.adFreeVideos, profile.id, 32);
       }
     }
-    if (source) ctx.onBlocked({ source });
+    if (source) ctx.onBlocked({ source, ...(savedSec ? { savedSec } : {}) });
     if (banners) {
       const feed = player
         ? pruneYouTubeParsedText(value, { video, banners })

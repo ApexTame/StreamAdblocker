@@ -11,6 +11,7 @@ import {
   KICK_AD_DOMAINS,
   KICK_WORKER_PROTOCOL,
   replaceResponseBody,
+  type BlockedAdSegment,
   type KickWorkerReport,
   type KickWorkerSettings,
 } from '../playback/types.ts';
@@ -159,10 +160,20 @@ if (initConfig) {
         adResult.playlist,
         'application/vnd.apple.mpegurl',
       );
-      const freshSegments = adResult.segments.filter(({ id }) => !reportedIds.has(id));
+      const segmentKey = (segment: BlockedAdSegment): string => {
+        if (!isVodPlaylist) return segment.id;
+        // Rendition paths differ across VOD quality switches, so deduplicate by timeline position.
+        if (segment.offset !== undefined) {
+          return `vod:${Math.round(segment.offset)}:${Math.round(segment.duration)}`;
+        }
+        return segment.id.replace(/(\/production-kick-vod\/[^/]+\/)[^/]+(\/[^/]+)$/u, '$1*$2');
+      };
+      const freshSegments = adResult.segments.filter(
+        (segment) => !reportedIds.has(segmentKey(segment)),
+      );
 
       if (freshSegments.length) {
-        for (const { id } of freshSegments) addBounded(reportedIds, id, 4_096);
+        for (const segment of freshSegments) addBounded(reportedIds, segmentKey(segment), 4_096);
         scope.postMessage({
           name: KICK_WORKER_PROTOCOL,
           kind: isVodPlaylist ? 'vod' : 'live',

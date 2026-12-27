@@ -14,7 +14,7 @@ export function installGlobals(t: TestContext, globals: Record<string, unknown>)
 
 export function mockBridge(t: TestContext, url: string, settings = {}) {
   const page = new EventTarget();
-  const messages: { type: string; delta?: number }[] = [];
+  const messages: { type: string; delta?: number; savedSec?: number }[] = [];
   const location = new URL(url);
   let receive: (message: object, sender: object, reply: (value: TabStatus) => void) => void;
   let change: (changes: object, area: string) => void;
