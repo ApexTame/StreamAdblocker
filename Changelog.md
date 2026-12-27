@@ -2,6 +2,7 @@
 
 - Added: Time saved tracking calculated strictly from known ad durations across Twitch, Kick, and YouTube, shown in the popup header, per-platform stats, and current-tab summary.
 - Added: Notification on YouTube and Peacock, showing how many ads were blocked. Turn it on in the popup.
+- Fixed: Banners no longer stay on a page when you turn banner blocking on while it is still loading.
 
 # December 26, 2026
 

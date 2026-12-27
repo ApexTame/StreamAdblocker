@@ -170,6 +170,34 @@ test('a failed banner stylesheet retries on re-enable and a successful one is re
   assert.equal(attempts, 2);
 });
 
+test('a page still reading its settings requests banner styles turned on meanwhile', async (t) => {
+  const { createSettingsWatcher } = await import('../src/shared/bridge.ts');
+  installGlobals(t, {
+    window: Object.assign(new EventTarget(), { clearTimeout }),
+    document: { documentElement: { toggleAttribute() {} } },
+  });
+  let finishRead!: () => void;
+  const read = new Promise<void>((resolve) => (finishRead = resolve));
+  t.mock.method(storage.local, 'get', async (values: object) => {
+    await read;
+    return { ...values, display: true };
+  });
+  const messages: unknown[] = [];
+  t.mock.method(runtime, 'sendMessage', async (message: unknown) => {
+    messages.push(message);
+    return true;
+  });
+  createSettingsWatcher(
+    'twitch',
+    () => {},
+    () => {},
+  );
+  changed({ display: { newValue: true } }, 'local');
+  finishRead();
+  await settle();
+  assert.deepEqual(messages, [{ type: 'styles' }]);
+});
+
 test('tab status keeps only a valid saved time', async () => {
   for (const [savedSec, expected] of [
     [28.4, 28.4],

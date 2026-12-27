@@ -235,6 +235,8 @@ export function createSettingsWatcher(
     if (area !== 'local') return;
     const current = latest;
     if (!current) {
+      // The first read can already include this save, which came after the page got its styles.
+      stylesRequested = false;
       void refresh();
       return;
     }
