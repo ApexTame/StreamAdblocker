@@ -370,24 +370,30 @@ export function recovery({
     lastUpgradeAt = now;
     const controller = new AbortController();
     probe = controller;
-    const budget = AbortSignal.any([
-      controller.signal,
-      ...(signal ? [signal] : []),
-      AbortSignal.timeout(fromArchive ? RECOVERY_DEADLINE_MS : HD_UPGRADE_DEADLINE_MS),
-    ]);
+    const cancelled = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
+    const deadline = AbortSignal.timeout(
+      fromArchive ? RECOVERY_DEADLINE_MS : HD_UPGRADE_DEADLINE_MS,
+    );
     void (async () => {
-      const hdBudget = fromArchive
-        ? AbortSignal.any([budget, AbortSignal.timeout(HD_PROBE_DEADLINE_MS)])
-        : budget;
       let result = await pool
-        .fetchCleanBackup(target, hdBudget, { tier: 'hd', forceFresh: true, canSwitch })
+        .fetchCleanBackup(target, cancelled, {
+          tier: 'hd',
+          deadline: fromArchive ? AbortSignal.timeout(HD_PROBE_DEADLINE_MS) : deadline,
+          forceFresh: true,
+          canSwitch,
+        })
         .catch(() => undefined);
-      if (fromArchive && !result && !budget.aborted) {
+      if (fromArchive && !result && !cancelled.aborted && !deadline.aborted) {
         result = await pool
-          .fetchCleanBackup(target, budget, { tier: 'fallback', forceFresh: true, canSwitch })
+          .fetchCleanBackup(target, cancelled, {
+            tier: 'fallback',
+            deadline,
+            forceFresh: true,
+            canSwitch,
+          })
           .catch(() => undefined);
       }
-      if (result && !budget.aborted && probe === controller) {
+      if (result && !cancelled.aborted && probe === controller) {
         pendingUpgrade = { result, fetchedAt: Date.now() };
       }
     })().finally(() => {
@@ -408,7 +414,8 @@ export function recovery({
 
     if (detection.kind !== 'ssai') {
       const native = alignLive(body, timeline, changed, lastSeq);
-      const cleaned = detection.kind === 'marked_live' ? stripAdMarkers(native) : native;
+      const cleaned =
+        detection.kind === 'marked_live' ? stripAdMarkers(native, detection.stitched) : native;
       if (detection.stitched || detection.activeMarker) {
         lastAd = now;
         cleanCount = 0;
@@ -452,20 +459,32 @@ export function recovery({
 
     const controller = new AbortController();
     current.controller = controller;
-    const limited = AbortSignal.any([
-      controller.signal,
-      AbortSignal.timeout(RECOVERY_DEADLINE_MS),
-      ...(signal ? [signal] : []),
-    ]);
+    const cancelled = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
+    const deadline = AbortSignal.timeout(RECOVERY_DEADLINE_MS);
+    const limited = AbortSignal.any([cancelled, deadline]);
     const backup = activeBackup;
     const fromArchive = !!archiveState?.playing;
     let archiveRequest: ReturnType<BackupPool['fetchArchivePlaylist']> | undefined;
+    let archiveTimer: ReturnType<typeof setTimeout> | undefined;
+
+    function prepareArchive() {
+      if (!fromArchive && !limited.aborted) {
+        archiveRequest ??= pool.fetchArchivePlaylist(target, limited).catch(() => undefined);
+      }
+    }
+
+    // Let the first HD search settle before preparing DVR. Live video keeps the full deadline.
+    function scheduleArchive() {
+      const delay = now + HD_PROBE_DEADLINE_MS - Date.now();
+      if (delay > 0) archiveTimer = setTimeout(prepareArchive, delay);
+      else prepareArchive();
+    }
 
     async function pollCurrent() {
       const polled = backup
         ? await pollVariant(backup.variant, limited).catch(() => undefined)
         : await pool.fetchArchivePlaylist(target, limited).catch(() => undefined);
-      if (controller.signal.aborted || signal?.aborted || current !== latest) return;
+      if (cancelled.aborted || current !== latest) return;
       let accepted = consumeUpgrade(credit);
       if (!accepted && polled && !limited.aborted) {
         accepted = backup
@@ -490,34 +509,33 @@ export function recovery({
     async function findLive() {
       for (const tier of ['hd', 'fallback'] as const) {
         if (limited.aborted) return;
-        const budget =
-          tier === 'hd'
-            ? AbortSignal.any([limited, AbortSignal.timeout(HD_PROBE_DEADLINE_MS)])
-            : limited;
+        if (tier === 'fallback' && !backup && !fromArchive) scheduleArchive();
         const found = await pool
-          .fetchCleanBackup(target, budget, {
+          .fetchCleanBackup(target, cancelled, {
             tier,
+            deadline:
+              tier === 'hd'
+                ? AbortSignal.any([deadline, AbortSignal.timeout(HD_PROBE_DEADLINE_MS)])
+                : deadline,
             canSwitch,
             pendingUrl: activeBackup?.variant.url,
           })
           .catch(() => undefined);
-        if (!found || budget.aborted || current !== latest) continue;
+        if (!found || cancelled.aborted || current !== latest) continue;
         const accepted = acceptBackup(found, true, credit);
         if (accepted) {
           controller.abort();
           return accepted;
         }
       }
-      // If the active request hangs, use the remaining time to prepare the last resort.
-      if (!fromArchive && !limited.aborted) {
-        archiveRequest = pool.fetchArchivePlaylist(target, limited).catch(() => undefined);
-      }
+      prepareArchive();
     }
 
     let live: string | undefined;
     if (backup || fromArchive) {
       const ready = consumeUpgrade(credit);
       if (ready) return ready;
+      if (backup) scheduleArchive();
       if (fromArchive || (backup && !isHdQuality(backup.variant, target)))
         startUpgradeProbe(fromArchive, signal);
 
@@ -539,6 +557,7 @@ export function recovery({
     } else {
       live = await findLive();
     }
+    clearTimeout(archiveTimer);
 
     signal?.throwIfAborted();
     if (current !== latest) return latest.result!;

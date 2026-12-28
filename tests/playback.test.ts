@@ -16,7 +16,9 @@ import {
   archiveWindow,
   blankAdSegments,
   detectAds,
+  isCleanBackup,
   playlistKey,
+  resolveMedia,
   streamFromUrl,
 } from '../src/platforms/Twitch/playback/hls.ts';
 import { filterPlaylists } from '../src/platforms/Twitch/playback/playback.ts';
@@ -64,7 +66,7 @@ const windowAt = (n: number, title = 'live') =>
   `#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:${n}\n#EXTINF:2,${title}\nhttps://test.ttvnw.net/${n}.ts`;
 const ad = (n: number) => windowAt(n, 'Amazon|ad-' + n);
 
-function fixture() {
+function fixture(firstMaster = playlist('backup1')) {
   const events: Activity[] = [];
   const backupRequests: string[] = [];
   const nativeSegments: string[] = [];
@@ -75,6 +77,7 @@ function fixture() {
       return windowAt(name === 'backup1' ? 11 : 12);
     },
     archiveAvailable: false,
+    archiveRequests: 0,
     archiveBody: [
       '#EXTM3U',
       '#EXT-X-VERSION:3',
@@ -98,6 +101,7 @@ function fixture() {
       if (url.hostname === 'gql.twitch.tv') {
         const body = JSON.parse(String(init?.body ?? '{}'));
         if (body.query?.includes('videos(')) {
+          state.archiveRequests++;
           return Response.json(recordings(state.archiveAvailable));
         }
         return tokenResponse(body.variables);
@@ -105,7 +109,7 @@ function fixture() {
       if (url.hostname === 'usher.ttvnw.net') {
         if (url.pathname.startsWith('/vod/')) return new Response(playlist('archive'));
         const sig = url.searchParams.get('sig') ?? '';
-        if (sig === 'sig-site-android') return new Response(playlist('backup1'));
+        if (sig === 'sig-site-android') return new Response(firstMaster);
         if (sig === 'sig-embed-web') return new Response(playlist('backup2'));
         return new Response(playlist('native'));
       }
@@ -292,13 +296,46 @@ test('a frozen HD playlist cannot win again after its stall deadline', async (t)
 });
 
 function mockPlaybackDeadlines(t: TestContext) {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
   t.mock.method(AbortSignal, 'timeout', (ms: number) => {
     const timer = new AbortController();
     setTimeout(() => timer.abort(), ms);
     return timer.signal;
   });
 }
+
+test('the HD deadline keeps a ready 720p stream while cancellation discards it', async (t) => {
+  mockPlaybackDeadlines(t);
+  for (const cancel of [false, true]) {
+    const { fetch, state, events } = fixture(playlist('backup1').replace('1920x1080', '1280x720'));
+    await fetch(master);
+    state.native = ad(11);
+    state.backupBody = async (name, signal) => {
+      if (name === 'backup1') {
+        await new Promise<void>((resolve) => setTimeout(resolve, 1400));
+        return windowAt(11);
+      }
+      await once(signal!, 'abort');
+      throw signal!.reason;
+    };
+    const controller = new AbortController();
+    const pending = fetch(media, { signal: controller.signal });
+    await setImmediate();
+    t.mock.timers.tick(1400);
+    await setImmediate();
+    assert.equal(events.length, 0);
+    if (cancel) {
+      controller.abort();
+      await assert.rejects(pending, { name: 'AbortError' });
+      assert.equal(events.length, 0);
+    } else {
+      t.mock.timers.tick(100);
+      assert.equal(await (await pending).text(), windowAt(11));
+      assert.equal(events.at(-1)?.resolution, '720p');
+    }
+    assert.equal(state.archiveRequests, 0);
+  }
+});
 
 test('a hung active playlist leaves time for another HD stream in the same poll', async (t) => {
   const { fetch, state, events, poll } = fixture();
@@ -692,6 +729,28 @@ test('a late master cannot overwrite the fresh session in the backup cache', asy
   assert.equal(masters, 2);
 });
 
+test('a forced probe bypasses a cooldown but only a clean result clears it', async () => {
+  let available = false;
+  const pool = createBackupPool({
+    channel: 'demo',
+    getHeaders: () => ({}),
+    candidates: [hd],
+    request: async (input) => {
+      const url = new URL(String(input));
+      if (url.hostname === 'gql.twitch.tv') return available ? tokenResponse(hd) : Response.error();
+      if (url.hostname === 'usher.ttvnw.net') return new Response(playlist('backup1'));
+      return new Response(windowAt(12));
+    },
+  });
+  pool.invalidateCandidate(hd.id, true);
+  const fresh = () => pool.fetchCleanBackup(target, undefined, { forceFresh: true });
+  assert.equal(await fresh(), undefined);
+  available = true;
+  assert.equal(await pool.fetchCleanBackup(target), undefined);
+  assert.equal((await fresh())?.body, windowAt(12));
+  assert.equal((await pool.fetchCleanBackup(target))?.body, windowAt(12));
+});
+
 test('only confirmed archive absence suppresses an immediate retry', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 20_000 });
   const controller = new AbortController();
@@ -748,9 +807,11 @@ function pictureByPictureFixture(heights: readonly (480 | 720 | 1080)[]) {
     hdAnonDirty: false,
     hdAnonFirstSessionDirty: false,
     pbpDirty: false,
+    beforePbp: async (signal?: AbortSignal | null) => signal?.throwIfAborted(),
     pbpSeq: 11,
     pbpRequests: [] as number[],
     archiveRequests: 0,
+    beforeArchive: async (signal?: AbortSignal | null) => signal?.throwIfAborted(),
   };
 
   const widths = { 480: 852, 720: 1280, 1080: 1920 };
@@ -809,9 +870,11 @@ function pictureByPictureFixture(heights: readonly (480 | 720 | 1080)[]) {
       const pbp = /\/pbp(\d+)\.m3u8$/.exec(url.pathname);
       if (pbp) {
         state.pbpRequests.push(Number(pbp[1]));
+        await state.beforePbp(init?.signal);
         return new Response(state.pbpDirty ? ad(state.pbpSeq) : windowAt(state.pbpSeq));
       }
       if (url.href.startsWith(cdn + 'archive')) {
+        await state.beforeArchive(init?.signal);
         return new Response(
           '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:10,\n0.ts\n#EXTINF:10,\n1.ts',
         );
@@ -838,6 +901,61 @@ function pictureByPictureFixture(heights: readonly (480 | 720 | 1080)[]) {
     poll: async () => (await fetch(media)).text(),
   };
 }
+
+test('a hung live fallback leaves a prepared recording available at the recovery deadline', async (t) => {
+  const { fetch, state, events, poll } = pictureByPictureFixture([480]);
+  mockPlaybackDeadlines(t);
+  state.hdAnonDirty = true;
+  state.authBody = async (signal) => {
+    await once(signal!, 'abort');
+    throw signal!.reason;
+  };
+  state.beforePbp = async (signal) => {
+    await once(signal!, 'abort');
+    throw signal!.reason;
+  };
+  state.beforeArchive = async (signal) => {
+    await new Promise<void>((resolve) => setTimeout(resolve, 600));
+    signal?.throwIfAborted();
+  };
+  await fetch(master);
+  const pending = poll();
+  await setImmediate();
+  t.mock.timers.tick(1500);
+  await setImmediate();
+  assert.deepEqual(state.pbpRequests, [480]);
+  t.mock.timers.tick(1299);
+  await setImmediate();
+  assert.equal(events.length, 0);
+  t.mock.timers.tick(1);
+  assert.ok((await pending).includes(cdn + '1.ts'));
+  assert.equal(events.at(-1)?.source, 'archive');
+  assert.equal(state.archiveRequests, 1);
+});
+
+test('a slow live fallback still wins over a ready recording and cancels further work', async (t) => {
+  const { fetch, state, events, poll } = pictureByPictureFixture([480]);
+  mockPlaybackDeadlines(t);
+  state.hdAnonDirty = true;
+  const live = gate();
+  state.beforePbp = () => live.wait;
+  let archiveSignal: AbortSignal | null | undefined;
+  state.beforeArchive = async (signal) => {
+    archiveSignal = signal;
+  };
+  await fetch(master);
+  const pending = poll();
+  await setImmediate();
+  t.mock.timers.tick(1800);
+  await setImmediate();
+  assert.equal(state.archiveRequests, 1);
+  assert.equal(archiveSignal?.aborted, false);
+  assert.equal(events.length, 0);
+  live.open();
+  assert.equal(await pending, windowAt(11));
+  assert.equal(archiveSignal.aborted, true);
+  assert.equal(events.at(-1)?.source, 'backup');
+});
 
 for (const height of [1080, 720] as const) {
   test(`keeps the ${height}p picture-by-picture rendition when the master also offers 480p`, async (t) => {
@@ -960,6 +1078,155 @@ test('non-stitched active ad markers over live video strip cleanly and emit HD b
     events.map((event) => event.state),
     ['blocking', 'idle'],
   );
+});
+
+const finishedPreroll =
+  '#EXT-X-DATERANGE:ID="stitched-ad-old",START-DATE="2026-01-01T00:00:00Z",DURATION=30,X-TV-TWITCH-AD-ROLL-TYPE="PREROLL"';
+const liveSource =
+  '#EXT-X-DATERANGE:ID="return",CLASS="twitch-stream-source",START-DATE="2026-01-01T00:00:30Z",X-TV-TWITCH-STREAM-SOURCE="live"';
+
+test('a finished stitched break cannot displace live footage or keep the badge active', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 20_000 });
+  const { fetch, state, poll, events, backupRequests } = fixture();
+  await fetch(master);
+  const timed = (n: number, title: string) =>
+    windowAt(n, title).replace(
+      '#EXTINF:',
+      `#EXT-X-PROGRAM-DATE-TIME:2026-01-01T00:00:${n}Z\n#EXTINF:`,
+    );
+  const marked = (body: string) => body.replace('#EXTM3U', '#EXTM3U\n' + finishedPreroll);
+
+  const live = timed(30, 'live');
+  state.native = marked(live);
+  assert.equal(await poll(), live);
+  assert.equal(events.length, 0);
+  assert.equal(isCleanBackup(state.native), true);
+
+  const prefetch = '\n#EXT-X-TWITCH-PREFETCH:https://test.ttvnw.net/next.ts';
+  state.native = live + '\n' + finishedPreroll + prefetch;
+  assert.equal(await poll(), live + prefetch);
+  assert.equal(resolveMedia(state.native, media), live + prefetch);
+  const pending = live + '\n#EXT-X-DATERANGE:ID="stitched-ad-next"' + prefetch;
+  assert.equal(
+    blankAdSegments(pending, media, () => assert.fail()),
+    live,
+  );
+
+  state.native = marked(timed(32, 'Amazon|new-ad'));
+  state.backupBody = () => windowAt(32);
+  assert.equal(await poll(), windowAt(32));
+  assert.equal(events.at(-1)?.source, 'backup');
+  assert.equal(events.at(-1)?.adType, 'midroll');
+  backupRequests.length = 0;
+  for (const n of [34, 36, 38]) {
+    t.mock.timers.tick(2_000);
+    const program = timed(n, 'program').replace('#EXTINF:', liveSource + '\n#EXTINF:');
+    state.native = marked(program);
+    assert.equal(await poll(), program);
+  }
+  assert.deepEqual(backupRequests, []);
+  assert.deepEqual(
+    events.map((event) => event.state),
+    ['blocking', 'idle'],
+  );
+});
+
+test('a live source at the end of a stitched ad protects the first returning segment', async () => {
+  const { fetch, state, poll, events } = fixture();
+  await fetch(master);
+  state.backupBody = () => ad(29);
+  const next = 'https://test.ttvnw.net/30.ts';
+  const body = [
+    '#EXTM3U',
+    '#EXT-X-MEDIA-SEQUENCE:28',
+    finishedPreroll,
+    '#EXT-X-PROGRAM-DATE-TIME:2026-01-01T00:00:28Z',
+    '#EXTINF:2,Amazon|ad',
+    'https://test.ttvnw.net/28.ts',
+    '#EXT-X-DISCONTINUITY',
+    liveSource,
+    '#EXT-X-PROGRAM-DATE-TIME:2026-01-01T00:00:30Z',
+    '#EXTINF:2,program',
+    next,
+  ].join('\n');
+  state.native = body;
+  assert.deepEqual(detectAds(body).adSegments, [0]);
+  const cleaned = await poll();
+  assert.match(cleaned, /^#EXT-X-MEDIA-SEQUENCE:29$/m);
+  assert.ok(cleaned.includes(next));
+  assert.equal(await (await fetch(next)).text(), 'native');
+  assert.equal(events.length, 0);
+  assert.deepEqual(detectAds(body.replace('program', 'Amazon|new')).adSegments, [0, 1]);
+  assert.deepEqual(detectAds(body.replace(liveSource, '')).adSegments, [0, 1]);
+});
+
+test('an upcoming midroll does not blank the live segments between two breaks', () => {
+  const returned = [
+    '#EXTM3U',
+    finishedPreroll,
+    liveSource,
+    '#EXT-X-PROGRAM-DATE-TIME:2026-01-01T00:00:30Z',
+    '#EXTINF:2,program',
+    '30.ts',
+    '#EXTINF:2,program',
+    '32.ts',
+  ].join('\n');
+  const midroll =
+    '#EXT-X-DATERANGE:ID="stitched-ad-new",START-DATE="2026-01-01T00:00:34Z",X-TV-TWITCH-AD-ROLL-TYPE="MIDROLL"';
+  for (const duration of [',DURATION=15', ',PLANNED-DURATION=15', '']) {
+    const body = [
+      returned,
+      midroll + duration,
+      '#EXT-X-PROGRAM-DATE-TIME:2026-01-01T00:00:33.999Z',
+      '#EXTINF:2,program',
+      '34.ts',
+    ].join('\n');
+    const detection = detectAds(body);
+    assert.equal(detection.rollType, 'midroll');
+    assert.deepEqual(detection.adSegments, [2]);
+    assert.deepEqual(detectAds(body.replace(finishedPreroll, '')).adSegments, [2]);
+    assert.deepEqual(detectAds(body.replace(liveSource, '')).adSegments, [0, 1, 2]);
+    const blanks: string[] = [];
+    blankAdSegments(body, media, (uri) => blanks.push(uri));
+    assert.deepEqual(blanks, [cdn + '34.ts']);
+  }
+});
+
+test('stitched markers remain effective during a pod and when segment timing is unknown', () => {
+  const marker = finishedPreroll;
+  const program = '#EXTINF:2,program\nhttps://test.ttvnw.net/1.ts';
+  const live = program.replace('program', 'live');
+  const at = (sec: number) => `#EXT-X-PROGRAM-DATE-TIME:2026-01-01T00:00:${sec}Z`;
+  const detect = (...lines: string[]) => detectAds(['#EXTM3U', ...lines].join('\n'));
+  const pod = marker + ',X-TV-TWITCH-AD-POD-FILLED-DURATION="90",X-TV-TWITCH-AD-POD-POSITION="0"';
+  assert.equal(detect(pod, at(40), program).remainingSec, 48);
+  assert.equal(detect(pod, at(40), program).kind, 'ssai');
+  assert.equal(detect(pod, at(40), live).stitched, true);
+  assert.equal(detect(pod.replace('POSITION="0"', 'POSITION=0'), at(40), live).remainingSec, 48);
+  for (const position of [
+    '',
+    ',X-TV-TWITCH-AD-POD-POSITION=1',
+    ',X-TV-TWITCH-AD-POD-POSITION="1"',
+  ]) {
+    const later = detect(pod.replace(',X-TV-TWITCH-AD-POD-POSITION="0"', position), at(40), live);
+    assert.equal(later.stitched, false);
+    assert.equal(later.remainingSec, undefined);
+  }
+  assert.equal(detect(marker, at(30), live, pod.replace('PREROLL', 'MIDROLL')).rollType, 'midroll');
+  assert.equal(detect(marker).stitched, true);
+  assert.equal(detect(marker, live, at(30), live).stitched, true);
+  assert.equal(
+    detect(marker.replace('DURATION=30', 'PLANNED-DURATION=30'), at(30), live).stitched,
+    true,
+  );
+  assert.equal(detect(marker + ',END-DATE="2026-01-01T00:00:45Z"', at(30), live).stitched, true);
+  assert.equal(detect(marker, program).kind, 'ssai');
+  assert.equal(detect(marker, at(30), program).kind, 'ssai');
+  assert.equal(detect(marker, liveSource.replace('30Z', '29Z'), at(30), program).kind, 'ssai');
+  assert.equal(detect(marker, liveSource.replace('"live"', '"ad"'), at(30), live).kind, 'ssai');
+  assert.equal(detect(marker, at(28), program, at(30), program).stitched, true);
+  assert.equal(detect(marker, at(30), program, '#EXT-X-CUE-OUT:15').activeMarker, true);
+  assert.equal(detect(marker, at(30), program.replace('1.ts', 'adsquared/1.ts')).kind, 'ssai');
 });
 
 test('reports the time left in an ad break from Twitch pod metadata', async () => {
@@ -1212,6 +1479,56 @@ test('blankAdSegments trims stale leading prerolls, strips EXT-X-START, and serv
     ['https://cdn.cloudfront.hls.ttvnw.net/v1/segment/frag_token', 'mp4'],
     ['https://cdn.cloudfront.hls.ttvnw.net/v1/segment/init_token', 'mp4'],
   ]);
+});
+
+test('a failed HD probe frees its slot while the other three requests are still pending', async (t) => {
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const release = gate();
+  const started: string[] = [];
+  const pending: AbortSignal[] = [];
+  const pool = createBackupPool({
+    channel: 'demo',
+    getHeaders: () => ({}),
+    candidates: ['slow1', 'slow2', 'slow3', 'failed', 'winner', 'unused'].map((id) => ({
+      ...hd,
+      id,
+      platform: id,
+    })),
+    request: async (input, init) => {
+      const url = new URL(String(input));
+      if (url.hostname === 'gql.twitch.tv') {
+        const { variables } = JSON.parse(String(init?.body));
+        const id = variables.platform;
+        started.push(id);
+        if (id === 'failed') {
+          await release.wait;
+          throw new Error('Unavailable');
+        }
+        if (id.startsWith('slow')) {
+          const signal = init!.signal!;
+          pending.push(signal);
+          await once(signal, 'abort');
+          signal.throwIfAborted();
+        }
+        return tokenResponse(variables);
+      }
+      if (url.hostname === 'usher.ttvnw.net') return new Response(playlist('fast'));
+      return new Response(windowAt(10));
+    },
+  });
+  const search = pool.fetchCleanBackup(target, controller.signal, { tier: 'hd' });
+  assert.deepEqual(started, ['slow1', 'slow2', 'slow3', 'failed']);
+  release.open();
+  await setImmediate();
+  assert.deepEqual(started, ['slow1', 'slow2', 'slow3', 'failed', 'winner']);
+  const winner = await search;
+  assert.equal(winner?.candidateId, 'winner');
+  assert.equal(winner?.variant.height, 1080);
+  assert.equal(
+    pending.every((signal) => signal.aborted),
+    true,
+  );
 });
 
 test('a full-target HD winner aborts the other probe while its token is pending', async (t) => {

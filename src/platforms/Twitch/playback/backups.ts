@@ -46,7 +46,7 @@ const MASTER_TTL_MS = 4 * 60 * 1000;
 const ARCHIVE_TTL_MS = 15 * 60 * 1000;
 const ARCHIVE_MISS_TTL_MS = 2 * 60 * 1000;
 const COOLDOWN_MS = 10_000;
-const PROBE_WAVE_SIZE = 4;
+const MAX_CONCURRENT_PROBES = 4;
 const HD_MIN_HEIGHT = 720;
 const BETTER_HD_GRACE_MS = 160;
 
@@ -54,6 +54,7 @@ type BackupTier = 'all' | 'hd' | 'fallback';
 
 interface BackupFetchOptions {
   tier?: BackupTier;
+  deadline?: AbortSignal;
   forceFresh?: boolean;
   pendingUrl?: string | undefined;
   canSwitch?: (body: string) => boolean;
@@ -120,60 +121,51 @@ function pickBestResult(results: BackupResult[], target: Variant) {
   })[0];
 }
 
-// Give slower HD probes a brief chance to beat a smaller rendition.
-async function raceCandidateWave(
-  batch: readonly BackupCandidate[],
+async function raceCandidates(
+  candidates: readonly BackupCandidate[],
   target: Variant,
   signal: AbortSignal | null | undefined,
-  run: (candidate: BackupCandidate, waveSignal: AbortSignal) => Promise<BackupResult | undefined>,
+  deadline: AbortSignal | undefined,
+  run: (candidate: BackupCandidate, signal: AbortSignal) => Promise<BackupResult | undefined>,
 ): Promise<BackupResult | undefined> {
-  if (batch.length === 0 || signal?.aborted) return undefined;
+  if (candidates.length === 0 || signal?.aborted || deadline?.aborted) return undefined;
 
-  const waveController = new AbortController();
-  const waveSignal = signal
-    ? AbortSignal.any([signal, waveController.signal])
-    : waveController.signal;
+  const controller = new AbortController();
+  const probeSignal = controller.signal;
 
   return new Promise<BackupResult | undefined>((resolve) => {
     const results: BackupResult[] = [];
-    let settled = false;
-    let remaining = batch.length;
+    let next = 0;
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
 
     const finish = (winner: BackupResult | undefined) => {
-      if (settled) return;
-      settled = true;
-      signal?.removeEventListener('abort', onAbort);
+      if (controller.signal.aborted) return;
       if (graceTimer !== undefined) clearTimeout(graceTimer);
-      waveController.abort();
+      controller.abort();
       resolve(winner);
     };
 
-    const onAbort = () => finish(undefined);
     const complete = () => finish(pickBestResult(results, target));
-    signal?.addEventListener('abort', onAbort, { once: true });
+    // A deadline ends the grace period. A cancelled poll must discard every result.
+    deadline?.addEventListener('abort', complete, { signal: probeSignal });
+    signal?.addEventListener('abort', () => finish(undefined), { signal: probeSignal });
 
-    for (const candidate of batch) {
-      void run(candidate, waveSignal)
-        .catch(() => undefined)
-        .then((res) => {
-          if (settled) return;
-          remaining--;
-
-          if (res) {
-            results.push(res);
-            const meetsTarget =
-              isHdQuality(res.variant, target) &&
-              (!target.height || res.variant.height >= target.height);
-            if (meetsTarget) return complete();
-            if (graceTimer === undefined && remaining > 0) {
-              graceTimer = setTimeout(complete, BETTER_HD_GRACE_MS);
-            }
-          }
-
-          if (remaining === 0) complete();
-        });
+    // Replace failed probes immediately. Once a stream is usable, only the probes
+    // already in flight get a brief chance to match the requested rendition.
+    async function probe() {
+      while (!probeSignal.aborted && !results.length && next < candidates.length) {
+        const result = await run(candidates[next++]!, probeSignal).catch(() => undefined);
+        if (probeSignal.aborted || !result) continue;
+        results.push(result);
+        if (isHdQuality(result.variant, target) && result.variant.height >= target.height) {
+          return complete();
+        }
+        graceTimer ??= setTimeout(complete, BETTER_HD_GRACE_MS);
+      }
     }
+
+    const count = Math.min(MAX_CONCURRENT_PROBES, candidates.length);
+    void Promise.all(Array.from({ length: count }, probe)).then(complete);
   });
 }
 
@@ -271,6 +263,7 @@ export function createBackupPool({
       try {
         const clean = resolveMedia(body, match.url);
         if (clean && (!options.canSwitch || options.canSwitch(clean))) {
+          cooldowns.delete(candidate.id);
           return { candidateId: candidate.id, variant: match, body: clean };
         }
       } catch {
@@ -307,8 +300,9 @@ export function createBackupPool({
       const gqlOpts = { transport: gqlTransport, signal };
 
       const vodId = await fetchLiveArchiveId(request, channel, headers, gqlOpts);
+      if (signal?.aborted) return;
       if (vodId === null) archiveCache = { missUntil: Date.now() + ARCHIVE_MISS_TTL_MS };
-      if (!vodId || signal?.aborted) return;
+      if (!vodId) return;
 
       const access = await fetchVodAccessToken(request, vodId, headers, gqlOpts);
       if (!access || signal?.aborted) return;
@@ -339,10 +333,8 @@ export function createBackupPool({
       if (tier === 'fallback' && candidate.hd) return false;
       if (candidate.anonymous && !session) return false;
 
-      if (!ignoreCooldown) {
-        const until = cooldowns.get(candidate.id);
-        if (until && until > now) return false;
-      }
+      const until = cooldowns.get(candidate.id);
+      if (until && until > now) return ignoreCooldown;
 
       cooldowns.delete(candidate.id);
       return true;
@@ -350,7 +342,7 @@ export function createBackupPool({
 
     const pinnedIndex = eligible.findIndex((candidate) => candidate.id === pinned);
     if (pinnedIndex > 0) eligible.unshift(...eligible.splice(pinnedIndex, 1));
-    // Keep both session types in the warm set and the first HD wave.
+    // Keep both session types in the warm set and the first HD probes.
     if (session && tier === 'hd') {
       const opposite = eligible.findIndex((item) => !!item.anonymous !== !!eligible[0]?.anonymous);
       if (opposite > 2) eligible.splice(2, 0, ...eligible.splice(opposite, 1));
@@ -401,27 +393,22 @@ export function createBackupPool({
       signal?: AbortSignal | null,
       options: BackupFetchOptions = {},
     ) {
-      const tier = options.tier ?? 'all';
-      const list = orderedCandidates(tier, options.forceFresh);
-      if (!list.length) return;
-
-      for (let offset = 0; offset < list.length; offset += PROBE_WAVE_SIZE) {
-        if (signal?.aborted) return;
-
-        const batch = list.slice(offset, offset + PROBE_WAVE_SIZE);
-        const winner = await raceCandidateWave(batch, target, signal, (candidate, waveSignal) =>
-          tryCandidate(candidate, target, waveSignal, options),
-        );
-        if (winner) {
-          if (
-            isHdQuality(winner.variant, target) &&
-            batch.some((item) => item.hd && item.id === winner.candidateId)
-          ) {
-            pinned = winner.candidateId;
-          }
-          return winner;
-        }
+      const list = orderedCandidates(options.tier, options.forceFresh);
+      const winner = await raceCandidates(
+        list,
+        target,
+        signal,
+        options.deadline,
+        (candidate, probeSignal) => tryCandidate(candidate, target, probeSignal, options),
+      );
+      if (
+        winner &&
+        isHdQuality(winner.variant, target) &&
+        list.some((item) => item.hd && item.id === winner.candidateId)
+      ) {
+        pinned = winner.candidateId;
       }
+      return winner;
     },
 
     async fetchArchivePlaylist(target: Variant, signal?: AbortSignal | null) {

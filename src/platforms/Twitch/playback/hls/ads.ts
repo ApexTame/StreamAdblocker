@@ -64,7 +64,8 @@ function numericAttr(line: string, name: string): number {
   while (idx > 0) {
     const prev = line[idx - 1];
     if (prev === ':' || prev === ',') {
-      return parseFloat(line.slice(idx + token.length));
+      const start = idx + token.length;
+      return parseFloat(line.slice(line[start] === '"' ? start + 1 : start));
     }
     idx = line.indexOf(token, idx + token.length);
   }
@@ -80,14 +81,15 @@ function isAdUri(uri: string): boolean {
 }
 
 // The first ad prefetch can have an opaque URL before Twitch lists a full segment.
-export function createAdTagFilter() {
+export function createAdTagFilter(stitched = false) {
   let pendingTransition = false;
   return (line: string): boolean => {
     if (line.startsWith('#EXTINF:') || line.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE:')) {
       pendingTransition = false;
       return false;
     }
-    if (line === '#EXT-X-DISCONTINUITY' || isStitchedMarker(line)) pendingTransition = true;
+    if (line === '#EXT-X-DISCONTINUITY' || (stitched && isStitchedMarker(line)))
+      pendingTransition = true;
     if (!isHintLine(line)) return isAdDaterange(line);
     if (pendingTransition) return true;
     const uri = line.startsWith('#EXT-X-TWITCH-PREFETCH:')
@@ -121,10 +123,6 @@ function isStitchedMarker(line: string): boolean {
   const cls = quotedAttr(line, 'CLASS');
   const id = quotedAttr(line, 'ID');
   return cls.startsWith('twitch-stitched') || id.startsWith('stitched-ad');
-}
-
-function isActiveAdMarker(line: string): boolean {
-  return isAdDaterange(line) && !line.startsWith('#EXT-X-CUE-IN');
 }
 
 function isAdDaterange(line: string): boolean {
@@ -173,7 +171,7 @@ function parseSegments(lines: string[]): ParsedSegment[] {
     if (line.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
       if (pendingStart < 0) pendingStart = i;
       const parsed = Date.parse(line.slice('#EXT-X-PROGRAM-DATE-TIME:'.length));
-      if (!Number.isNaN(parsed)) pendingTime = parsed;
+      pendingTime = Number.isNaN(parsed) ? undefined : parsed;
       continue;
     }
 
@@ -212,38 +210,97 @@ function parseSegments(lines: string[]): ParsedSegment[] {
   return segments;
 }
 
-function collectStitchedMetadata(lines: string[]) {
-  const ranges: Array<{ start: number; end: number }> = [];
+function collectAdMetadata(lines: string[], segments: ParsedSegment[]) {
+  const ranges: Array<{ start: number; end: number; breakEnd: number }> = [];
   const sources: Array<{ start: number; value: string }> = [];
+  const first = segments.reduce(
+    (time, seg) => Math.min(time, seg.time ?? -Infinity),
+    segments[0]?.time ?? -Infinity,
+  );
+  const last = segments.at(-1);
+  const edge = last?.time === undefined ? undefined : last.time + last.duration * 1000;
+  let countdownEnd = -Infinity;
+  let stitched = false;
+  let activeMarker = false;
+  let rollType: AdDetection['rollType'];
 
   for (const line of lines) {
-    if (!line.startsWith('#EXT-X-DATERANGE:')) continue;
+    if (!line.startsWith('#EXT-X-DATERANGE:')) {
+      if (isAdDaterange(line) && !line.startsWith('#EXT-X-CUE-IN')) activeMarker = true;
+      continue;
+    }
 
     const start = Date.parse(quotedAttr(line, 'START-DATE'));
-    if (Number.isNaN(start)) continue;
-
-    const duration = numericAttr(line, 'DURATION');
-    if (isStitchedMarker(line) && duration > 0) {
-      ranges.push({ start, end: start + duration * 1000 });
-    }
-
-    if (quotedAttr(line, 'CLASS') === 'twitch-stream-source') {
+    const cls = quotedAttr(line, 'CLASS');
+    if (cls === 'twitch-stream-source' && Number.isFinite(start)) {
       sources.push({ start, value: quotedAttr(line, 'X-TV-TWITCH-STREAM-SOURCE') });
     }
+    if (!isAdDaterange(line)) continue;
+
+    const planned = numericAttr(line, 'PLANNED-DURATION');
+    if (isStitchedMarker(line)) {
+      // Twitch repeats the whole pod length on each ad. Only the first anchors its end.
+      const pod =
+        numericAttr(line, 'X-TV-TWITCH-AD-POD-POSITION') === 0
+          ? numericAttr(line, 'X-TV-TWITCH-AD-POD-FILLED-DURATION')
+          : 0;
+      if (pod > 0 && Number.isFinite(start))
+        countdownEnd = Math.max(countdownEnd, start + pod * 1000);
+
+      // A completed marker can linger after the break. A plan alone cannot prove it ended.
+      const duration = numericAttr(line, 'DURATION');
+      const breakEnd =
+        Number.isFinite(start) && duration > 0
+          ? Math.max(
+              start + Math.max(duration, planned || 0, pod || 0) * 1000,
+              Date.parse(quotedAttr(line, 'END-DATE')) || -Infinity,
+            )
+          : Infinity;
+      ranges.push({ start, end: start + duration * 1000, breakEnd });
+      if (breakEnd <= first) continue;
+      stitched = true;
+    } else if (cls === 'twitch-maf-ad' && planned > 0 && Number.isFinite(start)) {
+      countdownEnd = Math.max(countdownEnd, start + planned * 1000);
+    }
+    activeMarker = true;
+    const roll = quotedAttr(line, 'X-TV-TWITCH-AD-ROLL-TYPE').toUpperCase();
+    if (roll === 'PREROLL') rollType ??= 'preroll';
+    if (roll === 'MIDROLL') rollType ??= 'midroll';
   }
 
   sources.sort((a, b) => a.start - b.start);
-  return { ranges, sources };
+  const remainingSec =
+    edge !== undefined && countdownEnd > edge ? (countdownEnd - edge) / 1000 : undefined;
+  return { ranges, sources, stitched, activeMarker, rollType, remainingSec };
 }
 
-function detectRollType(lines: string[]): 'preroll' | 'midroll' | undefined {
-  for (const line of lines) {
-    if (!line.startsWith('#EXT-X-DATERANGE:') || !isAdDaterange(line)) continue;
-    const roll = quotedAttr(line, 'X-TV-TWITCH-AD-ROLL-TYPE').toUpperCase();
-    if (roll === 'PREROLL') return 'preroll';
-    if (roll === 'MIDROLL') return 'midroll';
+function isStitchedAd(
+  seg: ParsedSegment,
+  { ranges, sources }: ReturnType<typeof collectAdMetadata>,
+) {
+  if (!ranges.length) return false;
+  const unfamiliar = !!seg.title && seg.title.toLowerCase() !== 'live';
+  const time = seg.time;
+  if (time === undefined) return unfamiliar;
+
+  let source: (typeof sources)[number] | undefined;
+  for (const item of sources) {
+    if (item.start > time) break;
+    source = item;
   }
-  return undefined;
+  if (source?.value && source.value !== 'live') return true;
+
+  const end = time + seg.duration * 1000;
+  const half = seg.duration * 500;
+  let breakEnd = -Infinity;
+  for (const range of ranges) {
+    if (Math.min(end, range.end) - Math.max(time, range.start) > half) return true;
+    // A new marker can start slightly after its first segment and still lack a duration.
+    if (range.start > time + half) continue;
+    breakEnd = Math.max(breakEnd, range.breakEnd);
+  }
+  const returnedLive = source?.value === 'live' && source.start >= breakEnd;
+  return unfamiliar && !returnedLive;
 }
 
 function collectPlannedAds(lines: string[]): PlannedAdMarker[] {
@@ -268,32 +325,6 @@ function collectPlannedAds(lines: string[]): PlannedAdMarker[] {
   return markers;
 }
 
-// Every ad in a Twitch pod repeats the whole pod's length, and the pod's first marker stays
-// listed until the break ends. Measured against the newest segment instead of the viewer's
-// clock, which can be wrong.
-function remainingAdSeconds(lines: string[], segments: ParsedSegment[]): number | undefined {
-  const last = segments.at(-1);
-  if (last?.time === undefined) return;
-  const edge = last.time + last.duration * 1000;
-
-  let end = edge;
-  for (const line of lines) {
-    if (!line.startsWith('#EXT-X-DATERANGE:')) continue;
-    let length: number;
-    if (isStitchedMarker(line)) {
-      if (Number(quotedAttr(line, 'X-TV-TWITCH-AD-POD-POSITION')) !== 0) continue;
-      length = parseFloat(quotedAttr(line, 'X-TV-TWITCH-AD-POD-FILLED-DURATION'));
-    } else if (quotedAttr(line, 'CLASS') === 'twitch-maf-ad') {
-      length = numericAttr(line, 'PLANNED-DURATION');
-    } else {
-      continue;
-    }
-    const podEnd = Date.parse(quotedAttr(line, 'START-DATE')) + length * 1000;
-    if (podEnd > end) end = podEnd;
-  }
-  return end > edge ? (end - edge) / 1000 : undefined;
-}
-
 export function detectAds(body: string): AdDetection {
   if (!ANY_AD_HINT_RE.test(body)) {
     return {
@@ -309,11 +340,8 @@ export function detectAds(body: string): AdDetection {
   }
 
   const trimmed = body.split(/\r?\n/).map((line) => line.trim());
-  const stitched = trimmed.some(isStitchedMarker);
   const segments = parseSegments(trimmed);
-  const { ranges, sources } = stitched
-    ? collectStitchedMetadata(trimmed)
-    : { ranges: [], sources: [] };
+  const metadata = collectAdMetadata(trimmed, segments);
 
   const adSegments: number[] = [];
   const adMedia: AdSegmentMedia[] = [];
@@ -321,31 +349,7 @@ export function detectAds(body: string): AdDetection {
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i]!;
     const uri = trimmed[seg.uriLine]!;
-    let isAd = TITLE_AD_PATTERN.test(seg.title) || isAdUri(uri);
-
-    if (!isAd && stitched) {
-      if (seg.title && seg.title.toLowerCase() !== 'live') {
-        isAd = true;
-      } else if (seg.time !== undefined) {
-        const end = seg.time + seg.duration * 1000;
-        const overlapsRange = ranges.some(
-          (range) =>
-            Math.min(end, range.end) - Math.max(seg.time!, range.start) > seg.duration * 500,
-        );
-
-        if (overlapsRange) {
-          isAd = true;
-        } else {
-          let activeSource: string | undefined;
-          for (const source of sources) {
-            if (source.start <= seg.time) activeSource = source.value;
-          }
-          if (activeSource && activeSource !== 'live') isAd = true;
-        }
-      }
-    }
-
-    if (isAd) {
+    if (TITLE_AD_PATTERN.test(seg.title) || isAdUri(uri) || isStitchedAd(seg, metadata)) {
       adSegments.push(i);
       if (
         Number.isFinite(seg.duration) &&
@@ -361,9 +365,6 @@ export function detectAds(body: string): AdDetection {
     }
   }
 
-  const activeMarker = trimmed.some(isActiveAdMarker);
-  const remainingSec = remainingAdSeconds(trimmed, segments);
-  const rollType = detectRollType(trimmed);
   const liveSegments = segments.length - adSegments.length;
   const trailingLiveOnly =
     adSegments.length > 0 &&
@@ -378,10 +379,10 @@ export function detectAds(body: string): AdDetection {
       plannedAds: adSegments.length ? [] : collectPlannedAds(trimmed),
       liveSegments,
       trailingLiveOnly,
-      stitched,
-      activeMarker,
-      remainingSec,
-      rollType,
+      stitched: metadata.stitched,
+      activeMarker: metadata.activeMarker,
+      remainingSec: metadata.remainingSec,
+      rollType: metadata.rollType,
     };
   }
   return {
@@ -401,8 +402,8 @@ export function isCleanBackup(body: string): boolean {
   return result.kind !== 'ssai' && !result.stitched;
 }
 
-export function stripAdMarkers(body: string): string {
-  const isAdTag = createAdTagFilter();
+export function stripAdMarkers(body: string, stitched: boolean): string {
+  const isAdTag = createAdTagFilter(stitched);
   return body
     .split(/\r?\n/)
     .filter((raw) => !isAdTag(raw.trim()))
@@ -433,7 +434,7 @@ export function blankAdSegments(
   detection = detectAds(body),
 ): string {
   if (detection.kind === 'none') return body;
-  if (detection.kind === 'marked_live') return stripAdMarkers(body);
+  if (detection.kind === 'marked_live') return stripAdMarkers(body, detection.stitched);
 
   const lines = body.split(/\r?\n/);
   const trimmed = lines.map((line) => line.trim());
@@ -458,7 +459,7 @@ export function blankAdSegments(
     }
 
     const output: string[] = [];
-    const isAdTag = createAdTagFilter();
+    const isAdTag = createAdTagFilter(detection.stitched);
     let liveMapWritten = false;
 
     for (let i = 0; i < lines.length; i++) {
