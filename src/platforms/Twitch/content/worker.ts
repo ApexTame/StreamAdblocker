@@ -39,6 +39,7 @@ if (!workerScope[workerGuard]) {
   let bypass = true;
   let vod = false;
   let hasSession = false;
+  let currentChannel: string | undefined;
   let policies = new Map<string, boolean>();
 
   function askPage(
@@ -82,6 +83,7 @@ if (!workerScope[workerGuard]) {
         setBounded(cache, channel, allowed, 128);
     },
     isWhitelisted: (channel) => policies.get(channel) !== false,
+    isCurrentChannel: (channel) => channel === currentChannel,
     getPathname: () => (vod ? '/videos/0' : ''),
     hasSession: () => hasSession,
     gqlTransport: (body, anonymous, signal) => askPage({ body, anonymous }, 2800, signal),
@@ -120,6 +122,7 @@ if (!workerScope[workerGuard]) {
     bypass = data.bypass;
     vod = data.vod;
     hasSession = data.hasSession;
+    currentChannel = channel;
     // The player can request its first playlist while the page is too busy to answer a policy query.
     if (channel) setBounded(policies, channel, bypass, 128);
     clearTimeout(startupTimer);

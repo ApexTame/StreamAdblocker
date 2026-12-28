@@ -1,3 +1,7 @@
+# December 28, 2026
+
+- Improved: Stream previews on the Twitch homepage use about 80% less data.
+
 # December 27, 2026
 
 - Added: Time saved tracking calculated strictly from known ad durations across Twitch, Kick, and YouTube, shown in the popup header, per-platform stats, and current-tab summary.

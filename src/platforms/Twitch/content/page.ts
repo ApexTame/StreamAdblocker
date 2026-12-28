@@ -236,6 +236,7 @@ function installTwitchPage(): void {
     isWhitelisted: playbackBypassed,
     isPaused: () => paused,
     getChannel: () => channelFromUrl(location.href),
+    isCurrentChannel: (channel) => channel === channelFromUrl(location.href),
     getGqlHeaders: () => capturedHeaders,
     getPathname: () => location.pathname,
     onActivity: reportActivity,

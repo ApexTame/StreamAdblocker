@@ -234,6 +234,12 @@ test(
       posted.mock.calls.some(({ arguments: [message] }) => message.channel),
       false,
     );
+    const backupLookups = () =>
+      posted.mock.calls.filter(({ arguments: [message] }) => message.body?.includes('preview'))
+        .length;
+    posted.mock.resetCalls();
+    await fetch(previewMaster);
+    assert.equal(backupLookups(), 0, 'a preview prepared backups');
     // Without the Navigation API, the page's next query reveals the new channel.
     location.href = 'https://www.twitch.tv/preview';
     const synced = once(port, 'message');
@@ -242,6 +248,8 @@ test(
       body: tokenBody.replace('demo', 'preview'),
     });
     const [opened] = await synced;
+    await fetch(previewMaster);
+    assert.ok(backupLookups() > 0, 'the opened channel prepared no backups');
     location.href = 'https://www.twitch.tv/demo';
     page.dispatchEvent(new Event('popstate'));
     const [returned] = await once(port, 'message');

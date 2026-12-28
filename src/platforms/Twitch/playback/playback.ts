@@ -42,6 +42,8 @@ export interface PlaybackOptions {
   prepareChannel?: (channel: string) => Promise<void>;
   isPaused?: () => boolean;
   getChannel?: () => string | undefined;
+  /** Whether the page is about this channel, instead of only previewing it. */
+  isCurrentChannel?: (channel: string) => boolean;
   getGqlHeaders?: () => GqlHeaders;
   hasSession?: () => boolean;
   gqlTransport?: GqlTransport;
@@ -60,6 +62,7 @@ export function filterPlaylists(
     prepareChannel,
     isPaused = () => false,
     getChannel,
+    isCurrentChannel = () => true,
     getGqlHeaders = () => ({}),
     hasSession,
     gqlTransport,
@@ -175,7 +178,8 @@ export function filterPlaylists(
         if (!generation.aborted || !tracks.has(key))
           remember(key, { channel: stream.id, target: variant, masterUrl });
       }
-      if (canPrepare) getPool(stream.id, masterUrl).prewarm();
+      // A preview still finds backups on demand if an ad plays.
+      if (canPrepare && isCurrentChannel(stream.id)) getPool(stream.id, masterUrl).prewarm();
       return response;
     }
 
