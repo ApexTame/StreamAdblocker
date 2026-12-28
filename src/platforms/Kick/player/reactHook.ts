@@ -22,12 +22,9 @@ interface Match<Data> {
   data: Data;
 }
 
-type FiberFilter = 'all' | 'class';
-
 interface WatchOptions<Props extends object, Data> {
   document: Document;
-  filter?: FiberFilter;
-  prop?: string;
+  /** Sees function and class components and `<video>` elements only. */
   identify: (fiber: ReactFiber<Props>) => Match<Data> | null;
   hook: (fiber: ReactFiber<Props>, data: Data) => () => void;
 }
@@ -123,8 +120,11 @@ function createDocumentWatcher(doc: Document) {
       const stack: ReactFiber[] = [root];
       while (stack.length) {
         const fiber = stack.pop()!;
-        for (const sub of active) {
-          if (subscribers.has(sub)) sub.visit(fiber);
+        // More than half of a page is other elements and wrappers, which no watcher looks for.
+        if (typeof fiber.type === 'function' || fiber.type === 'video') {
+          for (const sub of active) {
+            if (subscribers.has(sub)) sub.visit(fiber);
+          }
         }
         for (let child = fiber.child; child; child = child.sibling) stack.push(child);
       }
@@ -183,8 +183,6 @@ function createDocumentWatcher(doc: Document) {
 
 export function watchReactComponents<Props extends object, Data>({
   document: doc,
-  filter = 'all',
-  prop,
   identify,
   hook,
 }: WatchOptions<Props, Data>): () => void {
@@ -207,17 +205,6 @@ export function watchReactComponents<Props extends object, Data>({
 
   const unsubscribe = watcher.subscribe({
     visit(fiber) {
-      const typeOf = typeof fiber.type;
-      const props = fiber.memoizedProps;
-      const matchesFilter =
-        (filter === 'all' ||
-          (filter === 'class' &&
-            typeOf === 'function' &&
-            fiber.stateNode !== null &&
-            typeof fiber.stateNode === 'object')) &&
-        (prop === undefined || (props !== null && props[prop] !== undefined));
-      if (!matchesFilter) return;
-
       try {
         const match = identify(fiber as ReactFiber<Props>);
         if (!match) return;

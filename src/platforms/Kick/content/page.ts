@@ -270,7 +270,6 @@ function syncWorkers(): void {
 function watchPlayers(): () => void {
   return watchReactComponents<Record<string, unknown>, null>({
     document: window.document,
-    prop: 'id',
     identify: (fiber) =>
       fiber.type === 'video' && fiber.memoizedProps?.id === 'video-player'
         ? { key: `${location.pathname}${location.search}`, data: null }

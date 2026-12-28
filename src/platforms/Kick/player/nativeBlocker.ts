@@ -177,7 +177,6 @@ export function startKickNativeBlocker(
     Extract<NativeAdPlacement, { kind: 'live' | 'vod' | 'endStream' }>
   >({
     document: page.document,
-    prop: 'config',
     identify: (fiber) => {
       if (typeof fiber.type !== 'function' || !fiber.memoizedProps) return null;
       const props = fiber.memoizedProps;
@@ -231,7 +230,6 @@ export function startKickNativeBlocker(
     Extract<NativeAdPlacement, { kind: 'banners' }>
   >({
     document: page.document,
-    filter: 'class',
     identify: (fiber) => {
       if (!fiber.memoizedProps) return null;
       const instance = asRecord(fiber.stateNode);
