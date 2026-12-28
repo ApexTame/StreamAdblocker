@@ -278,6 +278,9 @@ function installTwitchPage(): void {
 
     if (parsed.pathname !== '/gql') return;
 
+    // Firefox before 147 has no event for in-page navigation, but a new page starts with a query.
+    if (!window.navigation && route !== channelFromUrl(location.href)) syncPolicy();
+
     mergeCapturedHeaders(extractGqlHeaders(input, init));
     const text = await readBodyText(input, init);
     const rewritten = text && rewritePageTokenRequest(text, isBypassed);

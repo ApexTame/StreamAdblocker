@@ -234,6 +234,18 @@ test(
       posted.mock.calls.some(({ arguments: [message] }) => message.channel),
       false,
     );
+    // Without the Navigation API, the page's next query reveals the new channel.
+    location.href = 'https://www.twitch.tv/preview';
+    const synced = once(port, 'message');
+    await page.fetch('https://gql.twitch.tv/gql', {
+      method: 'POST',
+      body: tokenBody.replace('demo', 'preview'),
+    });
+    const [opened] = await synced;
+    location.href = 'https://www.twitch.tv/demo';
+    page.dispatchEvent(new Event('popstate'));
+    const [returned] = await once(port, 'message');
+    assert.ok(returned.revision > opened.revision, 'going back kept the previous session');
     posted.mock.restore();
 
     trackBody = marked.replace(',live', ',Amazon|2');
