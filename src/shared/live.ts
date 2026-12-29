@@ -12,6 +12,7 @@ export interface LiveBlocking {
 const AD_TYPE_LABELS: Record<AdType, string> = {
   preroll: 'pre-roll ads',
   midroll: 'mid-roll ads',
+  postroll: 'post-roll ads',
   commercial: 'commercials',
   csai: 'client-side ads',
   ssai: 'stitched ads',
@@ -62,9 +63,8 @@ export function nextLiveBlocking(
   now: number,
 ): LiveBlocking | undefined {
   if (activity.state !== 'blocking') return undefined;
-  const sameSource = !activity.source || !current?.source || activity.source === current.source;
   const source = activity.source ?? current?.source;
-  const adType = activity.adType ?? (sameSource ? current?.adType : undefined);
+  const { adType } = activity;
   let endsAt = source === 'banners' ? undefined : current?.endsAt;
   if (activity.remainingSec !== undefined && source !== 'banners') {
     const nextEnd = Math.round(now + activity.remainingSec * 1_000);

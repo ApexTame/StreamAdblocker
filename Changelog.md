@@ -1,7 +1,9 @@
-# December 28, 2026
+# December 29, 2026
 
 - Improved: Stream previews on the Twitch homepage use about 80% less data.
+- Improved: The notification on Kick recordings now says when the blocked ads are pre-rolls.
 - Fixed: Twitch streams no longer stay stuck loading for the length of an ad when you open a channel.
+- Fixed: The notification on the Twitch player now names the right type of ad for the whole break, including post-rolls.
 
 # December 27, 2026
 

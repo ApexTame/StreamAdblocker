@@ -1358,18 +1358,159 @@ test('reports the time left in an ad break from Twitch pod metadata', async () =
   assert.equal(isActivity({ id: 'demo', state: 'blocking', remainingSec: Number.NaN }), false);
   assert.equal(isActivity({ id: 'demo', state: 'blocking', remainingSec: '178' }), false);
 
-  // Roll type metadata distinguishes pre-rolls and mid-rolls, with zero-based / post-live fallbacks.
   const withRoll = (roll: string) =>
     `#EXTM3U\n#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",X-TV-TWITCH-AD-ROLL-TYPE="${roll}"\n#EXTINF:2,Amazon|1\nhttps://a.ttvnw.net/1.ts`;
   assert.equal(detectAds(withRoll('PREROLL')).rollType, 'preroll');
   assert.equal(detectAds(withRoll('MIDROLL')).rollType, 'midroll');
+});
 
-  const prerollFixture = fixture();
-  await (await prerollFixture.fetch(master)).text();
-  prerollFixture.state.native = ad(0);
-  await prerollFixture.poll();
-  assert.equal(prerollFixture.events.at(-1)?.adType, 'preroll');
-  assert.equal(prerollFixture.events.at(-1)?.resolution, '1080p');
+const second = (sec: number) => new Date(Date.UTC(2026, 0, 1) + sec * 1000).toISOString();
+const adMarker = (start: number, roll = '', extra = ',DURATION=30.235') =>
+  `#EXT-X-DATERANGE:ID="stitched-ad-${start}",CLASS="twitch-stitched-ad",START-DATE="${second(start)}"` +
+  extra +
+  (roll && `,X-TV-TWITCH-AD-ROLL-TYPE="${roll}"`);
+const segmentAt = (start: number, title = 'Amazon|1') =>
+  `#EXT-X-PROGRAM-DATE-TIME:${second(start)}\n#EXTINF:2.000,${title}\nhttps://test.ttvnw.net/${start}.ts`;
+const rollOf = (...lines: string[]) => detectAds(['#EXTM3U', ...lines].join('\n')).rollType;
+
+test('the ad type comes from the marker of the ad that is playing', () => {
+  const upcoming = adMarker(130, 'MIDROLL');
+  const playing = adMarker(100, 'PREROLL');
+  for (const markers of [
+    [upcoming, playing],
+    [playing, upcoming],
+  ]) {
+    assert.equal(rollOf(...markers, segmentAt(110)), 'preroll');
+    assert.equal(rollOf(...markers, segmentAt(128), segmentAt(131)), 'midroll');
+  }
+
+  // Twitch keeps a finished pre-roll marker listed, and a new session can overlap two breaks.
+  const open = adMarker(100, 'PREROLL', '');
+  assert.equal(rollOf(open, adMarker(300, 'MIDROLL'), segmentAt(302)), 'midroll');
+  assert.equal(rollOf(adMarker(105, 'MIDROLL'), playing, segmentAt(110)), 'midroll');
+  assert.equal(rollOf(open, adMarker(300), segmentAt(302)), undefined);
+  assert.equal(rollOf(playing, segmentAt(200)), undefined);
+  assert.equal(rollOf(upcoming, segmentAt(110)), undefined);
+
+  // A pod can outlast its first ad before Twitch lists the marker of the next one.
+  const pod =
+    ',DURATION=30,X-TV-TWITCH-AD-POD-FILLED-DURATION="120",X-TV-TWITCH-AD-POD-POSITION="0"';
+  assert.equal(rollOf(adMarker(100, 'MIDROLL', pod), segmentAt(140)), 'midroll');
+
+  // Without times, the markers have to agree.
+  const untimed = '#EXTINF:2,Amazon|1\nhttps://test.ttvnw.net/1.ts';
+  assert.equal(rollOf(playing, untimed), 'preroll');
+  assert.equal(rollOf(playing, upcoming, untimed), undefined);
+
+  // Before the first ad segment, the announced break names the type.
+  assert.equal(rollOf(segmentAt(126, 'live'), upcoming), 'midroll');
+  assert.equal(rollOf(playing, segmentAt(130, 'live'), adMarker(134, 'MIDROLL')), 'midroll');
+  assert.equal(rollOf(open, segmentAt(126, 'live'), upcoming), 'preroll');
+  assert.equal(rollOf(adMarker(100, '', ''), segmentAt(126, 'live'), upcoming), undefined);
+});
+
+test('reads every roll type Twitch can state, quoted or not', () => {
+  assert.equal(rollOf(adMarker(100, 'POSTROLL'), segmentAt(100)), 'postroll');
+  assert.equal(rollOf(adMarker(100, 'midroll'), segmentAt(100)), 'midroll');
+  assert.equal(
+    rollOf(adMarker(100, 'PREROLL').replace('"PREROLL"', 'PREROLL'), segmentAt(100)),
+    'preroll',
+  );
+  for (const other of ['OTHER', 'PREROLL-2']) {
+    assert.equal(rollOf(adMarker(100, other), segmentAt(100)), undefined);
+  }
+});
+
+const nativeWindow = (seq: number, ...lines: string[]) =>
+  ['#EXTM3U', `#EXT-X-MEDIA-SEQUENCE:${seq}`, ...lines].join('\n');
+
+test('an ad without a stated type is only called a mid-roll after live video', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 50_000 });
+  const { fetch, state, events, poll } = fixture();
+  const typeOf = async (body: string) => {
+    state.native = body;
+    await poll();
+    return events.at(-1)?.adType;
+  };
+  await fetch(master);
+  // A session that starts at zero can also have joined during a mid-roll.
+  assert.equal(await typeOf(nativeWindow(0, segmentAt(98, 'live'), adMarker(100))), 'ssai');
+  assert.equal(await typeOf(nativeWindow(0, segmentAt(100))), 'ssai');
+  assert.equal(await typeOf(nativeWindow(0, adMarker(100, 'MIDROLL'), segmentAt(102))), 'midroll');
+  // The stated type outlives a poll that lacks it.
+  assert.equal(await typeOf(nativeWindow(0, segmentAt(104))), 'midroll');
+
+  t.mock.timers.tick(20_000);
+  for (let i = 0; i < 3; i++) await typeOf(nativeWindow(20 + i, segmentAt(140 + i * 2, 'live')));
+  assert.equal(events.at(-1)?.state, 'idle');
+  assert.equal(await typeOf(nativeWindow(23, segmentAt(146))), 'midroll');
+});
+
+test('a stated type does not outlive the live video that follows it', async () => {
+  const { fetch, state, events, poll } = fixture();
+  await fetch(master);
+  const typeOf = async (body: string) => {
+    state.native = body;
+    await poll();
+    return events.at(-1)?.adType;
+  };
+  assert.equal(await typeOf(nativeWindow(1, adMarker(100, 'PREROLL'), segmentAt(102))), 'preroll');
+  // One clean poll is too short to end the break.
+  await typeOf(nativeWindow(20, segmentAt(140, 'live')));
+  assert.equal(await typeOf(nativeWindow(21, segmentAt(142))), 'midroll');
+  assert.ok(events.every((event) => event.state === 'blocking'));
+});
+
+test('naming a break after its playing ad leaves the live timeline where it was', async () => {
+  const markers = [adMarker(100, 'PREROLL', ''), adMarker(130, 'MIDROLL')];
+  const start = async (listed: string[]) => {
+    const { fetch, state, events, poll } = fixture();
+    await fetch(master);
+    const live = '#EXT-X-TWITCH-LIVE-SEQUENCE:5';
+    state.native = nativeWindow(20, live, ...listed, segmentAt(131));
+    state.backupBody = () => nativeWindow(5, live, segmentAt(131, 'live'));
+    const sequence = /MEDIA-SEQUENCE:(\d+)/.exec(await poll())?.[1];
+    return [events.at(-1)?.adType, sequence];
+  };
+  assert.deepEqual(await start(markers), ['midroll', '5']);
+  assert.deepEqual(await start([...markers].reverse()), ['midroll', '20']);
+});
+
+test('the ad type follows a break without counting it again or restarting its countdown', async () => {
+  const { fetch, state, events, poll } = fixture();
+  await fetch(master);
+  const pod = (filled: number) =>
+    `,DURATION=30,X-TV-TWITCH-AD-POD-FILLED-DURATION="${filled}",X-TV-TWITCH-AD-POD-POSITION="0"`;
+  const markers = [adMarker(100, 'PREROLL', pod(30)), adMarker(130, 'MIDROLL', pod(60))];
+  const report = async (seq: number, ...lines: string[]) => {
+    state.native = nativeWindow(seq, ...lines);
+    state.backupBody = () => windowAt(20 + seq);
+    await poll();
+    const { state: phase, adType, remainingSec, savedSec } = events.at(-1)!;
+    return [phase, adType, remainingSec, savedSec];
+  };
+  // Marker-only polls have no stated type until Twitch lists one.
+  assert.deepEqual(await report(1, '#EXT-X-CUE-OUT:90', segmentAt(98, 'live')), [
+    'blocking',
+    'csai',
+    undefined,
+    undefined,
+  ]);
+  assert.deepEqual(await report(2, segmentAt(100)), ['blocking', 'ssai', undefined, 2]);
+  assert.deepEqual(await report(3, ...markers, segmentAt(128)), ['blocking', 'preroll', 60, 2]);
+  assert.deepEqual(await report(4, ...markers, segmentAt(128), segmentAt(130)), [
+    'blocking',
+    'midroll',
+    58,
+    2,
+  ]);
+  assert.deepEqual(await report(4, ...markers, segmentAt(128), segmentAt(130)), [
+    'blocking',
+    'midroll',
+    58,
+    undefined,
+  ]);
+  assert.ok(events.every((event) => event.state === 'blocking'));
 });
 
 test('parseCommercialEvent extracts Hermes/PubSub ad break durations and ignores unrelated messages', () => {

@@ -3,6 +3,7 @@ import type { BlankFormat } from '../blank.ts';
 import { isMediaHost } from './manifest.ts';
 
 type AdClass = 'none' | 'marked_live' | 'ssai';
+type RollType = 'preroll' | 'midroll' | 'postroll';
 
 interface AdSegmentMedia {
   uri: string;
@@ -27,7 +28,16 @@ export interface AdDetection {
   stitched: boolean;
   activeMarker: boolean;
   remainingSec?: number | undefined;
-  rollType?: 'preroll' | 'midroll' | undefined;
+  /** The type of the newest ad, if its marker states one. */
+  rollType?: RollType | undefined;
+  /** The first pre-roll or mid-roll listed, only for deciding if a break can seed the timeline. */
+  firstRollType?: 'preroll' | 'midroll' | undefined;
+}
+
+interface RollMarker {
+  start: number;
+  end: number;
+  type: RollType | undefined;
 }
 
 interface ParsedSegment {
@@ -46,6 +56,7 @@ const URI_AD_PATTERN = /(?:^|\/)(?:adsquared|stitched(?:-ad)?|_404|processing)(?
 const ANY_AD_HINT_RE =
   /Amazon\||stitched|DCM,|adsquared|_404|processing|EXT-X-CUE-|EXT-X-DISCONTINUITY\s|EXT-X-TWITCH-AD|X-TV-TWITCH-AD-|SCTE35-OUT|twitch-maf-ad|twitch-ad/i;
 
+const ROLL_TYPE_PATTERN = /[:,]X-TV-TWITCH-AD-ROLL-TYPE="?((?:pre|mid|post)roll)"?(?:,|$)/i;
 const HINT_PREFIXES = ['#EXT-X-TWITCH-PREFETCH:', '#EXT-X-PART:', '#EXT-X-PRELOAD-HINT:'] as const;
 
 function quotedAttr(line: string, name: string): string {
@@ -213,6 +224,7 @@ function parseSegments(lines: string[]): ParsedSegment[] {
 function collectAdMetadata(lines: string[], segments: ParsedSegment[]) {
   const ranges: Array<{ start: number; end: number; breakEnd: number }> = [];
   const sources: Array<{ start: number; value: string }> = [];
+  const markers: RollMarker[] = [];
   const first = segments.reduce(
     (time, seg) => Math.min(time, seg.time ?? -Infinity),
     segments[0]?.time ?? -Infinity,
@@ -222,7 +234,7 @@ function collectAdMetadata(lines: string[], segments: ParsedSegment[]) {
   let countdownEnd = -Infinity;
   let stitched = false;
   let activeMarker = false;
-  let rollType: AdDetection['rollType'];
+  let firstRollType: AdDetection['firstRollType'];
 
   for (const line of lines) {
     if (!line.startsWith('#EXT-X-DATERANGE:')) {
@@ -238,7 +250,10 @@ function collectAdMetadata(lines: string[], segments: ParsedSegment[]) {
     if (!isAdDaterange(line)) continue;
 
     const planned = numericAttr(line, 'PLANNED-DURATION');
-    if (isStitchedMarker(line)) {
+    const type = ROLL_TYPE_PATTERN.exec(line)?.[1]?.toLowerCase() as RollType | undefined;
+    const isStitched = isStitchedMarker(line);
+    let breakEnd = Infinity;
+    if (isStitched) {
       // Twitch repeats the whole pod length on each ad. Only the first anchors its end.
       const pod =
         numericAttr(line, 'X-TV-TWITCH-AD-POD-POSITION') === 0
@@ -249,13 +264,12 @@ function collectAdMetadata(lines: string[], segments: ParsedSegment[]) {
 
       // A completed marker can linger after the break. A plan alone cannot prove it ended.
       const duration = numericAttr(line, 'DURATION');
-      const breakEnd =
-        Number.isFinite(start) && duration > 0
-          ? Math.max(
-              start + Math.max(duration, planned || 0, pod || 0) * 1000,
-              Date.parse(quotedAttr(line, 'END-DATE')) || -Infinity,
-            )
-          : Infinity;
+      if (Number.isFinite(start) && duration > 0) {
+        breakEnd = Math.max(
+          start + Math.max(duration, planned || 0, pod || 0) * 1000,
+          Date.parse(quotedAttr(line, 'END-DATE')) || -Infinity,
+        );
+      }
       ranges.push({ start, end: start + duration * 1000, breakEnd });
       if (breakEnd <= first) continue;
       stitched = true;
@@ -263,15 +277,38 @@ function collectAdMetadata(lines: string[], segments: ParsedSegment[]) {
       countdownEnd = Math.max(countdownEnd, start + planned * 1000);
     }
     activeMarker = true;
+    if (type || isStitched) markers.push({ start, end: breakEnd, type });
     const roll = quotedAttr(line, 'X-TV-TWITCH-AD-ROLL-TYPE').toUpperCase();
-    if (roll === 'PREROLL') rollType ??= 'preroll';
-    if (roll === 'MIDROLL') rollType ??= 'midroll';
+    if (roll === 'PREROLL') firstRollType ??= 'preroll';
+    if (roll === 'MIDROLL') firstRollType ??= 'midroll';
   }
 
   sources.sort((a, b) => a.start - b.start);
   const remainingSec =
     edge !== undefined && countdownEnd > edge ? (countdownEnd - edge) / 1000 : undefined;
-  return { ranges, sources, stitched, activeMarker, rollType, remainingSec };
+  return { ranges, sources, markers, edge, stitched, activeMarker, firstRollType, remainingSec };
+}
+
+// Twitch can list finished, playing and upcoming markers together, in any order.
+function rollTypeAt(markers: RollMarker[], time = NaN): RollType | undefined {
+  const covering = markers.filter(({ start, end }) => !(start > time || end <= time));
+  // Overlapping breaks go to the one that started last. Without times, all have to agree.
+  const latest = Number.isNaN(time) ? NaN : Math.max(...covering.map(({ start }) => start));
+  const types = new Set(covering.filter(({ start }) => !(start < latest)).map(({ type }) => type));
+  return types.size === 1 ? [...types][0] : undefined;
+}
+
+function findRollType(
+  { markers, edge }: ReturnType<typeof collectAdMetadata>,
+  newestAd: ParsedSegment | undefined,
+): RollType | undefined {
+  if (newestAd) {
+    return rollTypeAt(markers, (newestAd.time ?? NaN) + newestAd.duration * 500);
+  }
+  // Twitch announces a break before its first segment.
+  const open = markers.filter(({ end }) => !(end <= edge!));
+  const announced = open.every(({ start }) => start > edge!);
+  return rollTypeAt(open, announced ? undefined : edge);
 }
 
 function isStitchedAd(
@@ -382,7 +419,11 @@ export function detectAds(body: string): AdDetection {
       stitched: metadata.stitched,
       activeMarker: metadata.activeMarker,
       remainingSec: metadata.remainingSec,
-      rollType: metadata.rollType,
+      rollType: findRollType(
+        metadata,
+        adSegments.length ? segments[adSegments.at(-1)!] : undefined,
+      ),
+      firstRollType: metadata.firstRollType,
     };
   }
   return {

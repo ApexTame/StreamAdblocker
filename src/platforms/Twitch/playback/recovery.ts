@@ -162,6 +162,7 @@ export function recovery({
   let changed = false;
   let seenLive = false;
   let breakAdType: AdType | undefined;
+  let statedAdType: AdType | undefined;
   let remainingSec: number | undefined;
   let lastSeq: number | undefined;
   let advancedAt = 0;
@@ -179,9 +180,15 @@ export function recovery({
     cancelUpgrade();
     activeBackup = undefined;
     archiveState = undefined;
-    breakAdType = undefined;
+    breakAdType = statedAdType = undefined;
     if (active) onActivity?.({ id: channel, state: 'idle' });
     active = false;
+  }
+
+  // Remember only what Twitch states, and only until live video returns.
+  function updateAdType(detection: AdDetection, fallback: AdType) {
+    statedAdType = detection.rollType ?? statedAdType;
+    breakAdType = statedAdType ?? fallback;
   }
 
   function consumeAdDurations(
@@ -419,7 +426,7 @@ export function recovery({
       if (detection.stitched || detection.activeMarker) {
         lastAd = now;
         cleanCount = 0;
-        breakAdType = detection.rollType ?? breakAdType ?? 'csai';
+        updateAdType(detection, detection.stitched ? 'ssai' : 'csai');
         pool.prewarm();
         return recordOutput(
           cleaned,
@@ -430,6 +437,7 @@ export function recovery({
         );
       }
       seenLive = true;
+      statedAdType = undefined;
       if (++cleanCount >= 3 && now - lastAd >= 6000) clearBreakState();
       return recordOutput(cleaned);
     }
@@ -440,6 +448,7 @@ export function recovery({
       ((!activeBackup && !archiveState?.playing) || detection.liveSegments >= 3)
     ) {
       seenLive = true;
+      statedAdType = undefined;
       const trimmed = blankAdSegments(body, playlistUrl, onBlankUri, detection);
       if (++cleanCount >= 2) clearBreakState();
       return recordOutput(alignLive(trimmed, timeline, changed, lastSeq));
@@ -447,11 +456,8 @@ export function recovery({
 
     // Twitch can start at zero even when joining an in-progress mid-roll.
     const isZeroBasedAd = /^#EXT-X-MEDIA-SEQUENCE:0(?:\r?$)/m.test(body);
-    const canSeed = !breakAdType && !isZeroBasedAd && detection.rollType !== 'preroll';
-    breakAdType =
-      detection.rollType ??
-      breakAdType ??
-      (isZeroBasedAd && !seenLive ? 'preroll' : seenLive ? 'midroll' : 'ssai');
+    const canSeed = !breakAdType && !isZeroBasedAd && detection.firstRollType !== 'preroll';
+    updateAdType(detection, seenLive ? 'midroll' : 'ssai');
     const native =
       timeline.offset !== undefined || canSeed ? alignLive(body, timeline, changed) : body;
     lastAd = now;

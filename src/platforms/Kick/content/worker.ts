@@ -6,7 +6,7 @@ import {
 } from '../../../api/Kick/liveSource.ts';
 import { addBounded, setBounded } from '../../../shared/bounded.ts';
 import { asRecord } from '../../../shared/record.ts';
-import { rewriteKickAds } from '../playback/playlist.ts';
+import { areVodPrerolls, rewriteKickAds } from '../playback/playlist.ts';
 import {
   KICK_AD_DOMAINS,
   KICK_WORKER_PROTOCOL,
@@ -179,7 +179,7 @@ if (initConfig) {
           kind: isVodPlaylist ? 'vod' : 'live',
           channel: settings.channel,
           segments: freshSegments,
-          ...(adResult.preroll ? { preroll: true } : {}),
+          ...(isVodPlaylist && areVodPrerolls(freshSegments) ? { preroll: true } : {}),
         });
       }
 

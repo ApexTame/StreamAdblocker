@@ -115,6 +115,10 @@ export function nextOverlayActivity(
 ): OverlayActivity {
   // Hidden or disabled notifications don't tick, so a past break can still be in memory.
   const previous = current?.id === event.id && now < current.expires ? current : undefined;
+  // Twitch's commercial notice can repeat a break the playlist describes better. Leave the expiry
+  // alone too, so the notice takes over once the playlist stops reporting.
+  const source = previous?.live?.source;
+  if (previous && event.source === 'embed' && source && source !== 'embed') return previous;
   return {
     id: event.id,
     start: previous?.start ?? now,

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 import { installKickPlaybackInterceptor } from '../src/platforms/Kick/playback/playbackInterceptor.ts';
 import {
   KICK_WORKER_PROTOCOL,
@@ -83,6 +84,7 @@ test('live filtering follows only the channel master, including after replacemen
   assert.equal(reports.length, 1);
   assert.equal(reports[0]?.kind, 'live');
   assert.equal(reports[0]?.channel, 'demo');
+  assert.equal(reports[0]?.preroll, undefined);
   const replacement = await read(master + '?dirty');
   assert.equal(replacement, body.replace('main.m3u8', base + 'main.m3u8'));
   assert.equal(count(master), 2);
@@ -291,7 +293,8 @@ test('Kick VOD interceptor and native ad player report known ad durations withou
     'https://d26yk4zpyhjeeq.cloudfront.net/v1/manifest/abc123/production-kick-vod/sess-1/0.m3u8';
   const cleanMaster = 'https://stream.kick.com/0ad6/ivs/v1/999/2026/media/hls/master.m3u8';
   const playbackUrl = 'https://web.kick.com/api/v1/stream/42/playback';
-  const vodReports: Array<[string, number | undefined]> = [];
+  const vodReports: Array<[string, number, boolean]> = [];
+  let midroll = true;
 
   const page = {
     location: new URL('https://kick.com/demo/videos/vid-2'),
@@ -322,8 +325,9 @@ test('Kick VOD interceptor and native ad player report known ad durations withou
             '#EXTINF:12.5,',
             'https://stream.kick.com/0ad6/ivs/v1/999/2026/media/hls/1080p60/0.ts',
             // Unreached VOD mid-roll after content must not be credited upfront.
-            '#EXTINF:30.0,',
-            '../../../../segment/abc123/production-kick-vod/sess-1/0/2',
+            ...(midroll
+              ? ['#EXTINF:30.0,', '../../../../segment/abc123/production-kick-vod/sess-1/0/2']
+              : []),
           ].join('\n'),
         );
       }
@@ -335,14 +339,19 @@ test('Kick VOD interceptor and native ad player report known ad durations withou
   installKickPlaybackInterceptor(page, {
     policy: () => ({ live: true, vod: true, endStream: true, banners: true }),
     signal: () => controller.signal,
-    onVodBlocked: (channel, savedSec) => vodReports.push([channel, savedSec]),
+    onVodBlocked: (...report) => vodReports.push(report),
   });
 
   const rewritten = (await (await page.fetch(playbackUrl)).json()) as {
     playback_url: { vod: string };
   };
   assert.equal(rewritten.playback_url.vod, cleanMaster);
-  assert.deepEqual(vodReports, [['demo', 8]]);
+  assert.deepEqual(vodReports, [['demo', 8, false]]);
+  // A known clean source is used at once, and the replaced playlist is checked afterwards.
+  midroll = false;
+  await page.fetch(playbackUrl);
+  await setImmediate();
+  assert.deepEqual(vodReports.at(-1), ['demo', 8, true]);
 
   // Worker VOD quality switch (rendition 0 -> rendition 1) must not recount the same ad segments.
   const baseVod =
@@ -364,6 +373,7 @@ test('Kick VOD interceptor and native ad player report known ad durations withou
   await vodWorker.read(baseVod + '1.m3u8');
   assert.equal(vodWorker.reports.length, 1);
   assert.equal(vodWorker.reports[0]?.segments[0]?.preroll, true);
+  assert.equal(vodWorker.reports[0]?.preroll, true);
 
   // Native ad player teardown reports remaining seconds from active manager and caps outliers.
   const nativeReports: Array<[string, string, string | undefined, number | undefined]> = [];

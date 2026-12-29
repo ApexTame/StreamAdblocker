@@ -2,7 +2,7 @@ import { isRecord } from './record.ts';
 
 const AD_KINDS = ['video', 'live', 'vod', 'endStream', 'banners'] as const;
 const BLOCK_SOURCES = ['backup', 'archive', 'blank', 'csai', 'embed', ...AD_KINDS] as const;
-const AD_TYPES = ['preroll', 'midroll', 'commercial', 'csai', 'ssai'] as const;
+const AD_TYPES = ['preroll', 'midroll', 'postroll', 'commercial', 'csai', 'ssai'] as const;
 const sources = new Set<string>(BLOCK_SOURCES);
 const adTypes = new Set<string>(AD_TYPES);
 const RESOLUTION_RE = /^(?:\d{2,4}p|HD)$/;

@@ -4,7 +4,11 @@ import type { BlockedAdSegment } from './types.ts';
 export interface KickPlaylistRewriteResult {
   playlist: string;
   segments: BlockedAdSegment[];
-  preroll?: boolean;
+}
+
+/** A live window can also start inside a mid-roll, so this only tells for a recording. */
+export function areVodPrerolls(segments: readonly BlockedAdSegment[]): boolean {
+  return segments.every((segment) => segment.preroll);
 }
 
 export function rewriteKickAds(
@@ -140,7 +144,7 @@ export function rewriteKickAds(
       else output[lineIndex] = `${tag}:${previous + delta}`;
     }
 
-    return { playlist: output.join('\n'), segments: blockedSegments, preroll: true };
+    return { playlist: output.join('\n'), segments: blockedSegments };
   }
 
   // Preserve encryption, byte ranges, and separate A/V timelines; IVS skips segments marked with #EXT-X-GAP.

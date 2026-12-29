@@ -21,7 +21,12 @@ import {
   parseSettings,
   sanitizeDuration,
 } from '../src/shared/settings.ts';
-import { isActivity, isAdBlockedEvent, sanitizeSavedSec } from '../src/shared/types.ts';
+import {
+  isActivity,
+  isAdBlockedEvent,
+  sanitizeSavedSec,
+  type Activity,
+} from '../src/shared/types.ts';
 
 test('formatBadgeCount formats toolbar counts compactly', () => {
   assert.equal(formatBadgeCount(0), '');
@@ -93,6 +98,7 @@ test('a player notification names the ads it blocks and drops what a new break d
   for (const [live, text] of [
     [{ source: 'backup', adType: 'preroll' }, 'Blocking pre-roll ads'],
     [{ source: 'backup', adType: 'midroll' }, 'Blocking mid-roll ads'],
+    [{ source: 'backup', adType: 'postroll' }, 'Blocking post-roll ads'],
     [{ source: 'embed', adType: 'commercial' }, 'Blocking commercials'],
     [{ source: 'backup' }, 'Blocking stream ads'],
     [{ source: 'live' }, 'Blocking live ads'],
@@ -103,8 +109,43 @@ test('a player notification names the ads it blocks and drops what a new break d
 
   const event = { id: 'demo', state: 'blocking', source: 'backup' } as const;
   const first = nextOverlayActivity(undefined, { ...event, adType: 'midroll' }, 0, 6_000);
-  assert.equal(nextOverlayActivity(first, event, 5_000, 6_000).live?.adType, 'midroll');
-  assert.equal(nextOverlayActivity(first, event, 6_000, 6_000).live?.adType, undefined);
+  assert.equal(nextOverlayActivity(first, event, 5_000, 6_000).live?.adType, undefined);
+
+  // A break keeps its clock when its type changes.
+  const timed = { ...event, remainingSec: 60 };
+  const preroll = nextOverlayActivity(undefined, { ...timed, adType: 'preroll' }, 0, 6_000);
+  const midroll = nextOverlayActivity(preroll, { ...timed, adType: 'midroll' }, 2_000, 6_000);
+  assert.equal(midroll.live?.adType, 'midroll');
+  assert.equal(midroll.start, 0);
+  assert.equal(midroll.live?.endsAt, 60_000);
+});
+
+test('a commercial notice does not rename or retime a break the playlist reports', () => {
+  const notice = {
+    id: 'demo',
+    state: 'blocking',
+    source: 'embed',
+    adType: 'commercial',
+    remainingSec: 180,
+  } as const;
+  const playlist = {
+    id: 'demo',
+    state: 'blocking',
+    source: 'backup',
+    adType: 'midroll',
+    remainingSec: 60,
+  } as const;
+  const next = (current: Parameters<typeof nextOverlayActivity>[0], event: Activity, now: number) =>
+    nextOverlayActivity(current, event, now, 12_000);
+  const known = next(undefined, playlist, 0);
+  assert.deepEqual(next(known, notice, 5_000), known);
+  // Repeated notices must not keep a break alive that the playlist no longer reports.
+  assert.equal(next(next(known, notice, 5_000), notice, 13_000).live?.adType, 'commercial');
+
+  const noticed = next(undefined, notice, 0);
+  assert.equal(noticed.live?.adType, 'commercial');
+  assert.equal(next(noticed, notice, 8_000).expires, 20_000);
+  assert.equal(next(noticed, playlist, 1_000).live?.adType, 'midroll');
 });
 
 test('parseSettings preserves legacy storage and validates multi-platform flags', () => {
@@ -204,7 +245,7 @@ test('activity reports reject unknown sources and invalid IDs', () => {
     assert.equal(isActivity({ ...event, source }), true);
   }
   assert.equal(isActivity({ ...event, source: 'other' }), false);
-  for (const adType of ['preroll', 'midroll', 'commercial', 'csai', 'ssai']) {
+  for (const adType of ['preroll', 'midroll', 'postroll', 'commercial', 'csai', 'ssai']) {
     assert.equal(isActivity({ ...event, adType, resolution: '1080p' }), true);
   }
   assert.equal(isActivity({ ...event, adType: 'unknown' }), false);
@@ -268,7 +309,14 @@ test('live blocking state stabilizes countdowns, validates boundaries, and prefe
   // A chained ad break shifts the deadline by more than 8s.
   const chained = nextLiveBlocking(
     upgraded,
-    { id: 'demo', state: 'blocking', source: 'backup', resolution: '1080p', remainingSec: 90 },
+    {
+      id: 'demo',
+      state: 'blocking',
+      source: 'backup',
+      adType: 'midroll',
+      resolution: '1080p',
+      remainingSec: 90,
+    },
     now + 10_000,
   );
   assert.equal(chained?.endsAt, now + 100_000);

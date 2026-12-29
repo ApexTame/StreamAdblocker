@@ -4,12 +4,13 @@ import { createVodAdSource, inspectVodAdSegments } from '../../../api/Kick/vodSo
 import { asRecord } from '../../../shared/record.ts';
 import { MAX_AD_DURATION_SEC } from '../../../shared/types.ts';
 import { getKickRoute, normalizeKickChannelSlug } from '../channel.ts';
+import { areVodPrerolls } from './playlist.ts';
 import { replaceResponseBody, type BlockedAdSegment, type KickPolicy } from './types.ts';
 
 export interface PlaybackInterceptorOptions {
   policy: (channel: string) => KickPolicy;
   signal: () => AbortSignal;
-  onVodBlocked: (channel: string, savedSec?: number) => void;
+  onVodBlocked: (channel: string, savedSec: number, preroll: boolean) => void;
   onProfile?: (profile: KickChannelProfile) => void;
 }
 
@@ -210,10 +211,12 @@ export function installKickPlaybackInterceptor(
           typeof previousSource === 'string' &&
           previousSource !== cleanSource
         ) {
+          const reportVodBlocked = (segments: readonly BlockedAdSegment[]) =>
+            options.onVodBlocked(channel, sumPrerollDurations(segments), areVodPrerolls(segments));
           // Count only confirmed ad segments present in the replaced manifest, not disabled SDK flags.
           if (vodResult?.inspectedSegments) {
             if (vodResult.inspectedSegments.length) {
-              options.onVodBlocked(channel, sumPrerollDurations(vodResult.inspectedSegments));
+              reportVodBlocked(vodResult.inspectedSegments);
             }
           } else {
             inspectVodAdSegments(
@@ -223,7 +226,7 @@ export function installKickPlaybackInterceptor(
             )
               .then((segments) => {
                 if (segments.length && stillCurrent() && options.policy(channel).vod) {
-                  options.onVodBlocked(channel, sumPrerollDurations(segments));
+                  reportVodBlocked(segments);
                 }
               })
               .catch(() => undefined);

@@ -296,7 +296,8 @@ function syncPageWatchers(): void {
 installKickPlaybackInterceptor(window, {
   policy,
   signal: () => cancellation.signal,
-  onVodBlocked: (channel, savedSec) => reportBlocked('vod', channel, undefined, savedSec),
+  onVodBlocked: (channel, savedSec, preroll) =>
+    reportBlocked('vod', channel, preroll ? 'preroll' : undefined, savedSec),
   onProfile: (profile) => {
     window.postMessage({ kickAdblockerProfile: profile }, location.origin);
   },
