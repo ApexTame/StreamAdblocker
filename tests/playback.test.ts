@@ -729,6 +729,91 @@ test('a late master cannot overwrite the fresh session in the backup cache', asy
   assert.equal(masters, 2);
 });
 
+// Twitch holds the first playlist of a new session and answers with an ad, unless that request
+// is cancelled in time.
+function newSessionFixture(t: TestContext, candidate = hd) {
+  const requests: string[] = [];
+  const ads = new Set<string>();
+  const state = { sessions: 0, starts: 0, preroll: true, live: true, onFirst: () => {} };
+  let cutoff: AbortController | undefined;
+  t.mock.method(AbortSignal, 'timeout', () => {
+    state.starts++;
+    cutoff = new AbortController();
+    return cutoff.signal;
+  });
+  const pool = createBackupPool({
+    channel: 'demo',
+    getHeaders: () => ({}),
+    candidates: [candidate],
+    request: async (input, init) => {
+      const url = new URL(String(input));
+      if (url.hostname === 'gql.twitch.tv') return tokenResponse(candidate);
+      if (url.hostname === 'usher.ttvnw.net') {
+        return new Response(playlist('session' + ++state.sessions));
+      }
+      const first = !requests.includes(url.href);
+      requests.push(url.href);
+      if (first && state.preroll) {
+        state.onFirst();
+        cutoff?.abort();
+        if (!init?.signal?.aborted || !state.live) ads.add(url.href);
+        init?.signal?.throwIfAborted();
+      }
+      return new Response(ads.has(url.href) ? ad(0) : windowAt(12));
+    },
+  });
+  const search = async (signal?: AbortSignal) =>
+    (await pool.fetchCleanBackup(target, signal))?.body;
+  return { pool, state, requests, search };
+}
+
+for (const [name, candidate] of [
+  ['HD', hd],
+  ['fallback', bridge],
+] as const) {
+  test(`a pre-roll on every new session cannot block ${name} live video`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: 20_000 });
+    const session = (n: number) => cdn + 'session' + n + '.m3u8';
+    const fresh = newSessionFixture(t, candidate);
+    assert.equal(await fresh.search(), windowAt(12));
+    assert.deepEqual(fresh.requests, [session(1), session(1)]);
+    assert.equal(await fresh.search(), windowAt(12));
+    assert.equal(fresh.requests.length, 3);
+    assert.equal(fresh.state.starts, 1, 'a session is only started once');
+
+    const prepared = newSessionFixture(t, candidate);
+    prepared.pool.prewarm();
+    await setImmediate();
+    assert.equal(prepared.state.sessions, 1);
+    assert.equal(await prepared.search(), windowAt(12));
+    assert.deepEqual(prepared.requests, [session(1), session(1)]);
+
+    // The replacement for an expired session is new as well.
+    t.mock.timers.tick(4 * 60 * 1000);
+    assert.equal(await prepared.search(), windowAt(12));
+    assert.deepEqual(prepared.requests.slice(2), [session(2), session(2)]);
+  });
+}
+
+test('starting a session never repeats a needless request', async (t) => {
+  const quick = newSessionFixture(t);
+  quick.state.preroll = false;
+  assert.equal(await quick.search(), windowAt(12));
+  assert.equal(quick.requests.length, 1);
+
+  const cancelled = newSessionFixture(t);
+  const search = new AbortController();
+  cancelled.state.onFirst = () => search.abort();
+  assert.equal(await cancelled.search(search.signal), undefined);
+  assert.equal(cancelled.requests.length, 1);
+
+  const dirty = newSessionFixture(t);
+  dirty.state.live = false;
+  assert.equal(await dirty.search(), undefined);
+  assert.equal(await dirty.search(), undefined);
+  assert.equal(dirty.requests.length, 2, 'the cooldown still applies');
+});
+
 test('a forced probe bypasses a cooldown but only a clean result clears it', async () => {
   let available = false;
   const pool = createBackupPool({

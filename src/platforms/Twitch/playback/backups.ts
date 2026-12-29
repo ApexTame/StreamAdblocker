@@ -48,6 +48,7 @@ const ARCHIVE_MISS_TTL_MS = 2 * 60 * 1000;
 const COOLDOWN_MS = 10_000;
 const MAX_CONCURRENT_PROBES = 4;
 const HD_MIN_HEIGHT = 720;
+const PREROLL_CUTOFF_MS = 60;
 const BETTER_HD_GRACE_MS = 160;
 
 type BackupTier = 'all' | 'hd' | 'fallback';
@@ -186,6 +187,7 @@ export function createBackupPool({
 
   const masters = new Map<string, { variants: Variant[]; fetchedAt: number }>();
   const inflightMasters = new Map<string, MasterLoad>();
+  const startedSessions = new WeakSet<Variant[]>();
   const cooldowns = new Map<string, number>();
 
   async function fetchText(url: string, signal?: AbortSignal | null): Promise<string | undefined> {
@@ -200,6 +202,14 @@ export function createBackupPool({
     } catch {
       return;
     }
+  }
+
+  // Twitch holds the first playlist of a new session while it picks a pre-roll. Cancelling
+  // that request often leaves the session on live video. A session without an ad answers sooner.
+  async function startSession(url: string, signal: AbortSignal): Promise<string | undefined> {
+    const cutoff = AbortSignal.timeout(PREROLL_CUTOFF_MS);
+    const body = await fetchText(url, AbortSignal.any([signal, cutoff]));
+    return body === undefined && cutoff.aborted && !signal.aborted ? fetchText(url, signal) : body;
   }
 
   async function loadMaster(
@@ -245,20 +255,22 @@ export function createBackupPool({
   async function tryCandidate(
     candidate: BackupCandidate,
     target: Variant,
-    signal?: AbortSignal | null,
-    options: BackupFetchOptions = {},
+    signal: AbortSignal,
+    options: BackupFetchOptions,
   ): Promise<BackupResult | undefined> {
     const hadCached =
       !options.forceFresh && (masters.has(candidate.id) || inflightMasters.has(candidate.id));
     const list = await loadMaster(candidate, signal, options.forceFresh);
-    if (!list || signal?.aborted) return;
+    if (!list || signal.aborted) return;
 
     const match = closestVariant(list, target);
     if (!match || match.url === options.pendingUrl) return;
     if (options.tier === 'hd' && !isHdQuality(match, target)) return;
 
-    const body = await fetchText(match.url, signal);
-    if (signal?.aborted || masters.get(candidate.id)?.variants !== list) return;
+    const started = startedSessions.has(list);
+    startedSessions.add(list);
+    const body = await (started ? fetchText : startSession)(match.url, signal);
+    if (signal.aborted || masters.get(candidate.id)?.variants !== list) return;
     if (body && !body.includes('#EXT-X-ENDLIST')) {
       try {
         const clean = resolveMedia(body, match.url);
@@ -372,6 +384,7 @@ export function createBackupPool({
         const parsed = parseMediaVariants(body, url);
         if (parsed.length) {
           inflightMasters.delete('picture-by-picture@web');
+          startedSessions.add(parsed); // The player that loaded this master also polls it.
           masters.set('picture-by-picture@web', { variants: parsed, fetchedAt: Date.now() });
         }
       }

@@ -1,6 +1,7 @@
 # December 28, 2026
 
 - Improved: Stream previews on the Twitch homepage use about 80% less data.
+- Fixed: Twitch streams no longer stay stuck loading for the length of an ad when you open a channel.
 
 # December 27, 2026
 
