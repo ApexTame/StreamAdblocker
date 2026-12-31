@@ -38,6 +38,13 @@ export function describeBlockedAds({ adType, source }: LiveBlocking = {}): strin
   return `Blocking ${label ?? 'ads'}`;
 }
 
+export function fallbackLabel(source: LiveBlocking['source']): string {
+  if (source === 'backup') return 'Live fallback';
+  if (source === 'archive') return 'DVR fallback';
+  if (source === 'blank') return 'Blank fallback';
+  return '';
+}
+
 export function readPlaybackResolution(root: ParentNode = document): string | undefined {
   let bestHeight = 0;
   let bestScore = -1;

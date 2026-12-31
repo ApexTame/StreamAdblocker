@@ -574,6 +574,7 @@ try {
 
   // Badge stays hidden by default so viewing is completely unobstructed.
   const badge = page.locator('[data-ta-ad-overlay="blocking"]');
+  const fallback = badge.locator('.ta-badge-fallback');
   assert.equal(await badge.count(), 0);
 
   const popup = await context.newPage();
@@ -742,6 +743,8 @@ try {
   await toggle('indicator');
   await expectScripts();
   await badge.getByRole('status').getByText('Blocking stitched ads').waitFor();
+  await badge.getByText('Live fallback', { exact: true }).waitFor();
+  await badge.getByText('720p', { exact: true }).waitFor();
   await page.reload();
   await waitForBadge(twitchTabId, '');
   assert.equal(await fromPage(), clean);
@@ -763,8 +766,13 @@ try {
   nativeMedia = gap + '\n#EXT-X-PRELOAD-HINT:TYPE=PART,URI="stitched-ad/next.m4s"';
   assert.equal(await readTrack(), gap);
   assert.equal(await badge.isVisible(), true);
+  nativeMedia = gap + '\n#EXT-X-CUE-OUT:15';
+  assert.equal(await readTrack(), gap);
+  await badge.getByText('Blocking client-side ads').waitFor();
+  assert.equal(await fallback.isVisible(), false);
   nativeMedia = ad.replace('Amazon|ad', 'Amazon|second');
   assert.equal(await readTrack(), clean);
+  assert.equal(await fallback.textContent(), 'Live fallback');
   assert.equal((await readCounters(twitchTabId)).blocked, 1);
 
   const playerSource =
@@ -787,6 +795,7 @@ try {
     assert.equal(await badge.count(), 0);
     assert.equal(await fromWorker(readMaster, true), clean);
     await badge.getByText('Blocking stitched ads').waitFor();
+    assert.equal(await fallback.textContent(), 'Live fallback');
     await waitForBadge(twitchTabId, '1');
   }
 
@@ -874,6 +883,7 @@ try {
     ws.close();
   });
   await badge.getByText('Blocking commercials').waitFor();
+  assert.equal(await fallback.isVisible(), false);
   await badge.getByText('HD', { exact: true }).waitFor();
   // Twitch's commercial length turns the notification timer into a countdown.
   const readSeconds = async () => {
@@ -963,6 +973,7 @@ try {
   );
   const kickNotification = kickPage.locator('[data-ta-ad-overlay="blocking"]');
   await kickNotification.getByRole('status').getByText('Blocking pre-roll ads').waitFor();
+  assert.equal(await kickNotification.locator('.ta-badge-fallback').isVisible(), false);
   // The player notification shows the quality the video really plays, also when it changes during the break.
   for (const height of [480, 1080]) {
     await evaluate(

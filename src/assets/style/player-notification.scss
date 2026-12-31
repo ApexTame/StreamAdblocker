@@ -9,6 +9,7 @@
   top: 10px;
   right: 10px;
   width: max-content;
+  max-width: calc(100% - 20px);
 }
 
 @keyframes ta-arrive {
@@ -21,6 +22,8 @@
 // Sits on top of a video, so it is dark in every theme.
 .ta-badge {
   display: inline-flex;
+  box-sizing: border-box;
+  max-width: 100%;
   align-items: center;
   gap: 6px;
   padding: 4px 8px;
@@ -35,14 +38,24 @@
   white-space: nowrap;
   -webkit-font-smoothing: antialiased;
 
+  .ta-badge-ads {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ta-badge-fallback {
+    color: #ffd38a;
+  }
+
+  .ta-badge-fallback:empty,
+  .ta-badge-quality:empty {
+    display: none;
+  }
+
   .ta-badge-quality {
     font-weight: 500;
     font-variant-numeric: tabular-nums;
     color: #c9c9d0;
-
-    &:empty {
-      display: none;
-    }
   }
 
   time {

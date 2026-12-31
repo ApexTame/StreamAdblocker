@@ -10,6 +10,7 @@ import {
 } from '../src/shared/format.ts';
 import {
   describeBlockedAds,
+  fallbackLabel,
   nextLiveBlocking,
   readPlaybackResolution,
   resolveLiveBlocking,
@@ -118,6 +119,22 @@ test('a player notification names the ads it blocks and drops what a new break d
   assert.equal(midroll.live?.adType, 'midroll');
   assert.equal(midroll.start, 0);
   assert.equal(midroll.live?.endsAt, 60_000);
+});
+
+test('the fallback label follows the reported source even when resolution stays the same', () => {
+  const event = { id: 'demo', state: 'blocking', resolution: '1440p' } as const;
+  let current = nextOverlayActivity(undefined, { ...event, source: 'embed' }, 0, 12_000);
+  assert.equal(fallbackLabel(current.live.source), '');
+  for (const [source, label] of [
+    ['backup', 'Live fallback'],
+    ['archive', 'DVR fallback'],
+    ['blank', 'Blank fallback'],
+    ['csai', ''],
+  ] as const) {
+    current = nextOverlayActivity(current, { ...event, source }, 1000, 12_000);
+    assert.equal(fallbackLabel(current.live.source), label);
+    assert.equal(current.live.resolution, source === 'blank' ? undefined : '1440p');
+  }
 });
 
 test('a commercial notice does not rename or retime a break the playlist reports', () => {

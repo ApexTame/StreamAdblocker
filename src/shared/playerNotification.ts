@@ -1,6 +1,7 @@
 import { formatTime } from './format.ts';
 import {
   describeBlockedAds,
+  fallbackLabel,
   nextLiveBlocking,
   resolveLiveBlocking,
   type LiveBlocking,
@@ -40,6 +41,7 @@ function mountOverlay(player: HTMLElement) {
   // Only the local, build-time React template is inserted here.
   shadow.innerHTML = PLAYER_HTML;
   const ads = shadow.querySelector('.ta-badge-ads');
+  const fallback = shadow.querySelector('.ta-badge-fallback');
   const quality = shadow.querySelector('.ta-badge-quality');
   const time = shadow.querySelector('time');
   const repositioned = getComputedStyle(player).position === 'static';
@@ -55,6 +57,7 @@ function mountOverlay(player: HTMLElement) {
       const now = performance.now();
       const seconds = end === undefined ? (now - start) / 1000 : Math.ceil((end - now) / 1000);
       setText(ads, describeBlockedAds(live));
+      setText(fallback, fallbackLabel(live.source));
       setText(quality, resolveLiveBlocking(live, player).resolution ?? '');
       setText(time, formatTime(seconds));
     },
