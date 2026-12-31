@@ -1,5 +1,5 @@
 import { isYouTubeCreatorId } from '../../platforms/YouTube/channel.ts';
-import { asRecord } from '../../shared/record.ts';
+import { asRecord, isRecord } from '../../shared/record.ts';
 
 export interface YouTubeVideoProfile {
   id: string;
@@ -27,6 +27,14 @@ export function cleanYouTubeTabTitle(
     .trim();
   if (!cleaned || cleaned.toLowerCase() === 'youtube') return undefined;
   return normalizeName(cleaned, maxLength);
+}
+
+export function mayHaveYouTubePlayerProfile(payload: unknown): boolean {
+  return (
+    Array.isArray(payload) ||
+    (isRecord(payload) &&
+      ('videoDetails' in payload || 'playerResponse' in payload || 'endpoint' in payload))
+  );
 }
 
 export function extractYouTubePlayerProfile(payload: unknown): YouTubeVideoProfile | undefined {

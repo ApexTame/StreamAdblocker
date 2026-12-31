@@ -4,6 +4,12 @@ import type { Settings } from '../../shared/settings.ts';
 import type { AdKind } from '../../shared/types.ts';
 import type { IconName } from '../elements/Icon.tsx';
 
+export type PopupChange =
+  | { type: 'toggle'; platform: PlatformId; option: string; checked: boolean }
+  | { type: 'blocking'; platform: PlatformId | 'all'; on: boolean }
+  | { type: 'channel'; platform: PlatformId; key: string; allowed: boolean }
+  | { type: 'pause'; platform: PlatformId; until: number };
+
 export interface PlatformOption {
   id: string;
   icon: IconName;

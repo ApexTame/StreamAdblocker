@@ -14,7 +14,8 @@ async function fixture(t: TestContext) {
   const location = new URL('https://www.youtube.com/live_chat');
   const activities: unknown[] = [];
   const timeSaved: unknown[] = [];
-  const network = { body: RAW as BodyInit };
+  const profiles: unknown[] = [];
+  const network = { body: RAW as BodyInit, redirected: false, finalUrl: '' };
   let deliver: (event: object) => void;
   class RealmResponse extends Response {}
   class RealmXhr extends MockXhr {}
@@ -37,12 +38,17 @@ async function fixture(t: TestContext) {
     postMessage(message: {
       youtubeAdblockerActivity?: unknown;
       youtubeAdblockerTimeSaved?: unknown;
+      youtubeAdblockerProfile?: unknown;
     }) {
       if (message.youtubeAdblockerActivity) activities.push(message.youtubeAdblockerActivity);
       if (message.youtubeAdblockerTimeSaved) timeSaved.push(message.youtubeAdblockerTimeSaved);
+      if (message.youtubeAdblockerProfile) profiles.push(message.youtubeAdblockerProfile);
     },
     async fetch(url: string) {
-      return Object.defineProperty(new RealmResponse(network.body), 'url', { value: url });
+      return Object.defineProperties(new RealmResponse(network.body), {
+        url: { value: network.finalUrl || new URL(url, location).href },
+        redirected: { value: network.redirected },
+      });
     },
   };
   class MockNode {
@@ -55,9 +61,123 @@ async function fixture(t: TestContext) {
   await import('../src/platforms/YouTube/content/page.ts?' + encodeURIComponent(t.name));
   const message = (data: unknown, origin = location.origin) =>
     deliver({ source: realm, origin, data });
-  const configure = (settings: unknown) => message({ youtubeAdblockerSettings: settings });
-  return { realm, activities, timeSaved, network, configure, message, xhr: new RealmXhr() };
+  let revision = 0;
+  const configure = (settings: unknown) =>
+    message({
+      youtubeAdblockerSettings:
+        settings && typeof settings === 'object' && !Array.isArray(settings)
+          ? { revision: ++revision, ...settings }
+          : settings,
+    });
+  return {
+    realm,
+    activities,
+    timeSaved,
+    profiles,
+    network,
+    configure,
+    message,
+    xhr: new RealmXhr(),
+  };
 }
+
+test('YouTube leaves direct chat and logging fetch bodies unread until the page consumes them', async (t) => {
+  const { realm, network, activities } = await fixture(t);
+  t.mock.method(performance, 'now', () => 100);
+  const clone = t.mock.method(realm.Response.prototype, 'clone');
+  const raw = '{"continuationContents":{"items":[{"adSlotRenderer":{}},{"ok":true}]}}';
+  const clean = { continuationContents: { items: [{ ok: true }] } };
+  for (const path of ['live_chat/get_live_chat', 'live_chat/get_live_chat_replay', 'log_event']) {
+    const url = '/youtubei/v1/' + path + '?prettyPrint=false';
+    let reads = 0;
+    network.body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          reads++;
+          controller.enqueue(new TextEncoder().encode(raw));
+          controller.close();
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const response = await realm.fetch(url);
+    assert.equal(reads, 0);
+    assert.equal(response.body, network.body);
+    assert.deepEqual(realm.JSON.parse(await response.text()), clean);
+    assert.equal(reads, 1);
+    network.body = RAW;
+    assert.deepEqual(await (await realm.fetch(url)).json(), { ok: true });
+  }
+  assert.equal(clone.mock.callCount(), 0);
+  assert.deepEqual(activities, [
+    { id: 'youtube', source: 'banners', state: 'blocking' },
+    { id: 'youtube', source: 'video', state: 'blocking' },
+  ]);
+});
+
+test('YouTube still inspects lookalike API paths, redirects and player fetches', async (t) => {
+  const { realm, network } = await fixture(t);
+  const chat = 'https://www.youtube.com/youtubei/v1/live_chat/get_live_chat';
+  for (const url of [
+    chat + '_player',
+    chat + '/player',
+    '/youtubei/v1/log_event_extra',
+    '/youtubei/v1/renamed?target=' + chat,
+  ]) {
+    assert.equal(await (await realm.fetch(url)).text(), '{"ok":true}');
+  }
+  network.finalUrl = PLAYER;
+  assert.equal(await (await realm.fetch(chat)).text(), '{"ok":true}');
+  network.finalUrl = 'https://example.org/youtubei/v1/log_event';
+  assert.equal(await (await realm.fetch(chat)).text(), '{"ok":true}');
+  network.finalUrl = 'data:application/json,{}';
+  assert.equal(await (await realm.fetch(PLAYER)).text(), RAW);
+  network.finalUrl = chat;
+  assert.equal(await (await realm.fetch(PLAYER)).text(), '{"ok":true}');
+  network.redirected = true;
+  assert.equal(await (await realm.fetch(chat)).text(), '{"ok":true}');
+});
+
+test('YouTube JSON.parse prunes feed ads without scanning the text for a player profile', async (t) => {
+  const { realm, profiles } = await fixture(t);
+  const item = { videoDetails: { videoId: 'abcDEF12345', author: 'Fixture' } };
+  const raw = JSON.stringify({ contents: [item, { adSlotRenderer: {} }] });
+  const includes = t.mock.method(String.prototype, 'includes');
+  const parsed = realm.JSON.parse(raw);
+  includes.mock.restore();
+  assert.equal(
+    includes.mock.calls.some((call) => call.this === raw),
+    false,
+  );
+  assert.deepEqual(parsed, { contents: [item] });
+  assert.deepEqual(profiles, []);
+});
+
+test('YouTube JSON.parse reports direct, nested, prefetched and batched player profiles', async (t) => {
+  const { realm, profiles } = await fixture(t);
+  const videoDetails = { videoId: 'abcDEF12345', author: 'Fixture' };
+  const playerResponse = { videoDetails };
+  const profile = { id: videoDetails.videoId, displayName: videoDetails.author };
+  for (const payload of [
+    playerResponse,
+    { playerResponse },
+    { endpoint: { watchEndpoint: { unserializedPrefetchData: { playerResponse } } } },
+    [{ contents: [] }, { playerResponse }],
+  ]) {
+    assert.deepEqual(realm.JSON.parse(JSON.stringify(payload)), payload);
+    assert.deepEqual(profiles.splice(0), [profile]);
+  }
+
+  const escaped = JSON.stringify(playerResponse).replace('videoDetails', '\\u0076ideoDetails');
+  assert.deepEqual(realm.JSON.parse(escaped), playerResponse);
+  assert.deepEqual(profiles, []);
+
+  const revived = new Proxy(playerResponse, { has: () => false });
+  realm.JSON.parse(JSON.stringify(playerResponse), (key, value: unknown) =>
+    key === '' ? revived : value,
+  );
+  assert.deepEqual(profiles, [profile]);
+});
 
 test('YouTube ignores malformed settings while paused and deduplicates interleaved sources', async (t) => {
   const { realm, activities, timeSaved, configure, message } = await fixture(t);
@@ -94,6 +214,25 @@ test('YouTube ignores malformed settings while paused and deduplicates interleav
     { id: 'youtube', source: 'banners', state: 'blocking' },
   ]);
   assert.deepEqual(timeSaved, [{ id: 'youtube', source: 'video', savedSec: 15 }]);
+});
+
+test('YouTube resumes with the matching creator list and rejects stale controls after removal', async (t) => {
+  const { realm, configure, network, message } = await fixture(t);
+  const creator = 'UC' + 'a'.repeat(22);
+  const videoDetails = { videoId: 'abcDEF12345', channelId: creator };
+  network.body = JSON.stringify({ ...JSON.parse(RAW), videoDetails });
+  const player = async () => (await realm.fetch(PLAYER)).json();
+  const controls = { paused: true, video: true, banners: true, reuseWhitelist: 1 };
+  configure({ ...ACTIVE, whitelist: [creator] });
+  configure(controls);
+  assert.equal(await (await realm.fetch(AD)).text(), network.body);
+  configure({ ...controls, paused: false });
+  assert.equal(await (await realm.fetch(AD)).text(), '');
+  assert.deepEqual(await player(), JSON.parse(network.body));
+  configure(ACTIVE);
+  message({ youtubeAdblockerSettings: { ...controls, revision: 2 } });
+  message({ youtubeAdblockerSettings: { ...controls, revision: 5 } });
+  assert.deepEqual(await player(), { ok: true, videoDetails });
 });
 
 test('YouTube banners alone leave midroll and ad playback fetch and XHR requests intact', async (t) => {

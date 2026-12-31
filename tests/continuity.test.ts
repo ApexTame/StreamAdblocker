@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import {
   findGapTarget,
@@ -9,6 +9,7 @@ import {
 import type { BackupPool } from '../src/platforms/Twitch/playback/backups.ts';
 import { recovery } from '../src/platforms/Twitch/playback/recovery.ts';
 import type { Activity } from '../src/shared/types.ts';
+import { installGlobals } from './browser.ts';
 
 const cdn = 'https://test.playlist.ttvnw.net/';
 const variant = { url: cdn + 'source.m3u8', height: 1080, fps: 60, codec: 'avc', group: 'source' };
@@ -39,6 +40,9 @@ function setup() {
     setMasterUrl() {},
     registerPbpMaster() {},
     prewarm() {},
+    hasCachedMaster: () => true,
+    hasArchiveMiss: () => false,
+    hasRecentRefusal: () => false,
     invalidateCandidate() {},
     async fetchCleanBackup() {
       state.lookups++;
@@ -198,6 +202,106 @@ test('invalid segment and archive map hosts fall through to registered blanks', 
   assert.equal(events.at(-1)?.source, 'blank');
 });
 
+test('identical DVR polls still fetch, credit new ads and time out from the last advance', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 20_000 });
+  const { pool, poll, events } = setup();
+  pool.fetchCleanBackup = async () => undefined;
+  let resolutions = 0;
+  installGlobals(t, {
+    URL: class extends URL {
+      constructor(input: string | URL, base?: string | URL) {
+        super(input, base);
+        if (input === '0.ts') resolutions++;
+      }
+    },
+  });
+  const read = t.mock.fn(async () => ({
+    url: cdn + 'index-dvr.m3u8',
+    body: await new Response('#EXTM3U\n#EXTINF:10,\n0.ts').text(),
+  }));
+  pool.fetchArchivePlaylist = read;
+  const ad = windowAt(12, 500, true);
+  const first = await poll(ad);
+  assert.ok(first.includes(cdn + '0.ts'));
+  assert.equal(await poll(ad), first);
+  t.mock.timers.tick(11_999);
+  assert.equal(await poll(ad.replace('commercial.ts', 'second.ts')), first);
+  t.mock.timers.tick(1);
+  await poll(ad);
+  assert.equal(read.mock.callCount(), 4);
+  assert.equal(resolutions, 1);
+  assert.deepEqual(
+    events.map(({ source, savedSec }) => [source, savedSec]),
+    [
+      ['archive', 2],
+      ['archive', undefined],
+      ['archive', 2],
+      ['blank', undefined],
+    ],
+  );
+});
+
+test('DVR revalidates a new base URL, same-length rewrites and a terminal playlist', async () => {
+  const { pool, poll, events } = setup();
+  pool.fetchCleanBackup = async () => undefined;
+  let url = cdn + 'a/index-dvr.m3u8';
+  let body = '#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:10,\n0.ts';
+  pool.fetchArchivePlaylist = async () => ({ url, body });
+  const ad = windowAt(12, 500, true);
+  assert.ok((await poll(ad)).includes(cdn + 'a/0.ts'));
+  url = cdn + 'b/index-dvr.m3u8';
+  const moved = await poll(ad);
+  assert.ok(moved.includes(cdn + 'b/0.ts'));
+  assert.ok(moved.includes(cdn + 'b/init.mp4'));
+  body = body.replace('0.ts', '1.ts');
+  assert.ok((await poll(ad)).includes(cdn + 'b/1.ts'));
+  body += '\n#EXT-X-ENDLIST';
+  await poll(ad);
+  assert.equal(events.at(-1)?.source, 'blank');
+});
+
+test('a DVR catch-up window shrinks on the next identical poll and cannot roll back', async () => {
+  const { pool, poll, events } = setup();
+  pool.fetchCleanBackup = async () => undefined;
+  const original = '#EXTM3U\n#EXTINF:10,\n0.ts';
+  let body = original;
+  pool.fetchArchivePlaylist = async () => ({ url: cdn + 'index-dvr.m3u8', body });
+  const ad = windowAt(12, 500, true);
+  await poll(ad);
+  body += '\n#EXTINF:10,\n1.ts\n#EXTINF:10,\n2.ts\n#EXTINF:10,\n3.ts';
+  const catchUp = await poll(ad);
+  assert.deepEqual(catchUp.match(/\d+\.ts/g), ['1.ts', '2.ts', '3.ts']);
+  const tip = await poll(ad);
+  assert.deepEqual(tip.match(/\d+\.ts/g), ['2.ts', '3.ts']);
+  assert.match(tip, /#EXT-X-MEDIA-SEQUENCE:15\n/);
+  assert.equal(await poll(windowAt(0, 0, true)), tip);
+  body = original;
+  await poll(ad);
+  assert.equal(events.at(-1)?.source, 'blank');
+});
+
+test('a late DVR repeat cannot replay old chunks after a seek back to live', async () => {
+  const { pool, poll, events } = setup();
+  pool.fetchCleanBackup = async () => undefined;
+  const dvr = { url: cdn + 'index-dvr.m3u8', body: '#EXTM3U\n#EXTINF:10,\n0.ts' };
+  pool.fetchArchivePlaylist = async () => dvr;
+  const ad = windowAt(12, 500, true);
+  await poll(ad);
+  const live = windowAt(2, 490);
+  pool.fetchArchivePlaylist = async () => {
+    await poll(live);
+    return dvr;
+  };
+  assert.equal(await poll(ad), live);
+  assert.equal(events.length, 1);
+  pool.fetchArchivePlaylist = async () => dvr;
+  await poll(ad);
+  assert.equal(events.at(-1)?.source, 'blank');
+  dvr.body += '\n#EXTINF:10,\n1.ts';
+  const resumed = await poll(ad);
+  assert.deepEqual(resumed.match(/\d+\.ts/g), ['1.ts']);
+});
+
 test('a blank with a lower sequence cannot revive the same stalled DVR window', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 20_000 });
   const { pool, poll, events } = setup();
@@ -341,10 +445,11 @@ test('an HD upgrade within a DVR chunk cannot replay that chunk if the upgrade f
   assert.ok(!resumed.includes(cdn + '1.ts'));
 });
 
-test('the gap jumper sleeps until a video plays and still crosses a stall', (t) => {
+function setupPlayers(t: TestContext) {
   t.mock.timers.enable({ apis: ['setInterval'] });
-  const listeners = new Map<string, () => void>();
   const video = {
+    getRootNode: (): object => document,
+    parentElement: null as { getElementsByTagName: () => { length: number } } | null,
     paused: true,
     seeking: false,
     ended: false,
@@ -356,30 +461,48 @@ test('the gap jumper sleeps until a video plays and still crosses a stall', (t) 
     clientHeight: 1080,
   };
   const preview = { ...video, clientWidth: 320, clientHeight: 180 };
-  let scans = 0;
-  const globals = {
-    window: globalThis,
-    document: {
-      querySelectorAll: () => {
-        scans += 1;
-        return [preview, video];
+  const videos = [preview, video];
+  type Listener = (event: { target: typeof video }) => void;
+  const listeners = new Map<string, Listener>();
+  const scan = t.mock.fn(() => [...videos]);
+  const count = t.mock.fn(() => videos.length);
+  const page = {
+    URL: 'https://www.twitch.tv/fixture',
+    getElementsByTagName: () => ({
+      get length() {
+        return count();
       },
-      addEventListener(type: string, listener: () => void, capture: boolean) {
-        assert.equal(capture, true);
-        listeners.set(type, listener);
-      },
-      removeEventListener(type: string, listener: () => void, capture: boolean) {
-        assert.equal(capture, true);
-        assert.equal(listeners.get(type), listener);
-        listeners.delete(type);
-      },
+      [Symbol.iterator]: () => scan()[Symbol.iterator](),
+    }),
+    addEventListener(type: string, listener: Listener, capture: boolean) {
+      assert.equal(capture, true);
+      listeners.set(type, listener);
+    },
+    removeEventListener(type: string, listener: Listener, capture: boolean) {
+      assert.equal(capture, true);
+      assert.equal(listeners.get(type), listener);
+      listeners.delete(type);
     },
   };
-  Object.assign(globalThis, globals);
-  t.after(() => {
-    for (const name of Object.keys(globals)) Reflect.deleteProperty(globalThis, name);
+  installGlobals(t, {
+    window: globalThis,
+    document: page,
   });
+  const fire = (type: string, target = video) => listeners.get(type)?.({ target });
+  return {
+    page,
+    video,
+    preview,
+    videos,
+    listeners,
+    fire,
+    count,
+    scans: () => scan.mock.callCount(),
+  };
+}
 
+test('the gap jumper sleeps until a video plays and still crosses a stall', (t) => {
+  const { video, preview, listeners, fire, scans } = setupPlayers(t);
   let bypass = false;
   let catchUp = false;
   const onCatchUp = t.mock.fn(() => {
@@ -392,23 +515,24 @@ test('the gap jumper sleeps until a video plays and still crosses a stall', (t) 
   });
   assert.deepEqual([...listeners.keys()].sort(), ['play', 'playing', 'timeupdate', 'waiting']);
   t.mock.timers.tick(5_000);
-  assert.equal(scans, 0);
+  assert.equal(scans(), 0);
 
   video.paused = false;
-  listeners.get('timeupdate')?.();
+  fire('timeupdate');
   t.mock.timers.tick(1_500);
   assert.equal(video.currentTime, 11.55);
+  assert.equal(scans(), 1);
 
   video.paused = true;
   t.mock.timers.tick(500);
-  const idleScans = scans;
+  const idleScans = scans();
   t.mock.timers.tick(5_000);
-  assert.equal(scans, idleScans);
+  assert.equal(scans(), idleScans);
 
   video.paused = false;
-  listeners.get('play')?.();
+  fire('play');
   t.mock.timers.tick(500);
-  assert.equal(scans, idleScans + 1);
+  assert.equal(scans(), idleScans + 1);
 
   bypass = true;
   video.currentTime = 10.1;
@@ -417,22 +541,120 @@ test('the gap jumper sleeps until a video plays and still crosses a stall', (t) 
   preview.paused = false;
   preview.buffered = video.buffered = ranges([0, 40]);
   catchUp = true;
-  listeners.get('playing')?.();
+  fire('playing');
   t.mock.timers.tick(500);
   assert.equal(video.currentTime, 10.1);
   assert.equal(onCatchUp.mock.callCount(), 0);
   bypass = false;
-  listeners.get('waiting')?.();
+  fire('waiting');
   t.mock.timers.tick(1_000);
   assert.equal(video.currentTime, 36);
   assert.equal(preview.currentTime, 10.1);
   assert.equal(onCatchUp.mock.callCount(), 1);
 
-  const finalScans = scans;
+  const finalScans = scans();
   dispose();
   t.mock.timers.tick(5_000);
-  assert.equal(scans, finalScans);
+  assert.equal(scans(), finalScans);
   assert.equal(listeners.size, 0);
+});
+
+test('steady playback reuses players and picks up additions and silent replacements on the next tick', (t) => {
+  const { video, videos, fire, scans, count } = setupPlayers(t);
+  const dispose = startGapJumper();
+  video.paused = false;
+  for (let i = 0; i < 32; i++) {
+    video.currentTime += 0.25;
+    fire('timeupdate');
+    t.mock.timers.tick(250);
+  }
+  assert.equal(scans(), 1);
+  assert.equal(count.mock.callCount(), 5);
+
+  const added = { ...video, currentTime: 10.1 };
+  videos.push(added);
+  fire('waiting', added);
+  t.mock.timers.tick(1_000);
+  assert.equal(added.currentTime, 10.1);
+  t.mock.timers.tick(500);
+  assert.equal(added.currentTime, 11.55);
+  assert.equal(scans(), 2);
+
+  const replacement = { ...added, currentTime: 10.1 };
+  videos.splice(videos.indexOf(added), 1, replacement);
+  added.getRootNode = () => added;
+  added.currentTime = 10.1;
+  t.mock.timers.tick(1_500);
+  assert.equal(added.currentTime, 10.1);
+  assert.equal(replacement.currentTime, 11.55);
+  assert.equal(scans(), 3);
+  dispose();
+});
+
+test('a silent stalled video is found while the original player keeps moving', (t) => {
+  const { video, videos, fire, scans } = setupPlayers(t);
+  const dispose = startGapJumper();
+  video.paused = false;
+  fire('play');
+  t.mock.timers.tick(500);
+
+  const silent = { ...video };
+  videos.push(silent);
+  for (let i = 0; i < 5; i++) {
+    video.currentTime += 0.5;
+    fire('timeupdate');
+    t.mock.timers.tick(500);
+  }
+  assert.equal(silent.currentTime, 11.55);
+  assert.equal(scans(), 2);
+  dispose();
+});
+
+test('a silent video in the same player crosses its gap on the third tick', (t) => {
+  const { video, videos, fire, scans } = setupPlayers(t);
+  const dispose = startGapJumper();
+  video.parentElement = { getElementsByTagName: () => videos };
+  video.paused = false;
+  fire('play');
+  t.mock.timers.tick(500);
+  const silent = { ...video };
+  videos.push(silent);
+  t.mock.timers.tick(1_000);
+  assert.equal(silent.currentTime, 10.1);
+  t.mock.timers.tick(500);
+  assert.equal(silent.currentTime, 11.55);
+  assert.equal(scans(), 2);
+  dispose();
+});
+
+test('navigation, pause and catch-up discover already playing videos without a play event', (t) => {
+  const { page, preview, videos, fire } = setupPlayers(t);
+  let catchUp = false;
+  const dispose = startGapJumper({ shouldCatchUp: () => catchUp });
+  preview.paused = false;
+  fire('play', preview);
+  t.mock.timers.tick(500);
+
+  page.URL += '2';
+  const next = { ...preview };
+  videos.push(next);
+  t.mock.timers.tick(1_500);
+  assert.equal(next.currentTime, 11.55);
+
+  preview.paused = next.paused = true;
+  const resumed = { ...next, paused: false, currentTime: 10.1 };
+  videos.push(resumed);
+  t.mock.timers.tick(1_500);
+  assert.equal(resumed.currentTime, 11.55);
+
+  catchUp = true;
+  resumed.buffered = ranges([0, 40]);
+  const largest = { ...resumed, clientWidth: 1920, clientHeight: 1080 };
+  videos.push(largest);
+  t.mock.timers.tick(500);
+  assert.equal(resumed.currentTime, 11.55);
+  assert.equal(largest.currentTime, 36);
+  dispose();
 });
 
 test('findGapTarget jumps over small buffer holes and leaves normal playback alone', () => {

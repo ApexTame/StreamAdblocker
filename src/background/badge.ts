@@ -8,12 +8,13 @@ const BADGE_TEXT_COLOR = '#ffffff';
 let colors: Promise<unknown> | undefined;
 
 // The colors never change, so they are set once for all tabs instead of with every count.
-function setBadgeColors(): Promise<unknown> {
+function setBadgeColors(): void {
   colors ??= Promise.all([
     api.action.setBadgeBackgroundColor({ color: BADGE_COLOR }),
     api.action.setBadgeTextColor?.({ color: BADGE_TEXT_COLOR }),
-  ]);
-  return colors;
+  ]).catch(() => {
+    colors = undefined;
+  });
 }
 
 export async function updateTabBadge(
@@ -25,7 +26,8 @@ export async function updateTabBadge(
   const shouldHide = (state !== 'ready' && state !== 'blocking') || blocked <= 0;
   const text = shouldHide ? '' : formatBadgeCount(blocked);
   try {
-    if (text) await setBadgeColors();
+    // Waiting for the colors would let a newer clear overtake this count.
+    if (text) setBadgeColors();
     await api.action.setBadgeText({ tabId, text });
   } catch {
     // Tab may have closed while updating the toolbar badge.

@@ -4,7 +4,7 @@ export function observeTwitchVideo() {
   if (globalThis !== globalThis.top || location.hostname !== 'www.twitch.tv') return;
 
   const phases = [];
-  const droppedByVideo = new WeakMap();
+  const qualityByVideo = new WeakMap();
   let previous;
   let previousTime;
   function start(name) {
@@ -14,6 +14,7 @@ export function observeTwitchVideo() {
       heights: [],
       playedHeight: null,
       waits: 0,
+      frames: 0,
       dropped: 0,
       latency: null,
       at: performance.now(),
@@ -56,10 +57,16 @@ export function observeTwitchVideo() {
     previous = video;
     if (!video) return;
     previousTime = video.currentTime;
-    const frames = video.getVideoPlaybackQuality().droppedVideoFrames;
-    const baseline = droppedByVideo.get(video) ?? 0;
-    phase.dropped += frames < baseline ? frames : frames - baseline;
-    droppedByVideo.set(video, frames);
+    const quality = video.getVideoPlaybackQuality();
+    const baseline = qualityByVideo.get(video);
+    // Loading a new source on the same element can reset both counters.
+    const reset =
+      !baseline ||
+      quality.totalVideoFrames < baseline.totalVideoFrames ||
+      quality.droppedVideoFrames < baseline.droppedVideoFrames;
+    phase.frames += quality.totalVideoFrames - (reset ? 0 : baseline.totalVideoFrames);
+    phase.dropped += quality.droppedVideoFrames - (reset ? 0 : baseline.droppedVideoFrames);
+    qualityByVideo.set(video, quality);
     try {
       const latency = findPlayer(video)?.getLiveLatency();
       if (Number.isFinite(latency) && latency > 0) phase.latency = latency;
@@ -75,7 +82,7 @@ export function observeTwitchVideo() {
     if (activity.state !== 'blocking' && activity.state !== 'idle') return;
     const blocking = activity.state === 'blocking';
     if (blocking === (phase.name === 'during')) return;
-    // Attribute frames dropped since the last sample to the phase that just ended.
+    // Attribute frames since the last sample to the phase that just ended.
     sample();
     phase = start(blocking ? 'during' : 'after');
     sample();

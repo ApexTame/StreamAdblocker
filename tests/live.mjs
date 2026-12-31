@@ -234,14 +234,17 @@ async function checkTwitchBreak(page, started) {
     report = await read();
   }
 
-  const details = report.phases.map(({ name, heights, waits, dropped, latency }) => {
+  const details = report.phases.map(({ name, heights, waits, frames, dropped, latency }) => {
     const resolution = heights.map((height) => `${height}p`).join(' → ') || 'no frames';
     const lag = latency === null ? 'unavailable' : `${latency.toFixed(1)}s`;
     const label = report.phases.length === 1 ? 'playback' : name;
-    return `${label} ${resolution}, ${waits} waits, ${dropped} dropped frames, latency ${lag}`;
+    const drops = frames
+      ? `${dropped}/${frames} dropped frames (${((100 * dropped) / frames).toFixed(2)}%)`
+      : 'no frames counted';
+    return `${label} ${resolution}, ${waits} waits, ${drops}, latency ${lag}`;
   });
   if (report.phases.length === 1) details.push('no Twitch break observed');
-  const summary = details.join(' / ');
+  const summary = `Chromium ${page.context().browser().version()} / ${details.join(' / ')}`;
   const last = report.phases.at(-1);
   check(recovered(), `break observation timed out / ${summary}`);
   for (const phase of report.phases) {

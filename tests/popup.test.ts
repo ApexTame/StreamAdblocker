@@ -10,6 +10,7 @@ import { nextPauseChange, readPause, setPause } from '../src/ui/popup/pause.ts';
 import {
   canTogglePower,
   isBlockingHere,
+  powerChange,
   sameTarget,
   setBlockingHere,
   targetForTab,
@@ -79,6 +80,7 @@ test('unresolved, failed and navigating targets cannot change the scope of power
     { platform: 'twitch', channel: 'demo', status: { ...status, state: 'subscribed' } },
   ] as const) {
     assert.equal(canTogglePower(target), false);
+    assert.equal(powerChange(settings, target, 'off'), undefined);
     assert.equal(setBlockingHere(settings, false, target), settings);
     assert.equal(setBlockingHere(settings, true, target), settings);
   }
@@ -101,14 +103,16 @@ test('a power or reload action cannot follow a new tab or a new route', () => {
 
 test('the big button turns blocking off and on for what the tab shows', () => {
   const creator = 'UC' + 'c'.repeat(22);
-  for (const [tab, off] of [
+  for (const [tab, off, key] of [
     [
       { platform: 'kick', channel: 'streamer', status },
       { ...settings, kick: { ...settings.kick, whitelist: ['streamer'] } },
+      'streamer',
     ],
     [
       { platform: 'youtube', channel: 'dQw4w9WgXcQ', status: { ...status, creatorId: creator } },
       { ...settings, youtube: { ...settings.youtube, whitelist: [creator] } },
+      creator,
     ],
     [
       { platform: 'youtube', channel: undefined, status: { ...status, creatorId: creator } },
@@ -126,6 +130,21 @@ test('the big button turns blocking off and on for what the tab shows', () => {
     assert.equal(isBlockingHere(settings, tab), true);
     const disabled = setBlockingHere(settings, false, tab);
     assert.deepEqual(disabled, off);
+    const change = { type: 'channel', platform: tab.platform, key };
+    const site = { type: 'blocking', platform: tab.platform };
+    assert.deepEqual(
+      powerChange(settings, tab, 'off'),
+      key ? { ...change, allowed: true } : { ...site, on: false },
+    );
+    assert.deepEqual(
+      powerChange(disabled, tab, 'on'),
+      key ? { ...change, allowed: false } : { ...site, on: true },
+    );
+    assert.deepEqual(powerChange(setPause(settings, tab.platform, UNTIL_RESUMED), tab, 'resume'), {
+      type: 'pause',
+      platform: tab.platform,
+      until: 0,
+    });
     assert.deepEqual(parseSettings(disabled), off);
     assert.equal(isBlockingHere(disabled, tab), false);
     assert.deepEqual(setBlockingHere(disabled, true, tab), settings);
@@ -135,19 +154,31 @@ test('the big button turns blocking off and on for what the tab shows', () => {
   const tab = { platform: 'twitch', channel: 'demo', status } as const;
   const allowed = setBlockingHere(settings, false, tab);
   assert.deepEqual(allowed, { ...settings, whitelist: ['demo'] });
+  assert.deepEqual(powerChange(allowed, tab, 'on'), {
+    type: 'channel',
+    platform: 'twitch',
+    key: 'demo',
+    allowed: false,
+  });
+  assert.equal(powerChange(setPause(allowed, 'twitch', UNTIL_RESUMED), tab, 'on'), undefined);
   assert.equal(isBlockingHere(allowed, { ...tab, platform: 'kick' }), true);
   const noFilters = { ...settings, stream: false, display: false, whitelist: ['demo'] };
   const nothing = setPlatformEnabled(noFilters, 'twitch', false);
+  assert.equal(powerChange(noFilters, tab, 'on'), undefined);
+  assert.equal(powerChange(nothing, tab, 'on'), undefined);
   assert.deepEqual(setBlockingHere(nothing, true, tab), settings);
 });
 
 test('global power reflects effective filters and can resume all sites', () => {
+  const power = { type: 'blocking', platform: 'all' };
+  assert.deepEqual(powerChange(settings, 'all', 'off'), { ...power, on: false });
   const allOff = setBlockingHere(settings, false, 'all');
   assert.equal(isBlockingHere(allOff, 'all'), false);
   assert.ok(PLATFORMS.every(({ id }) => !allOff.platforms[id]));
   assert.deepEqual(setBlockingHere(allOff, true, 'all'), settings);
   const paused = PLATFORMS.reduce((next, { id }) => setPause(next, id, UNTIL_RESUMED), settings);
   assert.equal(isBlockingHere(paused, 'all'), false);
+  assert.deepEqual(powerChange(paused, 'all', 'on'), { ...power, on: true });
   assert.deepEqual(setBlockingHere(paused, true, 'all'), settings);
   const noFilters = {
     ...settings,
@@ -159,6 +190,7 @@ test('global power reflects effective filters and can resume all sites', () => {
     youtube: { ...settings.youtube, video: false, banners: false },
   };
   assert.equal(isBlockingHere(noFilters, 'all'), false);
+  assert.deepEqual(powerChange(noFilters, 'all', 'on'), { ...power, on: true });
   assert.equal(isBlockingHere({ ...noFilters, display: true }, 'all'), true);
   assert.deepEqual(setBlockingHere(noFilters, true, 'all'), { ...settings, indicator: true });
   const noDisplay = { ...settings, display: false };
@@ -285,6 +317,73 @@ test('reload advice distinguishes the affected tab from another tab on the same 
     async (_, hooks) => hooks,
   );
   assert.equal(styles, undefined);
+});
+
+test('reload checks share exception lookups but probe each affected tab with its own filters', async () => {
+  let reads = 0;
+  const tracked = (keys: string[]) =>
+    new Proxy(keys, {
+      get(target, key, receiver) {
+        if (key === '0') reads++;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+  const before = { ...settings, display: false, whitelist: tracked(['kept', 'removed']) };
+  const after = { ...settings, whitelist: tracked(['kept', 'added']) };
+  const paths = ['kept', 'removed', 'added', 'popout/removed/chat', 'directory'];
+  const tabs = Array.from({ length: 64 }, (_, id) => ({
+    id,
+    url: 'https://www.twitch.tv/' + (paths[id] ?? 'other' + id),
+    discarded: false,
+  }));
+  const probes: number[] = [];
+  const query = async () => tabs;
+  const result = await findReloadTarget(before, after, tabs[1]!, query, async (id, hooks) => {
+    probes.push(id);
+    return hooks;
+  });
+  assert.ok(reads <= 4, 'exception scans must not grow with the number of open tabs');
+  assert.deepEqual(probes, [1, ...tabs.slice(3).map(({ id }) => id)]);
+  assert.deepEqual([...result!.pages.keys()], [1, 3]);
+});
+
+test('only removing an exception can require a tab query when the filters stay the same', async () => {
+  const before = { ...settings, whitelist: ['first', 'second'] };
+  for (const whitelist of [
+    ['first', 'second', 'third'],
+    ['second', 'first'],
+    ['second', 'third'],
+  ]) {
+    let queried = false;
+    const query = async () => {
+      queried = true;
+      return [];
+    };
+    await findReloadTarget(before, { ...settings, whitelist }, { id: 1, url: undefined }, query);
+    assert.equal(queried, !whitelist.includes('first'));
+  }
+});
+
+test('only the current YouTube tab can use a removed creator exception', async () => {
+  const creatorId = 'UC' + 'a'.repeat(22);
+  const before = setChannelAllowed(settings, 'youtube', creatorId, true);
+  const active = {
+    id: 1,
+    url: 'https://www.youtube.com/watch?v=video123',
+    creatorId,
+    discarded: false,
+  };
+  const query = async () => [active, { ...active, id: 2 }];
+  const probes: number[] = [];
+  const probe = async (id: number) => {
+    probes.push(id);
+    return true;
+  };
+  const result = await findReloadTarget(before, settings, active, query, probe);
+  assert.deepEqual(result, { platform: 'youtube', pages: new Map([[1, active.url]]) });
+  const stale = { ...active, url: 'https://www.youtube.com/shorts/video456' };
+  assert.equal(await findReloadTarget(before, settings, stale, query, probe), undefined);
+  assert.deepEqual(probes, [1]);
 });
 
 test('an already hooked Kick player restarts only for a matching playback filter', async () => {

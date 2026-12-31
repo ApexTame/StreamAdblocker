@@ -9,28 +9,31 @@ import {
   serveStatus,
   watchNavigation,
 } from '../../../shared/bridge.ts';
+import { createWhitelistUpdate } from '../../../shared/pageSettings.ts';
 import { isRecord } from '../../../shared/record.ts';
 import { isActivity, sanitizeSavedSec } from '../../../shared/types.ts';
 import { isTrustedYouTubeAvatarUrl, isYouTubeCreatorId, youtubeIdFromUrl } from '../channel.ts';
 
-const OWNER_NAME_SELECTORS = [
-  'ytd-watch-metadata #owner ytd-channel-name a',
-  'ytd-video-owner-renderer #channel-name a',
-  '#owner #channel-name a',
-  '#upload-info #channel-name a',
-  'ytd-reel-player-header-renderer #channel-name a',
-  'ytd-watch-metadata ytd-channel-name yt-formatted-string',
-  'ytd-channel-name a',
+type OwnerSelector = [container: string, descendant: string];
+
+const OWNER_NAME_SELECTORS: OwnerSelector[] = [
+  ['#owner', 'ytd-watch-metadata :scope ytd-channel-name a'],
+  ['#channel-name', 'ytd-video-owner-renderer :scope a'],
+  ['#channel-name', '#owner :scope a'],
+  ['#channel-name', '#upload-info :scope a'],
+  ['#channel-name', 'ytd-reel-player-header-renderer :scope a'],
+  ['ytd-channel-name', 'ytd-watch-metadata :scope yt-formatted-string'],
+  ['ytd-channel-name', 'a'],
 ];
 
-const OWNER_AVATAR_SELECTORS = [
-  'ytd-watch-metadata #owner #avatar img',
-  'ytd-video-owner-renderer #avatar img',
-  '#owner #avatar img',
-  'ytd-video-owner-renderer img',
-  'ytd-reel-player-header-renderer img',
-  '#channel-header-container img#img',
-  'yt-decorated-avatar-view-model img',
+const OWNER_AVATAR_SELECTORS: OwnerSelector[] = [
+  ['#owner', 'ytd-watch-metadata :scope #avatar img'],
+  ['#avatar', 'ytd-video-owner-renderer :scope img'],
+  ['#owner', ':scope #avatar img'],
+  ['ytd-video-owner-renderer', 'img'],
+  ['ytd-reel-player-header-renderer', 'img'],
+  ['#channel-header-container', 'img#img'],
+  ['yt-decorated-avatar-view-model', 'img'],
 ];
 
 const knownAuthors = new Map<string, string>();
@@ -60,9 +63,10 @@ function currentCreator(): string | undefined {
   return channel ? knownCreators.get(channel) : undefined;
 }
 
+const whitelistUpdate = createWhitelistUpdate();
 const settingsWatcher = createSettingsWatcher(
   'youtube',
-  (settings, paused) => {
+  (settings, paused, includeList) => {
     tracker.sync();
     const active = settings.platforms.youtube;
     const creatorId = currentCreator();
@@ -78,7 +82,7 @@ const settingsWatcher = createSettingsWatcher(
           paused,
           video,
           banners,
-          whitelist: settings.youtube.whitelist,
+          ...whitelistUpdate(settings.youtube.whitelist, includeList),
         },
       },
       location.origin,
@@ -140,31 +144,43 @@ window.addEventListener('message', (event) => {
   tracker.record(activity);
 });
 
+// YouTube repeats IDs. Keep every container in document order and use item() so
+// a match near the top doesn't force the browser to count the entire collection.
+function* ownerElements<T extends Element>(selectors: OwnerSelector[]): Generator<T> {
+  for (const [container, descendant] of selectors) {
+    const roots = container.startsWith('#')
+      ? document.querySelectorAll(container)
+      : document.getElementsByTagName(container);
+    for (let i = 0; ; i++) {
+      const root = roots.item(i);
+      if (!root) break;
+      yield* root.querySelectorAll<T>(descendant);
+    }
+  }
+}
+
 function readYouTubeDisplayName(id: string): string | undefined {
   const cached = knownAuthors.get(id);
   if (cached) return cached;
 
-  for (const selector of OWNER_NAME_SELECTORS) {
-    for (const el of document.querySelectorAll<HTMLElement>(selector)) {
-      const text = el.textContent?.trim();
-      if (text && text.length <= 100) return text;
-    }
+  for (const el of ownerElements(OWNER_NAME_SELECTORS)) {
+    const text = el.textContent?.trim();
+    if (text && text.length <= 100) return text;
   }
 
-  const microdata = document
-    .querySelector<HTMLLinkElement>('span[itemprop="author"] link[itemprop="name"]')
-    ?.getAttribute('content')
-    ?.trim();
-  if (microdata && microdata.length <= 100) return microdata;
+  for (const link of document.getElementsByTagName('link')) {
+    if (!link.matches('span[itemprop="author"] link[itemprop="name"]')) continue;
+    const microdata = link.getAttribute('content')?.trim();
+    if (microdata && microdata.length <= 100) return microdata;
+    break;
+  }
 
   return cleanYouTubeTabTitle(document.title);
 }
 
 function readYouTubeAvatar(): string | undefined {
-  for (const selector of OWNER_AVATAR_SELECTORS) {
-    for (const img of document.querySelectorAll<HTMLImageElement>(selector)) {
-      if (img.src && isTrustedYouTubeAvatarUrl(img.src)) return img.src;
-    }
+  for (const img of ownerElements<HTMLImageElement>(OWNER_AVATAR_SELECTORS)) {
+    if (img.src && isTrustedYouTubeAvatarUrl(img.src)) return img.src;
   }
   return undefined;
 }
@@ -179,12 +195,12 @@ function readYouTubeChannelInfo(id?: string): { avatar?: string; displayName?: s
   };
 }
 
-serveStatus(() => {
+serveStatus((badgeOnly) => {
   const id = tracker.sync();
   return {
     ...tracker.current(),
     creatorId: currentCreator(),
     adPlaying: false,
-    ...readYouTubeChannelInfo(id),
+    ...(badgeOnly ? {} : readYouTubeChannelInfo(id)),
   };
 }, settingsWatcher.hooked);

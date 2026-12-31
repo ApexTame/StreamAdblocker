@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import test, { describe, it } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
+import { isCsaiOrVodAd, type AdHost } from '../src/api/Twitch/gql.ts';
 import { installCsaiXhrBlocker } from '../src/platforms/Twitch/content/xhrBlock.ts';
 import { installHermesObserver } from '../src/platforms/Twitch/content/hermesHook.ts';
 import {
@@ -15,11 +16,38 @@ import { installGlobals, mockBridge, MockXhr } from './browser.ts';
 
 const ad = 'https://edge.ads.twitch.tv/v1/ad';
 
+test('clean Twitch XHRs skip policy checks and ad requests use the route at send time', (t) => {
+  class Xhr extends MockXhr {}
+  installGlobals(t, { XMLHttpRequest: Xhr, ProgressEvent: Event });
+  let path = '/demo';
+  const shouldBlock = t.mock.fn((host: AdHost) => isCsaiOrVodAd(host, () => path));
+  installCsaiXhrBlocker({ shouldBlock, onBlocked() {} });
+  const xhr = new Xhr();
+  xhr.open('GET', ad);
+  for (const url of ['/api/events', 'https://gql.twitch.tv/gql', 'https://example.org/other']) {
+    xhr.open('GET', url);
+    xhr.send();
+  }
+  assert.equal(xhr.sends, 3);
+  assert.equal(shouldBlock.mock.callCount(), 0);
+
+  const amazon = 'https://aax.amazon-adsystem.com/e/dtb/bid';
+  xhr.open('GET', amazon);
+  path = '/videos/12345';
+  xhr.send();
+  assert.equal(xhr.status, 200);
+  assert.equal(xhr.sends, 3);
+  xhr.open('GET', amazon);
+  path = '/demo';
+  xhr.send();
+  assert.equal(xhr.sends, 4);
+});
+
 test('reopening or aborting a synthetic Twitch XHR cancels its remaining events and removes overrides', async (t) => {
   class Xhr extends MockXhr {}
   installGlobals(t, { XMLHttpRequest: Xhr, ProgressEvent: Event });
   let paused = false;
-  installCsaiXhrBlocker({ shouldBlock: (url) => !paused && url === ad, onBlocked() {} });
+  installCsaiXhrBlocker({ shouldBlock: () => !paused, onBlocked() {} });
   const xhr = new Xhr();
   const events = xhr.trackEvents();
   xhr.open('GET', ad);
@@ -125,12 +153,14 @@ test(
       const [update] = await once(port!, 'message');
       if ('allowed' in update) await once(port!, 'message');
     };
+    let settingsRevision = 0;
     const set = (patch: object) =>
       send({
         twitchAdblockerSettings: {
+          revision: ++settingsRevision,
           paused: false,
           stream: true,
-          whitelist: [],
+          ...(Object.hasOwn(patch, 'reuseWhitelist') ? {} : { whitelist: [] }),
           indicator: false,
           ...patch,
         },
@@ -217,6 +247,19 @@ test(
     await checkAds(true);
     await set({});
 
+    await set({ whitelist: ['preview'] });
+    const reuseWhitelist = settingsRevision;
+    await set({ paused: true, reuseWhitelist });
+    await checkAds(true);
+    await set({ reuseWhitelist });
+    await checkAds(false);
+    location.pathname = '/preview';
+    page.dispatchEvent(new Event('popstate'));
+    await once(port, 'message');
+    await checkAds(true);
+    await set({});
+    await checkAds(false);
+
     for (const url of [
       'https://player.twitch.tv/?channel=preview',
       'https://www.twitch.tv/popout/demo/player',
@@ -284,6 +327,41 @@ test(
     await Promise.all([assert.rejects(pending, { name: 'AbortError' }), aborted]);
     await setImmediate();
     assert.equal(activity.at(-1), 'idle');
+
+    // Loads that no poll waits for any more end with the settings or page they started under.
+    let loads: AbortSignal[] = [];
+    startProbe = (load) => loads.push(load);
+    const visit = async (path: string) => {
+      const changed = once(port!, 'message');
+      location.href = 'https://www.twitch.tv/' + path;
+      page.dispatchEvent(new Event('popstate'));
+      await changed;
+    };
+    const changes: Record<string, [change: () => unknown, back: () => unknown]> = {
+      pause: [() => set({ paused: true }), () => set({})],
+      disable: [() => set({ stream: false }), () => set({})],
+      whitelist: [() => set({ whitelist: ['demo'] }), () => set({})],
+      'channel change': [() => visit('preview'), () => visit('demo')],
+    };
+    for (const [name, [change, back]] of Object.entries(changes)) {
+      loads = [];
+      for (const read of readers) await (await read(master)).text();
+      while (loads.length < 2) await setImmediate();
+      const running = loads;
+      assert.ok(running.every((load) => !load.aborted));
+      await change();
+      for (let i = 0; i < 100 && running.some((load) => !load.aborted); i++) await setImmediate();
+      assert.ok(
+        running.every((load) => load.aborted),
+        name,
+      );
+      await back();
+    }
+    loads = [];
+    await (await fetch(master)).text();
+    while (!loads.length) await setImmediate();
+    player.terminate();
+    assert.ok(loads.every((load) => load.aborted));
   },
 );
 

@@ -94,3 +94,13 @@ export function isYouTubeFeedApiUrl(raw: string, base?: string): boolean {
   const kind = classifyYouTubeRequest(raw, base);
   return kind === 'feed' || kind === 'watch';
 }
+
+export function isYouTubeChatOrLogUrl(raw: string): boolean {
+  const url = parseUrl(raw);
+  if (!url || !isYouTubeHost(url.hostname)) return false;
+  return (
+    url.pathname === '/youtubei/v1/log_event' ||
+    url.pathname === '/youtubei/v1/live_chat/get_live_chat' ||
+    url.pathname === '/youtubei/v1/live_chat/get_live_chat_replay'
+  );
+}

@@ -1,3 +1,5 @@
+import type { VerifiedLiveMaster } from '../../../api/Kick/liveSource.ts';
+
 export const KICK_AD_DOMAINS: readonly string[] = [
   '2mdn.net',
   'adservice.google.com',
@@ -31,6 +33,7 @@ export interface KickWorkerSettings {
   blockLiveAds: boolean;
   blockVodAds: boolean;
   channel: string;
+  verifiedMaster?: VerifiedLiveMaster;
 }
 
 export interface KickWorkerReport {
@@ -72,12 +75,14 @@ export function replaceResponseBody(
     headers.delete(name);
   }
   headers.set('content-type', contentType);
+  // Capturing the original Response in clone() also retains its unread playlist body.
+  const { url, redirected, type } = response;
   const preserveMetadata = (replacement: Response): Response => {
     const clone = replacement.clone.bind(replacement);
     Object.defineProperties(replacement, {
-      url: { value: response.url },
-      redirected: { value: response.redirected },
-      type: { value: response.type },
+      url: { value: url },
+      redirected: { value: redirected },
+      type: { value: type },
       clone: { value: (): Response => preserveMetadata(clone()) },
     });
     return replacement;

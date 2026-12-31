@@ -32,8 +32,51 @@ export function addedFilters(
   id: PlatformId,
   key?: string,
 ): PlatformOption[] {
-  const before = new Set(activeFilters(opened, id, key).map((option) => option.id));
-  return activeFilters(settings, id, key).filter((option) => !before.has(option.id));
+  const after = activeFilters(settings, id, key);
+  if (!after.length) return [];
+  const sameList = key !== undefined && allowList(opened, id) === allowList(settings, id);
+  const before = activeFilters(opened, id, sameList ? undefined : key);
+  return after.filter((option) => !before.some((old) => old.id === option.id));
+}
+
+function hasRemovedException(opened: Settings, settings: Settings, id: PlatformId): boolean {
+  const before = allowList(opened, id);
+  const after = allowList(settings, id);
+  if (!before?.length || before === after) return false;
+  // Settings contain unique keys. Common edits remove a key or append to the list.
+  if (!after || before.length > after.length) return true;
+  const first = before.findIndex((key, i) => key !== after[i]);
+  if (first === -1) return false;
+  if (!after.includes(before[first]!)) return true;
+  const allowed = new Set(after);
+  return before.some((key) => !allowed.has(key));
+}
+
+type FiltersByKey = Map<string | undefined, PlatformOption[]>;
+
+function setTabFilters(
+  opened: Settings,
+  settings: Settings,
+  id: PlatformId,
+  byKey: FiltersByKey,
+): void {
+  if (byKey.size <= 1) {
+    for (const key of byKey.keys()) byKey.set(key, addedFilters(opened, settings, id, key));
+    return;
+  }
+
+  const added = addedFilters(opened, settings, id);
+  for (const key of byKey.keys()) byKey.set(key, added);
+
+  // A former exception starts every active filter. A current exception always wins.
+  const before = allowList(opened, id);
+  const after = allowList(settings, id);
+  if (before?.length && before !== after) {
+    const all = activeFilters(settings, id);
+    if (!all.length) return;
+    for (const key of before) if (byKey.has(key)) byKey.set(key, all);
+  }
+  for (const key of after ?? []) if (byKey.has(key)) byKey.set(key, []);
 }
 
 async function lacksScripts(tabId: number, needsHooks: boolean): Promise<boolean> {
@@ -75,26 +118,32 @@ export async function findReloadTarget(
   query = (): Promise<OpenTab[]> => api.tabs.query({}),
   probe = lacksScripts,
 ): Promise<ReloadTarget | undefined> {
-  const sitesToCheck = PLATFORMS.filter(({ id }) => {
-    if (addedFilters(opened, settings, id).length) return true;
-    const before = allowList(opened, id);
-    const after = allowList(settings, id);
-    if (!before?.length || before === after) return false;
-    const allowed = new Set(after);
-    return before.some((key) => !allowed.has(key));
-  });
-  if (!sitesToCheck.length) return;
+  const sites = new Map<PlatformId, FiltersByKey>();
+  for (const { id } of PLATFORMS) {
+    if (addedFilters(opened, settings, id).length || hasRemovedException(opened, settings, id)) {
+      sites.set(id, new Map());
+    }
+  }
+  if (!sites.size) return;
 
-  const pages = await query();
+  const pages = [];
+  for (const { id, url, discarded } of await query()) {
+    if (id === undefined || discarded || !url) continue;
+    const platform = platformFromUrl(url);
+    if (!platform) continue;
+    const byKey = sites.get(platform);
+    if (!byKey) continue;
+    const current = id === active.id && url === active.url;
+    const channel = channelFromUrl(platform, url);
+    const key = allowListKey(platform, channel, current ? active.creatorId : undefined);
+    byKey.set(key, []);
+    pages.push({ id, url, platform, current, channel, key, byKey });
+  }
+  for (const [id, byKey] of sites) setTabFilters(opened, settings, id, byKey);
+
   const targets = await Promise.all(
-    pages.map(async ({ id, url, discarded }) => {
-      if (id === undefined || discarded || !url) return;
-      const platform = platformFromUrl(url);
-      if (!platform || !sitesToCheck.some((site) => site.id === platform)) return;
-      const current = id === active.id && url === active.url;
-      const channel = channelFromUrl(platform, url);
-      const key = allowListKey(platform, channel, current ? active.creatorId : undefined);
-      const filters = addedFilters(opened, settings, platform, key);
+    pages.map(async ({ id, url, platform, current, channel, key, byKey }) => {
+      const filters = byKey.get(key)!;
       if (!filters.length) return;
       if (!channel || !needsRestart(platform, url, filters)) {
         const needsHooks = filters.some(({ stylesOnly }) => !stylesOnly);

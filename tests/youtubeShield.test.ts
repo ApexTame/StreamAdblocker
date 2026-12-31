@@ -56,6 +56,7 @@ function setup(
   };
   const inner = { ...error, style: { display: 'flex' } };
   const flexy = {
+    localName: 'ytd-watch-flexy',
     isConnected: true,
     hasAttribute: () => state.unavailable,
     removeAttribute: () => {
@@ -64,6 +65,7 @@ function setup(
   };
   const load = (id: string, start?: number) => loads.push([id, start, state.mode]);
   const player = {
+    contains: () => false,
     classList: { contains: (name: string) => name === 'ad-showing' && state.ad },
     querySelector(selector: string) {
       if (selector.startsWith('video')) return state.video;
@@ -82,7 +84,13 @@ function setup(
     getElementById: (id: string) =>
       id === 'movie_player' ? player : id === 'error-screen' && state.error ? error : null,
     querySelector: (selector: string) => (selector === 'ytd-watch-flexy' ? flexy : null),
+    querySelectorAll: () => [],
+    createTreeWalker: ({ firstElementChild }: { firstElementChild: unknown }) => {
+      const children = [firstElementChild].values();
+      return { nextNode: () => children.next().value };
+    },
   });
+  let notify: (records: unknown[]) => void;
   let shield: ReturnType<typeof startYouTubePlayerShield> | undefined;
   t.after(() => {
     shield?.stop();
@@ -91,8 +99,13 @@ function setup(
   installGlobals(t, {
     document,
     window: globalThis,
+    HTMLElement: class {},
+    NodeFilter: { SHOW_ELEMENT: 1 },
     getComputedStyle: (element: HTMLElement) => element.style,
     MutationObserver: class {
+      constructor(callback: typeof notify) {
+        notify = callback;
+      }
       observe() {}
       disconnect() {}
     },
@@ -115,6 +128,14 @@ function setup(
   return {
     state,
     player,
+    document,
+    flexy,
+    insert: (...addedNodes: unknown[]) =>
+      notify([{ type: 'childList', target: document, addedNodes }]),
+    move: (node: unknown, times: number) => {
+      const record = { type: 'childList', target: document, addedNodes: [node] };
+      notify(Array.from({ length: times }, () => record));
+    },
     error,
     inner,
     events,
@@ -134,6 +155,122 @@ function setup(
     tick: (ms: number) => t.mock.timers.tick(ms),
   };
 }
+
+test('chat and progress changes keep player checks without repeating missing page searches', (t) => {
+  const { document, flexy, state, player, insert, start, tick } = setup(t);
+  let mounted = false;
+  const query = t.mock.method(document, 'querySelector', (selector: string) =>
+    mounted && selector === 'ytd-watch-flexy' ? flexy : null,
+  );
+  start();
+  assert.equal(query.mock.callCount(), 2);
+  for (let i = 0; i < 5; i++) {
+    insert({ localName: 'span', firstElementChild: {} }, {});
+    tick(1000);
+  }
+  assert.equal(query.mock.callCount(), 2);
+  assert.equal(player.getPlayerResponse.mock.callCount(), 6);
+
+  mounted = state.unavailable = true;
+  insert({ localName: 'section', firstElementChild: flexy });
+  tick(1000);
+  assert.equal(state.unavailable, false);
+});
+
+test('a nested enforcement after an urgent mutation is found and a new dialog is immediate', async (t) => {
+  const { document, insert, start, tick } = setup(t);
+  const enforcement = {
+    localName: 'ytd-enforcement-message-view-model',
+    closest: () => null,
+    remove: t.mock.fn(),
+  };
+  let mounted = false;
+  t.mock.method(document, 'querySelector', (selector: string) =>
+    mounted && selector === enforcement.localName ? enforcement : null,
+  );
+  start();
+  mounted = true;
+  insert(
+    { localName: 'yt-playability-error-supported-renderers' },
+    { localName: 'section', firstElementChild: enforcement },
+  );
+  await Promise.resolve();
+  tick(1000);
+  assert.equal(enforcement.remove.mock.callCount(), 1);
+
+  mounted = false;
+  insert();
+  tick(1000);
+  mounted = true;
+  insert({ localName: 'tp-yt-paper-dialog' });
+  await Promise.resolve();
+  assert.equal(enforcement.remove.mock.callCount(), 2);
+});
+
+test('feed cards stay local across checks and repeated moves share one search budget', (t) => {
+  const { document, insert, move, start, tick, flexy, state } = setup(t);
+  let mounted = false;
+  const findFlexy = (selector: string) => (mounted && selector === flexy.localName ? flexy : null);
+  const query = t.mock.method(document, 'querySelector', findFlexy);
+  const size = 70;
+  t.mock.method(document, 'createTreeWalker', () => {
+    let remaining = size;
+    return { nextNode: () => (remaining-- > 0 ? {} : null) };
+  });
+  const card = {
+    localName: 'section',
+    firstElementChild: {},
+    getElementsByTagName: () => ({ length: size, item: (i: number) => (i < size ? {} : null) }),
+    querySelector: t.mock.fn(findFlexy),
+  };
+  start();
+  query.mock.resetCalls();
+  for (let i = 0; i < 32; i++) {
+    insert(card);
+    tick(1000);
+  }
+  assert.equal(query.mock.callCount(), 0);
+
+  move(card, 100);
+  tick(1000);
+  assert.equal(query.mock.callCount(), 0);
+
+  card.querySelector.mock.resetCalls();
+  for (let i = 0; i < 1000; i++) insert(card);
+  assert.ok(card.querySelector.mock.callCount() < 1000);
+  assert.equal(query.mock.callCount(), 0);
+  tick(1000);
+  assert.equal(query.mock.callCount(), 2);
+
+  mounted = state.unavailable = true;
+  insert(card);
+  tick(1000);
+  assert.equal(state.unavailable, false);
+});
+
+test('a large subtree defers the search without traversing the entire insertion', (t) => {
+  const { document, insert, start, tick } = setup(t);
+  const query = t.mock.method(document, 'querySelector');
+  let visited = 0;
+  const nextNode = () => (++visited < 1000 ? {} : null);
+  t.mock.method(document, 'createTreeWalker', () => ({ nextNode }));
+  start();
+  query.mock.resetCalls();
+  insert({
+    localName: 'section',
+    firstElementChild: {},
+    getElementsByTagName: () => ({
+      item: (i: number) => (i < 100_000 ? {} : null),
+      get length() {
+        return assert.fail('counted an entire large subtree');
+      },
+    }),
+  });
+  assert.ok(visited < 1000);
+  assert.equal(query.mock.callCount(), 0);
+  tick(1000);
+  assert.equal(query.mock.callCount(), 1);
+});
 
 test('one ad retries skip without counting again or writing audio settings across video swaps', (t) => {
   const { state, start, events, tick, click, makeVideo, update } = setup(t, {

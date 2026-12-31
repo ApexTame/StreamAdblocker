@@ -94,17 +94,17 @@ test('rewritePeacockBrowserConfig disables adInsertion and SLE preroll without b
     ],
   };
 
-  const rewritten = rewritePeacockBrowserConfig(JSON.stringify(config));
-  assert.equal(rewritten.modified, true);
+  const rewritten = rewritePeacockBrowserConfig(config);
+  assert.ok(rewritten);
+  assert.equal(config.default.requestSlePreroll, true);
+  assert.equal(config.default.addons.adInsertion.enabled, true);
+  assert.equal(config.deviceMatchers[0]!.config.default.addons.adInsertion.enabled, true);
   const disabled = { enabled: false, forceDisableAdInsertion: true };
   config.default.requestSlePreroll = false;
   Object.assign(config.default.addons.adInsertion, disabled);
   Object.assign(config.deviceMatchers[0]!.config.default.addons.adInsertion, disabled);
-  assert.deepEqual(JSON.parse(rewritten.text), config);
-  assert.deepEqual(rewritePeacockBrowserConfig(rewritten.text), {
-    text: rewritten.text,
-    modified: false,
-  });
+  assert.deepEqual(rewritten, config);
+  assert.equal(rewritePeacockBrowserConfig(rewritten), undefined);
 });
 
 test('rewritePeacockPlayout disables DAI flags while keeping clean origin CDN and DRM intact', () => {
@@ -129,25 +129,26 @@ test('rewritePeacockPlayout disables DAI flags while keeping clean origin CDN an
     bookmark: { position: 120 },
   };
 
-  const result = rewritePeacockPlayout(JSON.stringify(playout));
-  assert.equal(result.blocked, true);
-  assert.deepEqual(JSON.parse(result.text), {
+  const result = rewritePeacockPlayout(playout);
+  assert.ok(result);
+  assert.equal(playout.adInstructions.dai_PreRollEnabled, 'true');
+  assert.deepEqual(result, {
     ...playout,
     adInstructions: { dai_PreRollEnabled: 'false', dai_MidRollEnabled: 'false' },
   });
-  assert.deepEqual(rewritePeacockPlayout(result.text), { text: result.text, blocked: false });
+  assert.equal(rewritePeacockPlayout(result), undefined);
 
-  const implicit = rewritePeacockPlayout('{"thirdParties":{"FREEWHEEL":{}}}');
-  assert.equal(implicit.blocked, true);
-  for (const text of [
-    implicit.text,
-    '{"adInstructions":{"dai_PreRollEnabled":"false","dai_MidRollEnabled":"false"}}',
+  const implicit = rewritePeacockPlayout({ thirdParties: { FREEWHEEL: {} } });
+  assert.ok(implicit);
+  for (const payload of [
+    implicit,
+    { adInstructions: { dai_PreRollEnabled: 'false', dai_MidRollEnabled: 'false' } },
     '{',
-    '[]',
-    '{"adInstructions":[]}',
-    '{"thirdParties":{"FREEWHEEL":[]}}',
+    [],
+    { adInstructions: [] },
+    { thirdParties: { FREEWHEEL: [] } },
   ]) {
-    assert.deepEqual(rewritePeacockPlayout(text), { text, blocked: false });
+    assert.equal(rewritePeacockPlayout(payload), undefined);
   }
 });
 

@@ -41,7 +41,8 @@ const MINOR_SCAN_INTERVAL_MS = 1_000;
 const HIDDEN_MINOR_SCAN_INTERVAL_MS = 5_000;
 // Long pages take longer to scan, so scanning never uses more than this share of the time.
 const MAX_SCAN_SHARE = 1 / 20;
-const CHAT_MESSAGES_SELECTOR = '#chatroom-messages';
+const CHAT_MESSAGES_ID = 'chatroom-messages';
+const CHAT_MESSAGES_SELECTOR = `#${CHAT_MESSAGES_ID}`;
 const rootKeyCache = new WeakMap<Document, string>();
 const watchers = new WeakMap<Document, ReturnType<typeof createDocumentWatcher>>();
 
@@ -117,9 +118,12 @@ function createDocumentWatcher(doc: Document) {
 
     const root = getReactRoot(doc);
     if (root) {
+      // Kick mounts players and banners outside the message list, which SPA navigation can replace.
+      const messages = doc.getElementById(CHAT_MESSAGES_ID);
       const stack: ReactFiber[] = [root];
       while (stack.length) {
         const fiber = stack.pop()!;
+        if (messages && fiber.stateNode === messages) continue;
         // More than half of a page is other elements and wrappers, which no watcher looks for.
         if (typeof fiber.type === 'function' || fiber.type === 'video') {
           for (const sub of active) {

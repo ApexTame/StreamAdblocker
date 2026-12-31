@@ -42,4 +42,6 @@ npm run build
 - `release/stream-adblocker-firefox-mv3.zip` (Firefox Add-ons)
 - `release/stream-adblocker-source.zip` (Firefox AMO source review)
 
-Run `npm run test:live` to check playback on the real sites, and `npm run check` to lint, format-check, typecheck, run knip, run unit tests, and build both extensions.
+Run `npm run check` to lint, format-check, typecheck, run knip, run unit tests, and build both extensions.
+
+Before running `npm run test:live` on the real sites, install the matching Chromium build with `npx playwright-core install chromium`. Repeat this after upgrading Playwright. Browser versions can affect how many frames drop during playback.

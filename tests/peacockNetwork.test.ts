@@ -35,17 +35,21 @@ function fixture(t: TestContext) {
 
   class Xhr extends MockXhr {
     onHeaders?: () => void;
+    deferResponse = false;
     override send() {
       calls.push(this.responseURL);
       this.readyState = 2;
       this.onHeaders?.();
-      this.finish(RAW);
+      if (!this.deferResponse) this.finish(RAW);
     }
     get statusText() {
       return this.status === 200 ? 'OK' : '';
     }
     // Peacock reads these getters from the installed prototype.
     override get response() {
+      return super.response;
+    }
+    get nativeResponse() {
       return super.response;
     }
     override get responseText() {
@@ -68,6 +72,29 @@ function fixture(t: TestContext) {
 
   return { page, config, ctx, events, calls, messages, location, xhr: new Xhr() };
 }
+
+test('Peacock skips query hints on origin media but still catches normalized DAI paths', async (t) => {
+  const { page, ctx, calls, events, location, xhr } = fixture(t);
+  location.pathname = '/watch/playback/vod/1';
+  const getConfig = t.mock.method(ctx, 'getConfig');
+  installPeacockNetworkHook(ctx);
+  const cdn = 'https://media.cdn.peacocktv.com';
+  const segment = cdn + '/pub/global/video-1.m4s?ref=www.nbcuni.com';
+  const manifest = cdn + '/pub/global/master_cmaf.mpd?next=/dai/';
+  assert.equal(await (await page.fetch(segment)).text(), RAW);
+  xhr.open('GET', manifest);
+  xhr.send();
+  assert.equal(xhr.responseText, RAW);
+  assert.equal(getConfig.mock.callCount(), 0);
+
+  assert.equal((await page.fetch(cdn + '/pub/../dai/video-1.m4s')).status, 204);
+  xhr.open('GET', cdn + '/pub/%2e%2e/dai/master_cmaf.mpd');
+  xhr.send();
+  await Promise.resolve();
+  assert.equal(xhr.status, 204);
+  assert.deepEqual(calls, [segment, manifest]);
+  assert.deepEqual(events, [{ source: 'vod' }, { source: 'vod' }]);
+});
 
 test('Peacock generic ad servers require a matching session in selective mode and never guess a count', async (t) => {
   const { page, ctx, calls, events, config, location, xhr } = fixture(t);
@@ -206,6 +233,98 @@ test('Peacock XHR caches decoded results, reports once and releases overrides on
   );
 });
 
+test('Peacock JSON XHR shares the native timeline and replaces only the ad policy once complete', (t) => {
+  const { ctx, events, xhr } = fixture(t);
+  installPeacockNetworkHook(ctx);
+  const playout = {
+    adInstructions: { dai_PreRollEnabled: 'true', other: 'keep' },
+    timeline: Array.from({ length: 1800 }, (_, i) => ({ start: i * 4, duration: 4 })),
+    asset: { endpoints: [{ url: 'https://cdn.peacocktv.com/pub/test/master.mpd' }] },
+  };
+  xhr.deferResponse = true;
+  xhr.open('POST', PLAYOUT);
+  xhr.responseType = 'json';
+  xhr.send();
+  xhr.readyState = 3;
+  xhr.status = 200;
+  const partial = xhr.response;
+  assert.equal(partial, null);
+  assert.deepEqual(events, []);
+  xhr.finish(JSON.stringify(playout));
+  const original = xhr.nativeResponse as typeof playout;
+  const result = xhr.response as typeof playout;
+  assert.equal(xhr.response, result);
+  assert.equal(result.timeline, original.timeline);
+  assert.equal(result.asset, original.asset);
+  assert.deepEqual(result.adInstructions, { ...CLEAN, other: 'keep' });
+  assert.deepEqual(original.adInstructions, playout.adInstructions);
+  assert.deepEqual(events, [{ source: 'vod' }]);
+});
+
+test('Peacock leaves aborted, failed and clean JSON requests alone on a reused XHR', (t) => {
+  const { ctx, xhr, events, config } = fixture(t);
+  installPeacockNetworkHook(ctx);
+  xhr.deferResponse = true;
+  function start() {
+    xhr.open('POST', PLAYOUT);
+    xhr.responseType = 'json';
+    xhr.send();
+  }
+  start();
+  xhr.abort();
+  assert.equal(xhr.response, null);
+  assert.equal(Object.hasOwn(xhr, 'response'), false);
+  start();
+  xhr.finish(RAW, 500);
+  assert.equal(xhr.response, xhr.nativeResponse);
+  start();
+  xhr.finish(JSON.stringify({ adInstructions: CLEAN }));
+  assert.equal(xhr.response, xhr.nativeResponse);
+  start();
+  xhr.finish(RAW);
+  config.vod = false;
+  assert.equal(xhr.response, xhr.nativeResponse);
+  config.vod = true;
+  assert.equal(xhr.response, xhr.nativeResponse);
+  assert.deepEqual(events, []);
+});
+
+test('Peacock distinguishes a JSON config from empty and XML ad responses', (t) => {
+  const { ctx, xhr, events } = fixture(t);
+  installPeacockNetworkHook(ctx);
+  xhr.open('GET', CONFIG);
+  xhr.responseType = 'json';
+  xhr.send();
+  assert.deepEqual(xhr.response, { ...JSON.parse(RAW), default: { requestSlePreroll: false } });
+  assert.deepEqual(xhr.nativeResponse, JSON.parse(RAW));
+  for (const url of [AD, 'https://example.fwmrm.net/ad']) {
+    xhr.open('GET', url);
+    xhr.send();
+    assert.equal(xhr.response, null);
+  }
+  assert.deepEqual(events, []);
+});
+
+test('Peacock forwards partial JSON unchanged and propagates a fetch body abort', async (t) => {
+  const { page, ctx, events } = fixture(t);
+  const partial = RAW.slice(0, -1);
+  let response = new Response(partial, { status: 206 });
+  page.fetch = async () => response;
+  installPeacockNetworkHook(ctx);
+  assert.equal(await page.fetch(PLAYOUT), response);
+  assert.equal(await response.text(), partial);
+  response = new Response(
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(partial));
+        controller.error(new DOMException('Aborted', 'AbortError'));
+      },
+    }),
+  );
+  await assert.rejects(page.fetch(PLAYOUT), { name: 'AbortError' });
+  assert.deepEqual(events, []);
+});
+
 test('Peacock cancels stale synthetic XHR events on abort, reopen and reentrant load', async (t) => {
   const { ctx, xhr, calls, events, location } = fixture(t);
   location.pathname = '/watch/playback/live/1';
@@ -247,9 +366,28 @@ test('Peacock cancels stale synthetic XHR events on abort, reopen and reentrant 
   assert.deepEqual(events, [{ source: 'live' }]);
 });
 
-test('Peacock page ignores malformed settings during pause and coalesces SDK and network hits', async (t) => {
-  const { page, messages, location } = fixture(t);
+test('Peacock page respects saved settings, ignores malformed updates and coalesces SDK and network hits', async (t) => {
+  const { page, messages, location, xhr } = fixture(t);
+  const key = 'ta_peacock_settings_cache';
+  const cache = new Map([[key, JSON.stringify({ vod: false, live: true })]]);
+  Object.assign(page, {
+    localStorage: {
+      getItem: (name: string) => cache.get(name) ?? null,
+      setItem: (name: string, value: string) => cache.set(name, value),
+    },
+  });
   await import('../src/platforms/Peacock/content/page.ts');
+  const adsDisabled = { Browser: (item: unknown) => item === null };
+  const sdk = { propositionExtensions: { adsDisabled } };
+  Object.assign(page, { CVSDK: { CoreVideoSdk: sdk } });
+  const browser = sdk.propositionExtensions.adsDisabled.Browser;
+  assert.equal(browser({ type: 'VOD' }), false);
+  assert.equal(browser(null), true);
+  xhr.open('POST', PLAYOUT);
+  xhr.responseType = 'json';
+  xhr.send();
+  assert.equal(xhr.response, xhr.nativeResponse);
+
   function message(data: unknown, origin = location.origin) {
     page.dispatchEvent(Object.assign(new Event('message'), { source: page, origin, data }));
   }
@@ -264,10 +402,11 @@ test('Peacock page ignores malformed settings during pause and coalesces SDK and
   assert.deepEqual(messages, [{ peacockAdblockerGetSettings: true }]);
 
   message({ peacockAdblockerSettings: resume });
-  const adsDisabled = { Browser: (item: unknown) => item === null };
-  const sdk = { propositionExtensions: { adsDisabled } };
-  Object.assign(page, { CVSDK: { CoreVideoSdk: sdk } });
-  assert.equal(sdk.propositionExtensions.adsDisabled.Browser({ type: 'VOD' }), true);
+  assert.deepEqual(JSON.parse(cache.get(key)!), { vod: true, live: true });
+  assert.equal(browser({ type: 'VOD' }), true);
+  xhr.open('POST', PLAYOUT);
+  xhr.send();
+  assert.deepEqual(xhr.response, { adInstructions: CLEAN, default: { requestSlePreroll: true } });
   assert.deepEqual(JSON.parse(await (await page.fetch(PLAYOUT)).text()).adInstructions, CLEAN);
   assert.deepEqual(messages.slice(1), [
     {

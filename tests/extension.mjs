@@ -430,7 +430,7 @@ await context.route('https://**/*', async (route) => {
   if (url === cdn + 'fresh.m3u8') {
     return serve(clean + '\n#EXT-X-TWITCH-PREFETCH:' + cdn + 'adsquared/next.ts');
   }
-  if (url === avatarUrl) {
+  if (url === avatarUrl || url === 'https://yt3.ggpht.com/demo-avatar=s88') {
     return route.fulfill({
       body: Buffer.from(
         'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8b8AAAAASUVORK5CYII=',
@@ -689,6 +689,10 @@ try {
       expected,
     );
   }
+  assert.deepEqual(
+    await evaluate(worker, () => chrome.storage.local.get(['whitelist', 'platforms', 'youtube'])),
+    {},
+  );
 
   // The whole row belongs to the switch, and options of a platform that is off keep their state.
   for (const expected of [false, true]) {
@@ -1256,11 +1260,37 @@ try {
   assert.equal(youtubeChecks.recoveredUnavailable, false);
   assert.equal(youtubeChecks.recoveredErrorDisplay, 'none');
 
-  const openPopupFor = async (tabId, holdLookup = false) => {
+  const frameChecks = await evaluate(youtubePage, () => {
+    const frame = document.createElement('iframe');
+    frame.sandbox = 'allow-scripts';
+    frame.src = 'https://example.org/';
+    let windowReads = 0;
+    Object.defineProperty(frame, 'contentWindow', {
+      configurable: true,
+      get() {
+        windowReads++;
+        return null;
+      },
+    });
+    document.body.appendChild(frame);
+    frame.remove();
+    delete frame.contentWindow;
+
+    // Before the external navigation commits, scripts can borrow the blank frame's built-ins.
+    frame.sandbox.add('allow-same-origin');
+    document.body.insertBefore(frame, null);
+    const child = globalThis.frames[globalThis.length - 1];
+    const request = child.JSON.stringify({ context: {}, playbackContext: {} });
+    frame.remove();
+    return { windowReads, tagged: Boolean(JSON.parse(request).params) };
+  });
+  assert.deepEqual(frameChecks, { windowReads: 0, tagged: true });
+
+  const openPopupFor = async (tabId, { holdLookup, holdProfiles } = {}) => {
     const opened = await context.newPage();
     await opened.setViewportSize({ width: 340, height: 600 });
     await opened.addInitScript(
-      ({ tabId, holdLookup }) => {
+      ({ tabId, holdLookup, holdProfiles }) => {
         const query = chrome.tabs.query.bind(chrome.tabs);
         const ready = Promise.withResolvers();
         if (holdLookup) globalThis.releaseLookup = ready.resolve;
@@ -1272,13 +1302,31 @@ try {
           return [await chrome.tabs.get(tabId)];
         };
         globalThis.statusRequests = 0;
+        globalThis.profiles = [];
         const send = chrome.runtime.sendMessage.bind(chrome.runtime);
-        chrome.runtime.sendMessage = (message) => {
-          if (message.type === 'status') globalThis.statusRequests += 1;
-          return send(message);
+        chrome.runtime.sendMessage = async (message) => {
+          if (message.type !== 'status') return send(message);
+          globalThis.statusRequests += 1;
+          if (!holdProfiles) return send(message);
+          if (message.quick) {
+            const status = await send(message);
+            return { ...status, avatar: undefined, displayName: undefined, profilePending: true };
+          }
+          const lookup = Promise.withResolvers();
+          globalThis.profiles.push((complete) => {
+            if (complete) holdProfiles = false;
+            lookup.resolve({
+              state: 'whitelisted',
+              blocked: 99,
+              adPlaying: true,
+              creatorId: 'UC' + 'z'.repeat(22),
+              displayName: 'Old profile',
+            });
+          });
+          return lookup.promise;
         };
       },
-      { tabId, holdLookup },
+      { tabId, holdLookup, holdProfiles },
     );
     await opened.goto(popup.url());
     return opened;
@@ -1290,12 +1338,16 @@ try {
   assert.deepEqual(ytCounters.kinds, { video: 1, banners: 1 });
   assert.equal(ytCounters.displayName, 'DemoCreator');
   assert.equal(ytCounters.avatar, 'https://yt3.ggpht.com/demo-avatar=s88');
-  const unresolved = await openPopupFor(ytTabId, true);
+  const unresolved = await openPopupFor(ytTabId, { holdLookup: true, holdProfiles: true });
   const power = unresolved.locator('button.ta-power-button');
   await unresolved.getByText('Checking this tab…').waitFor();
   assert.equal(await power.isDisabled(), true);
   await evaluate(unresolved, () => globalThis.releaseLookup());
   await unresolved.getByText('YouTube creator unavailable').waitFor();
+  assert.equal(await power.isDisabled(), true);
+  // A late profile cannot give a video a creator ID for the power button.
+  await evaluate(unresolved, () => globalThis.profiles[0](true));
+  await unresolved.locator('.ta-power-line img').waitFor();
   assert.equal(await power.isDisabled(), true);
   await unresolved.close();
   await youtubePage.close();
@@ -1335,7 +1387,14 @@ try {
     evaluate(
       popup,
       async ([key, patch]) => {
-        const stored = await chrome.storage.local.get(null);
+        // Individual switches leave untouched defaults absent from storage.
+        const stored = {
+          stream: true,
+          display: true,
+          indicator: false,
+          whitelist: [],
+          ...(await chrome.storage.local.get(null)),
+        };
         return chrome.runtime.sendMessage({ ...stored, [key]: { ...stored[key], ...patch } });
       },
       [key, patch],
@@ -1348,9 +1407,22 @@ try {
     return evaluate(creatorPage, () => globalThis.inlineHasAds);
   };
   assert.equal(await openCreatorVideo(), false);
-  assert.equal(await saveYouTubeAllowList([creatorId]), true);
-  assert.equal(await openCreatorVideo(), true);
   const creatorTabId = await tabIdFor(creatorPage);
+  const creatorPopup = await openPopupFor(creatorTabId);
+  await creatorPopup.getByRole('heading', { name: 'Blocking is on' }).waitFor();
+  // Another popup changes the same site's options after this one opened.
+  assert.equal(await saveSetting('youtube', { indicator: true }), true);
+  await creatorPopup.getByRole('button', { name: 'Block ads here' }).click();
+  await creatorPopup.getByRole('heading', { name: 'Blocking is off' }).waitFor();
+  await creatorPopup.close();
+  const storedCreator = await evaluate(
+    worker,
+    async () => (await chrome.storage.local.get('youtube')).youtube,
+  );
+  assert.deepEqual(storedCreator.whitelist, [creatorId]);
+  assert.equal(storedCreator.indicator, true);
+  assert.equal(await saveSetting('youtube', { indicator: false }), true);
+  assert.equal(await openCreatorVideo(), true);
   await waitForState(creatorTabId, 'whitelisted');
   await expectAllowance(youtubeDomains, creatorTabId);
   assert.equal(await readPageAd(creatorPage), 'ad-ping');
@@ -1510,8 +1582,39 @@ try {
   assert.equal(await banner.isVisible(), true);
   assert.equal(await fromPage(), nativeMedia);
 
-  await pausePopup.getByRole('button', { name: 'Block ads here' }).click();
+  const resume = pausePopup.getByRole('button', { name: 'Block ads here', disabled: false });
+  await resume.evaluate((button) => {
+    const query = chrome.tabs.query;
+    const send = chrome.runtime.sendMessage;
+    globalThis.powerSaves = [];
+    chrome.tabs.query = async (filter) => {
+      const tabs = await query(filter);
+      return filter.active ? [{ ...tabs[0], id: tabs[0].id + 1 }] : tabs;
+    };
+    chrome.runtime.sendMessage = async (message) => {
+      if (message.type === 'status') return send(message);
+      globalThis.powerSaves.push(message.type === 'pause' ? message : 'unexpected save');
+      if (globalThis.powerSaves.length === 1) return false;
+      chrome.runtime.sendMessage = send;
+      return send(message);
+    };
+    button.click();
+    chrome.tabs.query = query;
+  });
+  const powerSaves = () => evaluate(pausePopup, () => globalThis.powerSaves);
+  const resumeMessage = { type: 'pause', platform: 'twitch', until: 0 };
+  await pausePopup.getByText('The active tab changed. Try again.').waitFor();
+  assert.deepEqual(await powerSaves(), []);
+  await resume.click();
+  await pausePopup.getByText('Could not save settings. Try again.').waitFor();
+  assert.deepEqual(await powerSaves(), [resumeMessage]);
+  await pausePopup.getByRole('heading', { name: 'Blocking is paused' }).waitFor();
+
+  // A second popup changes a different pause after this one read its settings.
+  assert.equal(await pauseSite('peacock', Number.MAX_SAFE_INTEGER), true);
+  await resume.click();
   await pausePopup.getByRole('heading', { name: 'Blocking is on' }).waitFor();
+  assert.deepEqual(await powerSaves(), [resumeMessage, resumeMessage]);
   await banner.waitFor({ state: 'hidden' });
   await otherBanner.waitFor({ state: 'hidden' });
   assert.equal(await fromPage(), clean);
@@ -1525,6 +1628,14 @@ try {
   await pausePopup.getByText('Resumes in 20 min').waitFor();
   await choosePause('Off');
   await pausePopup.getByRole('heading', { name: 'Blocking is on' }).waitFor();
+  assert.equal(
+    await evaluate(
+      worker,
+      async () => (await chrome.storage.local.get('pausedUntil')).pausedUntil.peacock,
+    ),
+    Number.MAX_SAFE_INTEGER,
+  );
+  assert.equal(await pauseSite('peacock', 0), true);
   await choosePause('Until I turn it back on');
   await pausePopup.getByText('Until you turn it back on').waitFor();
   assert.equal(await reloadNotice.count(), 0);
@@ -1850,6 +1961,48 @@ try {
   assert.equal(await subPopup.getByRole('button', { name: 'Block ads here' }).count(), 0);
   await subPopup.close();
 
+  // The fast reply determines the action while a profile is missing. Returning to the
+  // same URL must not revive either of the previous visits' pending replies.
+  const latePage = await context.newPage();
+  await latePage.goto('https://www.twitch.tv/first');
+  const latePopup = await openPopupFor(await tabIdFor(latePage), { holdProfiles: true });
+  const lateLine = latePopup.locator('.ta-power-line');
+  const latePower = latePopup.locator('button.ta-power-button');
+  const expectLine = async (text, requests) => {
+    await lateLine.getByText(text, { exact: true }).waitFor();
+    assert.equal(await latePower.isEnabled(), true);
+    assert.equal(await lateLine.locator('img').count(), 0);
+    assert.equal(await evaluate(latePopup, () => globalThis.profiles.length), requests);
+  };
+  await expectLine('No ads so far on First', 1);
+  assert.deepEqual(await readCsai(latePage), blockedAd);
+  await expectLine('1 ad blocked on First', 1);
+  await evaluate(latePage, () => history.pushState({}, '', '/second'));
+  await expectLine('No ads so far on Second', 2);
+  await evaluate(latePage, () => history.pushState({}, '', '/first'));
+  await expectLine('No ads so far on First', 3);
+  await evaluate(latePopup, () => {
+    globalThis.profiles[0]();
+    globalThis.profiles[1]();
+  });
+  assert.deepEqual(await readCsai(latePage), blockedAd);
+  await expectLine('1 ad blocked on First', 3);
+  const readAllowed = () =>
+    evaluate(worker, async () => (await chrome.storage.local.get({ whitelist: [] })).whitelist);
+  const allowedBefore = await readAllowed();
+  await latePower.click();
+  await lateLine.getByText('Ads can show on First').waitFor();
+  assert.deepEqual(await readAllowed(), [...allowedBefore, 'first']);
+  await latePower.click();
+  await lateLine.getByText('1 ad blocked on First').waitFor();
+  assert.deepEqual(await readAllowed(), allowedBefore);
+  await evaluate(latePopup, () => globalThis.profiles.at(-1)(true));
+  await lateLine.locator('img').waitFor();
+  assert.equal(await lateLine.textContent(), '1 ad blocked on First');
+  assert.equal(await latePower.getAttribute('aria-pressed'), 'true');
+  await latePopup.close();
+  await latePage.close();
+
   // The manage button counts for a channel shown by a name unlike its login, but not while the
   // page still shows the previous channel.
   const subscribedByButton = async (heading) => {
@@ -1989,12 +2142,15 @@ try {
   // Re-selecting a player must not recount its dropped frames or keep the prior player's waits.
   const replacement = await evaluate(page, () => {
     const [b, a] = document.querySelectorAll('video');
+    let quality = { totalVideoFrames: 300, droppedVideoFrames: 4 };
     for (const video of [a, b]) {
       Object.defineProperties(video, {
         paused: { value: false },
         videoHeight: { value: 1080 },
         ended: { value: false },
-        getVideoPlaybackQuality: { value: () => ({ droppedVideoFrames: video === a ? 4 : 2 }) },
+        getVideoPlaybackQuality: {
+          value: () => (video === a ? quality : { totalVideoFrames: 100, droppedVideoFrames: 2 }),
+        },
       });
     }
     a.style.width = '400px';
@@ -2010,10 +2166,30 @@ try {
     b.dispatchEvent(new Event('waiting'));
     sample();
     b.style.width = '200px';
-    const { dropped, waits } = sample();
-    return { dropped, waits, latency };
+    const { frames, dropped, waits } = sample();
+    quality = { totalVideoFrames: 360, droppedVideoFrames: 5 };
+    globalThis.activity('idle');
+    const during = globalThis.readTwitchVideo().phases.at(-2);
+    // The new source has fewer total frames even though its drop count is higher.
+    quality = { totalVideoFrames: 30, droppedVideoFrames: 6 };
+    const after = sample();
+    return {
+      frames,
+      dropped,
+      waits,
+      latency,
+      during: [during.dropped, during.frames],
+      after: [after.dropped, after.frames],
+    };
   });
-  assert.deepEqual(replacement, { dropped: 2, waits: 1, latency: 1.75 });
+  assert.deepEqual(replacement, {
+    frames: 100,
+    dropped: 2,
+    waits: 1,
+    latency: 1.75,
+    during: [3, 160],
+    after: [6, 30],
+  });
   const scansPage = await context.newPage();
   await page.close();
   await popup.close();

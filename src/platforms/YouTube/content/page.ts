@@ -1,6 +1,7 @@
 import { extractYouTubePlayerProfile } from '../../../api/YouTube/profile.ts';
 import { setBounded } from '../../../shared/bounded.ts';
 import { savePageCache } from '../../../shared/pageCache.ts';
+import { createPageSettingsReader } from '../../../shared/pageSettings.ts';
 import { readPauseHint } from '../../../shared/pause.ts';
 import { asRecord, isRecord } from '../../../shared/record.ts';
 import type { Activity } from '../../../shared/types.ts';
@@ -128,30 +129,30 @@ function installYouTubePage(): void {
     });
   }
 
+  const settings = createPageSettingsReader(
+    { youtubeAdblockerGetSettings: true },
+    isYouTubeCreatorId,
+    'video',
+    'banners',
+  );
   window.addEventListener('message', (event) => {
     if (event.source !== window || event.origin !== location.origin || !isRecord(event.data))
       return;
-    const next = event.data.youtubeAdblockerSettings;
-    if (
-      !isRecord(next) ||
-      typeof next.paused !== 'boolean' ||
-      typeof next.video !== 'boolean' ||
-      typeof next.banners !== 'boolean' ||
-      !Array.isArray(next.whitelist) ||
-      !next.whitelist.every(isYouTubeCreatorId)
-    )
-      return;
-    const allowed = new Set(next.whitelist);
-    // Allowing a creator mid-video applies from the next load instead of restarting it.
-    if (
-      state.settingsReceived &&
-      (allowed.size !== state.allowedCreators.size ||
-        next.whitelist.some((id) => !state.allowedCreators.has(id)))
-    ) {
-      hookContext.adFreeVideos.clear();
+    const next = settings.read(event.data.youtubeAdblockerSettings);
+    if (!next) return;
+    if (next.whitelist) {
+      const allowed = new Set(next.whitelist);
+      // Allowing a creator mid-video applies from the next load instead of restarting it.
+      if (
+        state.settingsReceived &&
+        (allowed.size !== state.allowedCreators.size ||
+          next.whitelist.some((id) => !state.allowedCreators.has(id)))
+      ) {
+        hookContext.adFreeVideos.clear();
+      }
+      state.allowedCreators = allowed;
+      state.settingsReceived = true;
     }
-    state.allowedCreators = allowed;
-    state.settingsReceived = true;
     const previous = hookContext.getConfig();
     state.paused = next.paused;
     state.config = { video: next.video, banners: next.banners };
@@ -161,7 +162,7 @@ function installYouTubePage(): void {
     savePageCache(CONFIG_CACHE_KEY, state.config);
   });
 
-  window.postMessage({ youtubeAdblockerGetSettings: true }, location.origin);
+  settings.requestFull();
 }
 
 const youtubeScope = window as unknown as Record<symbol, boolean | undefined>;

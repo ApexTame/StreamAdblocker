@@ -12,6 +12,9 @@ export function installGlobals(t: TestContext, globals: Record<string, unknown>)
   }
 }
 
+// The shared API module keeps the same reference across bridge imports in one test file.
+const bridgeApi = {};
+
 export function mockBridge(t: TestContext, url: string, settings = {}) {
   const page = new EventTarget();
   const messages: { type: string; delta?: number; savedSec?: number }[] = [];
@@ -27,7 +30,7 @@ export function mockBridge(t: TestContext, url: string, settings = {}) {
       querySelector: () => null,
       querySelectorAll: () => [],
     }),
-    chrome: {
+    chrome: Object.assign(bridgeApi, {
       runtime: {
         id: 'fixture',
         sendMessage: async (message: (typeof messages)[number]) => {
@@ -41,14 +44,14 @@ export function mockBridge(t: TestContext, url: string, settings = {}) {
         local: { get: async (defaults: object) => ({ ...defaults, ...settings }) },
         onChanged: { addListener: (listener: typeof change) => (change = listener) },
       },
-    },
+    }),
   });
   return {
     messages,
     location,
-    read: () =>
+    read: (options: { quick?: boolean; badgeOnly?: boolean } = {}) =>
       new Promise<TabStatus>((resolve) =>
-        receive({ type: 'counters' }, { id: 'fixture' }, resolve),
+        receive({ type: 'counters', ...options }, { id: 'fixture' }, resolve),
       ),
     change: (changes: object) => change(changes, 'local'),
     post: (data: unknown) =>

@@ -1,7 +1,8 @@
+import { adHost, type AdHost } from '../../../api/Twitch/gql.ts';
 import { dispatchXhrEvents, overrideXhr } from '../../../shared/xhr.ts';
 
 interface CsaiXhrOptions {
-  shouldBlock: (url: string) => boolean;
+  shouldBlock: (host: AdHost) => boolean;
   onBlocked: () => void;
 }
 
@@ -15,7 +16,7 @@ export function installCsaiXhrBlocker({
   onBlocked,
 }: CsaiXhrOptions): NativeXhrMethods {
   const { open: nativeOpen, send: nativeSend, abort } = XMLHttpRequest.prototype;
-  const requests = new WeakMap<XMLHttpRequest, { url: string; restore?: () => void }>();
+  const requests = new WeakMap<XMLHttpRequest, { host: AdHost; restore?: () => void }>();
 
   XMLHttpRequest.prototype.abort = function () {
     requests.get(this)?.restore?.();
@@ -30,8 +31,11 @@ export function installCsaiXhrBlocker({
     username?: string | null,
     password?: string | null,
   ) {
-    requests.get(this)?.restore?.();
-    requests.set(this, { url: String(url) });
+    const previous = requests.get(this);
+    previous?.restore?.();
+    const host = adHost(String(url));
+    if (host) requests.set(this, { host });
+    else if (previous) requests.delete(this);
 
     return nativeOpen.call(this, method, url, async ?? true, username ?? null, password ?? null);
   };
@@ -39,7 +43,7 @@ export function installCsaiXhrBlocker({
   XMLHttpRequest.prototype.send = function (body?: Document | XMLHttpRequestBodyInit | null) {
     const request = requests.get(this);
     if (request?.restore) throw new DOMException('Request already sent', 'InvalidStateError');
-    if (!request || !shouldBlock(request.url)) return nativeSend.call(this, body);
+    if (!request || !shouldBlock(request.host)) return nativeSend.call(this, body);
     request.restore = overrideXhr(this, {
       readyState: { value: 4 },
       status: { value: 200 },

@@ -33,9 +33,9 @@ export function createChannelProfiles({
     return profile;
   }
 
-  function refresh(): Promise<void> | undefined {
+  function refresh(field: keyof ChannelProfile = 'avatar'): Promise<void> | undefined {
     const channel = current();
-    if (!channel || profiles.get(channel)?.avatar || (retryAt.get(channel) ?? 0) > Date.now())
+    if (!channel || profiles.get(channel)?.[field] || (retryAt.get(channel) ?? 0) > Date.now())
       return;
     const existing = pending.get(channel);
     if (existing) return existing;
@@ -47,7 +47,8 @@ export function createChannelProfiles({
       .catch(() => undefined)
       .finally(() => {
         pending.delete(channel);
-        if (!profiles.get(channel)?.avatar) {
+        const cached = profiles.get(channel);
+        if (!cached?.avatar || !cached.displayName) {
           setBounded(retryAt, channel, Date.now() + retryMs, limit, current());
         }
       });

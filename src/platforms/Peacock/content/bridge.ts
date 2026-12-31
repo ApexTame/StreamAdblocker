@@ -84,11 +84,11 @@ function readPeacockTitleInfo(asset?: string): { avatar?: string; displayName?: 
   };
 }
 
-serveStatus(() => {
+serveStatus((badgeOnly) => {
   const asset = tracker.sync();
   return {
     ...tracker.current(),
     adPlaying: false,
-    ...readPeacockTitleInfo(asset),
+    ...(badgeOnly ? {} : readPeacockTitleInfo(asset)),
   };
 }, settingsWatcher.hooked);

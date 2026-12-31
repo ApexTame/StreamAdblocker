@@ -1,3 +1,14 @@
+# December 31, 2026
+
+- Improved: You can use the popup before the channel name and picture finish loading.
+- Improved: Pausing, resuming, and changing settings are faster with long lists of allowed channels.
+- Improved: Long Kick recordings start playing sooner.
+- Improved: Less background work while scrolling YouTube, watching busy Kick chats, playing Peacock videos, or keeping several tabs open.
+- Fixed: Twitch recovers more reliably after a connection drops during an ad break and returns to live HD sooner.
+- Fixed: Twitch no longer reports a blocked ad after a canceled playback request.
+- Fixed: Kick live ads no longer slip through when a duplicate channel check stalls.
+- Fixed: Kick can retry a recording after an interrupted download without counting ads from an incomplete playlist.
+
 # December 29, 2026
 
 - Improved: Stream previews on the Twitch homepage use about 80% less data.

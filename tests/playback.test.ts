@@ -4,8 +4,9 @@ import test, { type TestContext } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import {
   extractGqlHeaders,
+  fetchAccessToken,
   headersWithoutDeviceId,
-  isCsaiOrVodAdUrl,
+  postGql,
   rewritePageTokenRequest,
 } from '../src/api/Twitch/gql.ts';
 import { isHermesHost, parseCommercialEvent } from '../src/api/Twitch/hermes.ts';
@@ -22,6 +23,7 @@ import {
   streamFromUrl,
 } from '../src/platforms/Twitch/playback/hls.ts';
 import { filterPlaylists } from '../src/platforms/Twitch/playback/playback.ts';
+import { recovery } from '../src/platforms/Twitch/playback/recovery.ts';
 import { isActivity, type Activity } from '../src/shared/types.ts';
 
 const origin = 'https://usher.ttvnw.net/api/v2/channel/hls/';
@@ -72,6 +74,7 @@ function fixture(firstMaster = playlist('backup1')) {
   const nativeSegments: string[] = [];
   const state = {
     native: windowAt(10) as string | Promise<string>,
+    token: tokenResponse,
     backupBody: (name: string, signal?: AbortSignal | null): string | Promise<string> => {
       signal?.throwIfAborted();
       return windowAt(name === 'backup1' ? 11 : 12);
@@ -104,7 +107,7 @@ function fixture(firstMaster = playlist('backup1')) {
           state.archiveRequests++;
           return Response.json(recordings(state.archiveAvailable));
         }
-        return tokenResponse(body.variables);
+        return state.token(body.variables);
       }
       if (url.hostname === 'usher.ttvnw.net') {
         if (url.pathname.startsWith('/vod/')) return new Response(playlist('archive'));
@@ -295,11 +298,13 @@ test('a frozen HD playlist cannot win again after its stall deadline', async (t)
   assert.equal(events.at(-1)?.source, 'backup');
 });
 
+const timedOut = () => new DOMException('Timed out', 'TimeoutError');
+
 function mockPlaybackDeadlines(t: TestContext) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
   t.mock.method(AbortSignal, 'timeout', (ms: number) => {
     const timer = new AbortController();
-    setTimeout(() => timer.abort(), ms);
+    setTimeout(() => timer.abort(timedOut()), ms);
     return timer.signal;
   });
 }
@@ -374,10 +379,13 @@ test('a hung backup gives way to the archive without duplicating or retrying the
   mockPlaybackDeadlines(t);
   state.archiveAvailable = true;
   state.native = ad(12);
+  const late = gate();
+  let activeSignal: AbortSignal | null | undefined;
   state.backupBody = async (name, signal) => {
     if (name === 'backup2') return ad(12);
-    await once(signal!, 'abort');
-    throw signal!.reason;
+    activeSignal = signal;
+    await late.wait;
+    return windowAt(12);
   };
   backupRequests.length = 0;
   const pending = poll();
@@ -386,7 +394,10 @@ test('a hung backup gives way to the archive without duplicating or retrying the
     t.mock.timers.tick(ms);
     await setImmediate();
   }
-  assert.ok((await pending).includes(cdn + '2.ts'));
+  assert.equal(activeSignal?.aborted, true);
+  assert.ok((await Promise.race([pending, setImmediate('still waiting')])).includes(cdn + '2.ts'));
+  late.open();
+  await setImmediate();
   assert.equal(backupRequests.filter((name) => name === 'backup1').length, 1);
   backupRequests.length = 0;
   state.native = ad(13);
@@ -596,14 +607,57 @@ test('replacement headers cannot inherit omitted request credentials', () => {
   assert.deepEqual(Object.keys(extractGqlHeaders(request, { headers: {} })), []);
 });
 
-test('blocks edge.ads.twitch.tv everywhere and amazon-adsystem.com on VOD pages', () => {
-  assert.equal(isCsaiOrVodAdUrl('https://edge.ads.twitch.tv/v1/ad', '/demo'), true);
-  assert.equal(isCsaiOrVodAdUrl('https://aax.amazon-adsystem.com/e/dtb/bid', '/demo'), false);
-  assert.equal(
-    isCsaiOrVodAdUrl('https://aax.amazon-adsystem.com/e/dtb/bid', '/videos/12345'),
-    true,
-  );
-  assert.equal(isCsaiOrVodAdUrl('https://gql.twitch.tv/gql', '/videos/12345'), false);
+test('GQL capture follows current device headers and rewrites only a copy', () => {
+  const request = new Request('https://gql.twitch.tv/gql', { headers: { 'Device-ID': 'alias' } });
+  const headers = new Headers({ 'X-Device-Id': 'primary', 'Device-ID': 'fallback' });
+  assert.deepEqual(extractGqlHeaders(request, { headers }), { 'X-Device-Id': 'primary' });
+  assert.equal(headersWithoutDeviceId(request, { headers }).has('X-Device-Id'), false);
+  assert.equal(headers.get('X-Device-Id'), 'primary');
+  headers.delete('X-Device-Id');
+  assert.deepEqual(extractGqlHeaders(request, { headers }), { 'X-Device-Id': 'fallback' });
+  assert.equal(headersWithoutDeviceId(request).has('Device-ID'), false);
+  assert.deepEqual(extractGqlHeaders(request), { 'X-Device-Id': 'alias' });
+});
+
+test('blocks edge.ads.twitch.tv everywhere and amazon-adsystem.com on VOD pages', async () => {
+  let path = '/demo';
+  const native = Promise.resolve(new Response('native'));
+  const fetch = filterPlaylists(() => native, { getPathname: () => path });
+  const amazon = 'https://aax.amazon-adsystem.com/e/dtb/bid';
+  assert.equal(await (await fetch('https://edge.ads.twitch.tv/v1/ad')).text(), '');
+  assert.equal(fetch(amazon), native);
+  path = '/videos/12345';
+  assert.equal(await (await fetch(amazon)).text(), '');
+  assert.equal(fetch('https://gql.twitch.tv/gql'), native);
+});
+
+test('clean Twitch requests skip URL and route reads without missing disguised ad hosts', async (t) => {
+  const native = Promise.resolve(new Response('segment'));
+  const getPathname = t.mock.fn(() => '/videos/12345');
+  const fetch = filterPlaylists(() => native, { getPathname });
+  const parse = t.mock.method(globalThis, 'URL');
+  assert.equal(fetch('https://test.ttvnw.net/v1/segment/1.ts'), native);
+  assert.equal(fetch('https://vod.cloudfront.net/edge.ads.twitch.tv/1.ts'), native);
+  assert.equal(fetch('https://spade.twitch.tv/track'), native);
+  assert.equal(fetch('https://example.org/edge.ads.twitch.tv'), native);
+  assert.equal(fetch('/api/events'), native);
+  assert.equal(parse.mock.callCount(), 0);
+  assert.equal(getPathname.mock.callCount(), 0);
+
+  for (const url of [
+    'https://EDGE.ADS.TWITCH.TV/1.ts',
+    '//edge.ads.twitch.tv/1.ts',
+    '/\\edge.ads.twitch.tv/1.ts',
+    'https://www.twitch.tv@edge.ads.twitch.tv/1.ts',
+    'https://sub.edge.ads.twitch.tv/1.ts',
+    'https://test.ttvnw.net.edge.ads.twitch.tv/1.ts',
+    'https://test.ttvnw.net@aax.amazon-adsystem.com/1.ts',
+    'https://%65dge.ads.twitch.tv/1.ts',
+    'https://edge.%61ds.twitch.tv/1.ts',
+  ]) {
+    assert.equal(await (await fetch(url)).text(), '');
+  }
+  assert.equal(getPathname.mock.callCount(), 1);
 });
 
 test('archiveWindow turns a recording EVENT playlist into a rolling live window', () => {
@@ -631,6 +685,37 @@ test('archiveWindow turns a recording EVENT playlist into a rolling live window'
   assert.ok(!first.text.includes('/0.mp4'));
   assert.ok(!first.text.includes('#EXT-X-PLAYLIST-TYPE'));
   assert.ok(first.text.includes('#EXT-X-START:TIME-OFFSET=-4.0,PRECISE=NO'));
+});
+
+test('archiveWindow resolves and checks every URL it serves, and only those', () => {
+  const base = 'https://vod.cloudfront.net/abc/index-dvr.m3u8';
+  const evil = 'https://example.org/x';
+  const build = (uris: string[], { key = 'k', map = 'init.mp4', partKey = 'p' } = {}) =>
+    [
+      '#EXTM3U',
+      `#EXT-X-SESSION-KEY:METHOD=AES-128,URI="${key}"`,
+      `#EXT-X-MAP:URI="${map}"`,
+      ...uris.flatMap((uri) => [
+        `#EXT-X-KEY:METHOD=AES-128,URI="${partKey}"`,
+        '#EXTINF:10.000,',
+        uri,
+      ]),
+    ].join('\n');
+  const uris = Array.from({ length: 50 }, (_, i) => `${i}.mp4`);
+  const served = (body: string) =>
+    archiveWindow(body, base, null, 50)
+      ?.text.match(/https:[^"\n]+/g)
+      ?.map((url) => url.slice(31));
+
+  const newest = ['k', 'init.mp4', 'p', '48.mp4', 'p', '49.mp4'];
+  assert.deepEqual(served(build(uris)), newest);
+  assert.deepEqual(served(build([evil, 'http://[', ...uris.slice(2)])), newest);
+
+  assert.equal(served(build([...uris.slice(0, 48), evil, '49.mp4'])), undefined);
+  assert.equal(served(build([...uris.slice(0, 49), 'http://['])), undefined);
+  assert.equal(served(build(uris, { key: evil })), undefined);
+  assert.equal(served(build(uris, { map: evil })), undefined);
+  assert.equal(served(build(uris, { partKey: evil })), undefined);
 });
 
 test('poll query parameters match their rendition and ad detection classifies SSAI vs marked live', () => {
@@ -836,6 +921,244 @@ test('a forced probe bypasses a cooldown but only a clean result clears it', asy
   assert.equal((await pool.fetchCleanBackup(target))?.body, windowAt(12));
 });
 
+// Counts the token requests of each search with the real candidate list.
+function outageFixture() {
+  const state = {
+    tokens: 0,
+    refuseToken: (() => undefined) as (anonymous: boolean, body: string) => Response | undefined,
+    refuseMaster: () => false,
+    body: windowAt(12),
+  };
+  const pool = createBackupPool({
+    channel: 'demo',
+    getHeaders: () => ({ Authorization: 'OAuth test' }),
+    request: async (input, init) => {
+      const url = new URL(String(input));
+      if (url.hostname === 'gql.twitch.tv') {
+        state.tokens++;
+        const anonymous = !new Headers(init?.headers).has('authorization');
+        const refusal = state.refuseToken(anonymous, String(init?.body));
+        return refusal ?? tokenResponse(JSON.parse(String(init?.body)).variables);
+      }
+      if (url.hostname === 'usher.ttvnw.net') {
+        return new Response(playlist('backup1'), { status: state.refuseMaster() ? 403 : 200 });
+      }
+      return new Response(state.body);
+    },
+  });
+  const search = async (forceFresh = false) => {
+    state.tokens = 0;
+    const found = await pool.fetchCleanBackup(target, null, { forceFresh });
+    return { tokens: state.tokens, body: found?.body };
+  };
+  return { pool, state, search };
+}
+
+test('only fast refusals hold off another prewarm for that candidate', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100_000 });
+  const { pool, state } = outageFixture();
+  const warm = async () => {
+    state.tokens = 0;
+    pool.prewarm();
+    await setImmediate();
+    return state.tokens;
+  };
+  state.refuseToken = (anonymous) => {
+    if (anonymous) return new Response('', { status: 429 });
+    throw new TypeError('Failed to fetch');
+  };
+  assert.equal(await warm(), 4);
+  assert.equal(await warm(), 2, 'the offline candidates are still tried');
+
+  state.refuseToken = () => undefined;
+  state.refuseMaster = () => true;
+  assert.equal(await warm(), 2);
+  t.mock.timers.tick(29_999);
+  assert.equal(await warm(), 0, 'both token and master refusals count');
+  t.mock.timers.tick(1);
+  assert.equal(await warm(), 4);
+
+  t.mock.timers.tick(30_000);
+  const slowMaster = warm();
+  t.mock.timers.tick(500);
+  assert.equal(await slowMaster, 4);
+  state.refuseMaster = () => false;
+  state.refuseToken = () => new Response('', { status: 503 });
+  const slowToken = warm();
+  t.mock.timers.tick(250);
+  assert.equal(await slowToken, 4, 'a slow master can be prepared again right away');
+  state.refuseToken = () => undefined;
+  assert.equal(await warm(), 4, 'a slow token can be prepared again right away');
+  assert.equal(await warm(), 0, 'clean masters stay cached');
+});
+
+for (const kind of ['token', 'master'] as const) {
+  test(`an outage of every ${kind} halves the search until Twitch recovers`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: 100_000 });
+    const { pool, state, search } = outageFixture();
+    const refuse = () => {
+      if (kind === 'token') state.refuseToken = () => new Response('', { status: 503 });
+      else state.refuseMaster = () => true;
+    };
+    refuse();
+    assert.equal((await search()).tokens, 14, 'every candidate is asked once');
+    assert.equal((await search()).tokens, 7);
+    assert.equal((await search()).tokens, 7);
+    assert.equal((await search(true)).tokens, 14, 'a periodic upgrade tries every backup');
+    assert.equal(pool.hasCachedMaster(), false);
+    assert.equal(pool.hasRecentRefusal(), true);
+    t.mock.timers.tick(30_000);
+    assert.equal(pool.hasRecentRefusal(), false);
+    assert.equal((await search()).tokens, 14, 'an old outage cannot narrow a later break');
+
+    state.refuseToken = () => undefined;
+    state.refuseMaster = () => false;
+    assert.equal((await search()).body, windowAt(12), 'recovery is used in the same search');
+    assert.equal(pool.hasCachedMaster(), true);
+    assert.equal(pool.hasRecentRefusal(), false);
+
+    state.body = ad(12);
+    await search();
+    refuse();
+    t.mock.timers.tick(10_000);
+    assert.equal((await search()).tokens, 14, 'a recovery forgets the refusals before it');
+  });
+}
+
+test('a partial recovery is found in one search per session type and two per candidate', async () => {
+  const refusal = () => new Response('', { status: 503 });
+  for (const recovered of [true, false]) {
+    for (const searches of [1, 2]) {
+      const { state, search } = outageFixture();
+      state.refuseToken = refusal;
+      for (let i = 0; i < searches; i++) await search();
+      state.refuseToken = (anonymous) => (anonymous === recovered ? undefined : refusal());
+      assert.equal((await search()).body, windowAt(12));
+    }
+  }
+  for (let recovered = 0; recovered < 14; recovered++) {
+    const { state, search } = outageFixture();
+    const asked: string[] = [];
+    state.refuseToken = (anonymous, body) => {
+      const { playerType, platform } = JSON.parse(body).variables;
+      const id = [playerType, platform, anonymous].join();
+      if (!asked.includes(id)) asked.push(id);
+      return asked.length === 14 && id === asked[recovered] ? undefined : refusal();
+    };
+    await search();
+    const bodies = [(await search()).body, (await search()).body];
+    assert.ok(bodies.includes(windowAt(12)));
+  }
+});
+
+test('slow refusals cannot keep the last HD backup out of every search', async (t) => {
+  mockPlaybackDeadlines(t);
+  for (const [delay, upgrade] of [
+    [400, false],
+    [500, false],
+    [800, false],
+    [500, true],
+  ] as const) {
+    let outage = true;
+    const pool = createBackupPool({
+      channel: 'demo',
+      getHeaders: () => ({}),
+      candidates: Array.from({ length: 11 }, (_, i) => ({
+        ...hd,
+        id: String(i),
+        platform: String(i),
+      })),
+      request: async (input, init) => {
+        if (outage) return new Response('', { status: 503 });
+        const url = new URL(String(input));
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, delay);
+          init?.signal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+        init?.signal?.throwIfAborted();
+        if (url.hostname === 'gql.twitch.tv')
+          return tokenResponse(JSON.parse(String(init?.body)).variables);
+        if (url.hostname === 'usher.ttvnw.net') {
+          return url.searchParams.get('sig') === 'sig-site-10'
+            ? new Response(playlist('last'))
+            : new Response('', { status: 503 });
+        }
+        return new Response(windowAt(12));
+      },
+    });
+
+    await pool.fetchCleanBackup(target, null, { tier: 'hd' });
+    outage = false;
+    let winner;
+    for (let poll = 0; poll < 4 && !winner; poll++) {
+      const search = pool.fetchCleanBackup(target, null, {
+        tier: 'hd',
+        deadline: AbortSignal.timeout(upgrade ? 2800 : 1500),
+        ...(upgrade && { forceFresh: true, newSessionUntil: Date.now() + 1800 }),
+      });
+      for (let ms = 0; ms < 3000; ms += 100) {
+        t.mock.timers.tick(100);
+        await setImmediate();
+      }
+      winner = await search;
+      if (upgrade) t.mock.timers.tick(7000);
+    }
+    assert.equal(winner?.candidateId, '10', `${delay} ms per request, upgrade ${upgrade}`);
+  }
+});
+
+test('missing answers and partial refusals never narrow the search', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100_000 });
+  const offline = outageFixture();
+  offline.state.refuseToken = () => new Response('', { status: 503 });
+  assert.equal((await offline.search()).tokens, 14);
+  offline.state.refuseToken = () => {
+    throw new TypeError('Failed to fetch');
+  };
+  assert.equal((await offline.search()).tokens, 7);
+  assert.equal((await offline.search()).tokens, 14);
+  assert.equal((await offline.search()).tokens, 14);
+  assert.equal(offline.pool.hasRecentRefusal(), false);
+
+  const partial = outageFixture();
+  partial.state.body = ad(12);
+  partial.state.refuseToken = (anonymous) =>
+    anonymous ? new Response('', { status: 503 }) : undefined;
+  assert.equal((await partial.search()).tokens, 14);
+  assert.equal((await partial.search()).tokens, 7, 'only the cooldown of dirty streams applies');
+});
+
+test('a token falls back to the full query unless Twitch is unavailable or limits requests', async () => {
+  const missing = { errors: [{ message: 'PersistedQueryNotFound' }] };
+  for (const relay of [false, true]) {
+    for (const [status, expected] of [
+      [200, { token: 'full', signature: 'sig' }],
+      [400, { token: 'full', signature: 'sig' }],
+      [403, { token: 'full', signature: 'sig' }],
+      [500, { token: 'full', signature: 'sig' }],
+      [429, null],
+      [503, null],
+    ] as const) {
+      let calls = 0;
+      const request: typeof fetch = async (_input, init) => {
+        calls++;
+        if (!JSON.parse(String(init?.body)).query) return Response.json(missing, { status });
+        return Response.json({
+          data: { streamPlaybackAccessToken: { value: 'full', signature: 'sig' } },
+        });
+      };
+      // The page answers the worker with the parsed result.
+      const transport = async (body: string) => ({
+        status: 200,
+        body: JSON.stringify(await postGql(request, JSON.parse(body), {}, {})),
+      });
+      const token = await fetchAccessToken(request, 'demo', hd, {}, relay ? { transport } : {});
+      assert.deepEqual(token, expected);
+      assert.equal(calls, expected ? 2 : 1);
+    }
+  }
+});
+
 test('only confirmed archive absence suppresses an immediate retry', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 20_000 });
   const controller = new AbortController();
@@ -851,8 +1174,9 @@ test('only confirmed archive absence suppresses an immediate retry', async (t) =
     },
     request: async (input, init) => {
       if (new URL(String(input)).hostname === 'usher.ttvnw.net') {
-        if (init?.signal === controller.signal) {
+        if (lookups === 3) {
           controller.abort();
+          assert.equal(init?.signal?.aborted, true, 'a cancelled poll cancels its load');
           return Response.error();
         }
         return new Response(playlist('archive'));
@@ -873,7 +1197,591 @@ test('only confirmed archive absence suppresses an immediate retry', async (t) =
   assert.equal(lookups, 4);
 });
 
-function pictureByPictureFixture(heights: readonly (480 | 720 | 1080)[]) {
+// Every request waits until the test answers it.
+function slowFixture(candidates = [hd], ignoreAbort = false) {
+  const reset = new AbortController();
+  const open: { kind: string; signal: AbortSignal; answer: (body?: string) => void }[] = [];
+  const sent: string[] = [];
+  const recordingIds: string[] = [];
+  const request: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    const body = String(init?.body ?? '');
+    const vod = url.pathname.startsWith('/vod/') || body.includes('"isVod":true');
+    const master = url.hostname === 'usher.ttvnw.net';
+    const kind = body.includes('videos(')
+      ? 'lookup'
+      : (vod ? 'vod-' : '') + (body ? 'token' : master ? 'master' : 'media');
+    sent.push(kind);
+    if (kind === 'vod-token') recordingIds.push(JSON.parse(body).variables.vodID);
+    const signal = init!.signal!;
+    const answers: Record<string, () => Response> = {
+      lookup: () => Response.json(recordings(true)),
+      token: () => tokenResponse(hd),
+      'vod-token': () => Response.json(vodToken),
+      master: () => new Response(playlist('session' + sent.length)),
+      'vod-master': () => new Response(playlist('archive')),
+      media: () => new Response(windowAt(12)),
+    };
+    return new Promise((resolve, reject) => {
+      if (!ignoreAbort) signal.addEventListener('abort', () => reject(signal.reason));
+      open.push({
+        kind,
+        signal,
+        answer: (text) => resolve(text ? new Response(text) : answers[kind]!()),
+      });
+    });
+  };
+  const pool = createBackupPool({
+    channel: 'demo',
+    getHeaders: () => ({}),
+    hasSession: () => true,
+    candidates,
+    prewarmSignal: reset.signal,
+    request,
+  });
+  const answer = async (kind: string, body?: string) => {
+    for (let i = 0; i < 100 && !open.length; i++) await setImmediate();
+    const next = open.shift();
+    assert.equal(next?.kind, kind);
+    next?.answer(body);
+    await setImmediate();
+  };
+  return { pool, open, sent, answer, reset, request, recordingIds };
+}
+
+test('a search that runs out of time leaves its load to the next search', async () => {
+  const { pool, open, sent, answer, reset } = slowFixture();
+  const search = () => {
+    const cancel = new AbortController();
+    const deadline = new AbortController();
+    const result = pool.fetchCleanBackup(target, cancel.signal, { deadline: deadline.signal });
+    return { cancel, result, expire: () => deadline.abort(timedOut()) };
+  };
+
+  const first = search();
+  await answer('token');
+  first.expire();
+  assert.equal(await first.result, undefined);
+  assert.equal(open[0]?.signal.aborted, false);
+
+  const second = search();
+  assert.deepEqual(sent, ['token', 'master']);
+  await answer('master');
+  await answer('media');
+  assert.equal((await second.result)?.body, windowAt(12));
+  assert.deepEqual(sent, ['token', 'master', 'media']);
+
+  pool.invalidateCandidate(hd.id);
+  const cancelled = search();
+  cancelled.cancel.abort();
+  assert.equal(await cancelled.result, undefined);
+  assert.equal(open.shift()?.signal.aborted, true);
+
+  const abandoned = search();
+  abandoned.expire();
+  assert.equal(await abandoned.result, undefined);
+  assert.equal(open[0]?.signal.aborted, false);
+  reset.abort();
+  assert.equal(open[0]?.signal.aborted, true, 'a reset ends the loads that searches left behind');
+});
+
+test('a cancelled search stops the loads it inherited unless another search needs them', async () => {
+  const { pool, open, sent, answer } = slowFixture([hd], true);
+  for (let i = 0; i < 5; i++) {
+    const deadline = new AbortController();
+    const live = pool.fetchCleanBackup(target, null, { deadline: deadline.signal });
+    const archive = pool.fetchArchivePlaylist(target, deadline.signal);
+    deadline.abort(timedOut());
+    await Promise.all([live, archive]);
+  }
+  assert.deepEqual(sent, ['token', 'lookup']);
+  const cancel = new AbortController();
+  const live = pool.fetchCleanBackup(target, cancel.signal);
+  const archive = pool.fetchArchivePlaylist(target, cancel.signal);
+  const other = pool.fetchCleanBackup(target);
+  cancel.abort();
+  await Promise.all([live, archive]);
+  assert.deepEqual(
+    open.map(({ signal }) => signal.aborted),
+    [false, true],
+  );
+  await answer('token');
+  await answer('lookup');
+  assert.deepEqual(sent, ['token', 'lookup', 'master'], 'a late lookup cannot start a token');
+  await answer('master');
+  await answer('media');
+  assert.equal((await other)?.body, windowAt(12));
+});
+
+test('a winning search stops a losing token inherited from an earlier deadline', async () => {
+  const { pool, open, sent, answer } = slowFixture([hd, { ...hd, id: 'second' }], true);
+  const deadline = new AbortController();
+  const first = pool.fetchCleanBackup(target, null, { deadline: deadline.signal });
+  deadline.abort(timedOut());
+  await first;
+  const second = pool.fetchCleanBackup(target);
+  await answer('token');
+  const losing = open.shift()!;
+  await answer('master');
+  await answer('media');
+  assert.equal((await second)?.candidateId, hd.id);
+  assert.equal(losing.signal.aborted, true);
+  losing.answer();
+  await setImmediate();
+  assert.deepEqual(sent, ['token', 'token', 'master', 'media']);
+});
+
+test('each rendition keeps its own deadline handoff until it rejoins or goes idle', async () => {
+  const other = { ...target, height: 720 };
+  for (const idle of [target, other]) {
+    const { pool, sent, open, answer } = slowFixture([hd], true);
+    const poll = (variant: typeof target) => {
+      const deadline = new AbortController();
+      const owner = new AbortController();
+      const live = pool.fetchCleanBackup(variant, null, {
+        deadline: deadline.signal,
+        retainUntil: owner.signal,
+      });
+      const archive = pool.fetchArchivePlaylist(variant, deadline.signal, owner.signal);
+      return { owner, deadline, done: Promise.all([live, archive]) };
+    };
+    const first = poll(target);
+    const second = poll(other);
+    first.deadline.abort(timedOut());
+    second.deadline.abort(timedOut());
+    await Promise.all([first.done, second.done]);
+    (idle === target ? first : second).owner.abort();
+    assert.deepEqual(sent, ['token', 'lookup']);
+    assert.ok(open.every(({ signal }) => !signal.aborted));
+
+    const remaining = idle === target ? other : target;
+    const cancel = new AbortController();
+    const live = pool.fetchCleanBackup(remaining, cancel.signal);
+    const archive = pool.fetchArchivePlaylist(remaining, cancel.signal);
+    (idle === target ? second : first).owner.abort();
+    assert.ok(open.every(({ signal }) => !signal.aborted));
+    cancel.abort();
+    await Promise.all([live, archive]);
+    assert.ok(open.every(({ signal }) => signal.aborted));
+    await answer('token');
+    await answer('lookup');
+    assert.deepEqual(sent, ['token', 'lookup']);
+  }
+});
+
+test('a cancelled HD refresh cannot interrupt a prewarm, another rendition or a fresh session', async (t) => {
+  mockPlaybackDeadlines(t);
+  for (const mode of ['prewarm', 'other', 'upgrade', 'shared']) {
+    const { pool, sent, answer, open } = slowFixture();
+    if (mode === 'prewarm') pool.prewarm();
+    const active = pool.fetchCleanBackup(target, null, { forceFresh: mode === 'upgrade' });
+    const cancel = new AbortController();
+    const joined = mode === 'shared' && pool.fetchCleanBackup(target, cancel.signal);
+    const other = mode === 'other' ? { ...target, height: 720 } : target;
+    const fresh = pool.fetchCleanBackup(other, cancel.signal, { forceFresh: true });
+    cancel.abort();
+    assert.equal(await fresh, undefined);
+    if (joined) assert.equal(await joined, undefined);
+    assert.deepEqual(sent, ['token']);
+    assert.equal(open[0]?.signal.aborted, false);
+    for (const kind of ['token', 'master', 'media']) await answer(kind);
+    assert.equal((await active)?.variant.height, 1080);
+  }
+});
+
+test('a dirty active playlist cannot invalidate a replacement master for another rendition', async (t) => {
+  mockPlaybackDeadlines(t);
+  for (const ready of [false, true]) {
+    const { pool, request, open, sent, answer } = slowFixture();
+    const poll = recovery({ pool, request, target, channel: 'demo', onBlankUri: () => {} });
+    const first = poll(1, ad(10), media);
+    for (const kind of ['token', 'master', 'media']) await answer(kind);
+    assert.equal(await first, windowAt(12));
+
+    const refresh = pool.fetchCleanBackup({ ...target, height: 720 }, null, { forceFresh: true });
+    await answer('token');
+    if (ready) await answer('master');
+    const pending = open.shift()!;
+    const second = poll(2, ad(12), media);
+    await answer('media', ad(12));
+    assert.equal(pending.signal.aborted, false);
+    pending.answer();
+    if (!ready) await answer('media', windowAt(13));
+    await answer('media', windowAt(13));
+    assert.equal((await refresh)?.variant.height, 1080);
+    assert.equal(await second, windowAt(13));
+    assert.ok(!sent.includes('lookup'));
+  }
+});
+
+test('a session kept from an unfinished search is used once instead of replaced', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100_000 });
+  const { pool, sent, answer } = slowFixture();
+  const expire = async (forceFresh: boolean, ...kinds: string[]) => {
+    const deadline = new AbortController();
+    const result = pool.fetchCleanBackup(target, null, { deadline: deadline.signal, forceFresh });
+    for (const kind of kinds) await answer(kind);
+    deadline.abort(timedOut());
+    assert.equal(await result, undefined);
+  };
+  await expire(true, 'token');
+  await answer('master');
+
+  const upgrade = pool.fetchCleanBackup(target, null, { forceFresh: true });
+  await setImmediate();
+  assert.deepEqual(sent, ['token', 'master', 'media']);
+  await answer('media', ad(10));
+  assert.equal(await upgrade, undefined);
+  assert.equal(sent.length, 3);
+  assert.equal(await pool.fetchCleanBackup(target), undefined, 'the ad starts a cooldown');
+  assert.equal(sent.length, 3);
+
+  // A session that was clean before can be tied to a new ad, so it is still replaced at once.
+  t.mock.timers.tick(10_000);
+  const clean = pool.fetchCleanBackup(target);
+  for (const kind of ['token', 'master', 'media']) await answer(kind);
+  const previous = await clean;
+  assert.ok(previous);
+  assert.equal(previous.body, windowAt(12));
+  assert.ok(pool.hasCachedMaster(previous));
+  const next = pool.fetchCleanBackup(target);
+  await setImmediate();
+  await answer('media', ad(12));
+  for (const kind of ['token', 'master', 'media']) await answer(kind);
+  assert.equal((await next)?.body, windowAt(12));
+  assert.equal(
+    pool.hasCachedMaster(previous),
+    false,
+    'the same backup now has a different session',
+  );
+});
+
+test('an HD upgrade can finish a session after the window for new ones closes', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100_000 });
+  const { pool, sent, answer } = slowFixture();
+  const options = { forceFresh: true, newSessionUntil: Date.now() + 1800 };
+  const first = pool.fetchCleanBackup(target, null, options);
+  await answer('token');
+  t.mock.timers.tick(1800);
+  await answer('master');
+  await answer('media', ad(10));
+  assert.equal(await first, undefined);
+  const next = pool.fetchCleanBackup(target, null, options);
+  assert.deepEqual(sent, ['token', 'master', 'media']);
+  assert.equal(await next, undefined);
+});
+
+test('an upgrade interrupted during its first playlist can finish on the next probe', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100_000 });
+  const { pool, sent, answer, open } = slowFixture();
+  const deadline = new AbortController();
+  const first = pool.fetchCleanBackup(target, null, {
+    forceFresh: true,
+    deadline: deadline.signal,
+  });
+  await answer('token');
+  await answer('master');
+  assert.equal(open.shift()?.kind, 'media');
+  deadline.abort(timedOut());
+  assert.equal(await first, undefined);
+
+  t.mock.timers.tick(10_000);
+  const next = pool.fetchCleanBackup(target, null, { forceFresh: true });
+  await answer('media');
+  assert.equal((await next)?.body, windowAt(12));
+  assert.deepEqual(sent, ['token', 'master', 'media', 'media']);
+});
+
+test('a recording that loads slower than one poll is ready for a later poll', async () => {
+  const { pool, open, sent, answer } = slowFixture();
+  const poll = () => {
+    const deadline = new AbortController();
+    const result = pool.fetchArchivePlaylist(target, deadline.signal);
+    return { result, expire: () => deadline.abort(timedOut()) };
+  };
+  const first = poll();
+  await answer('lookup');
+  first.expire();
+  assert.equal(await first.result, undefined, 'the poll does not wait past its deadline');
+  assert.equal(open[0]?.signal.aborted, false);
+
+  const second = poll();
+  await answer('vod-token');
+  await answer('vod-master');
+  await answer('media');
+  assert.equal((await second.result)?.body, windowAt(12));
+  assert.deepEqual(sent, ['lookup', 'vod-token', 'vod-master', 'media']);
+});
+
+test('a poll that joined a hung recording load starts another while it has time', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { pool, open, sent, answer } = slowFixture();
+  const deadline = new AbortController();
+  const first = pool.fetchArchivePlaylist(target, deadline.signal);
+  t.mock.timers.tick(1300);
+  deadline.abort(timedOut());
+  assert.equal(await first, undefined);
+
+  const second = pool.fetchArchivePlaylist(target, new AbortController().signal);
+  t.mock.timers.tick(1500);
+  assert.equal(open.shift()?.signal.aborted, true);
+  await setImmediate();
+  assert.deepEqual(sent, ['lookup', 'lookup']);
+  for (const kind of ['lookup', 'vod-token', 'vod-master', 'media']) await answer(kind);
+  assert.equal((await second)?.body, windowAt(12));
+});
+
+test('simultaneous DVR callers share a failed lookup and allow the next poll to retry', async () => {
+  let requests = 0;
+  const pool = createBackupPool({
+    channel: 'demo',
+    getHeaders: () => ({}),
+    request: async () => {
+      requests++;
+      return Response.error();
+    },
+  });
+  const poll = () => pool.fetchArchivePlaylist(target);
+  assert.deepEqual(await Promise.all([poll(), poll(), poll()]), [undefined, undefined, undefined]);
+  assert.equal(requests, 1);
+  assert.equal(await poll(), undefined);
+  assert.equal(requests, 2);
+});
+
+test('the DVR deadline releases a poll even if the playlist answers late', async () => {
+  const { pool, sent, answer, open } = slowFixture([], true);
+  const deadline = new AbortController();
+  const first = pool.fetchArchivePlaylist(target, deadline.signal);
+  for (const kind of ['lookup', 'vod-token', 'vod-master']) await answer(kind);
+  const stale = open.shift()!;
+  deadline.abort(timedOut());
+  assert.equal(await Promise.race([first, setImmediate('still waiting')]), undefined);
+  assert.equal(stale.signal.aborted, true);
+  const second = pool.fetchArchivePlaylist(target);
+  stale.answer('invalid');
+  await answer('media');
+  assert.equal((await second)?.body, windowAt(12));
+  assert.deepEqual(sent, ['lookup', 'vod-token', 'vod-master', 'media', 'media']);
+});
+
+test('a hung DVR step releases a waiting poll and retries only fresh access for the same recording', async (t) => {
+  mockPlaybackDeadlines(t);
+  const { pool, open, sent, answer, recordingIds } = slowFixture([hd], true);
+  const deadline = new AbortController();
+  const first = pool.fetchArchivePlaylist(target, deadline.signal);
+  await answer('lookup');
+  await answer('vod-token');
+  t.mock.timers.tick(1300);
+  deadline.abort(timedOut());
+  assert.equal(await first, undefined);
+
+  const stale = open.shift()!;
+  const second = pool.fetchArchivePlaylist(target);
+  t.mock.timers.tick(1500);
+  await setImmediate();
+  assert.equal(stale.signal.aborted, true);
+  assert.deepEqual(sent, ['lookup', 'vod-token', 'vod-master', 'vod-token']);
+  assert.deepEqual(recordingIds, ['999', '999']);
+  stale.answer();
+  await answer('vod-token');
+  await answer('vod-master');
+  await answer('media');
+  assert.equal((await second)?.body, windowAt(12));
+});
+
+test('a timed-out DVR token cannot keep an old recording ID alive indefinitely', async (t) => {
+  mockPlaybackDeadlines(t);
+  const { pool, open, sent, answer, reset } = slowFixture();
+  const first = pool.fetchArchivePlaylist(target);
+  await answer('lookup');
+  t.mock.timers.tick(2800);
+  await first;
+  assert.equal(open.shift()?.signal.aborted, true);
+  const retry = pool.fetchArchivePlaylist(target);
+  t.mock.timers.tick(2800);
+  await retry;
+  t.mock.timers.tick(10_000);
+  const after = pool.fetchArchivePlaylist(target);
+  assert.deepEqual(sent, ['lookup', 'vod-token', 'vod-token', 'lookup']);
+  reset.abort();
+  await after;
+});
+
+test('searches that time out leave at most one load per backup, and none for long', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const backups = Array.from({ length: 14 }, (_, i) => ({ ...hd, id: String(i), hd: i < 10 }));
+  const { pool, open, sent, reset } = slowFixture(backups);
+  const alive = () => open.filter(({ signal }) => !signal.aborted).length;
+  const poll = async (forceFresh: boolean) => {
+    const deadline = new AbortController();
+    const options = { deadline: deadline.signal, forceFresh };
+    const searches = (['hd', 'fallback'] as const).map((tier) =>
+      pool.fetchCleanBackup(target, null, { ...options, tier }),
+    );
+    searches.push(pool.fetchArchivePlaylist(target, deadline.signal).then(() => undefined));
+    deadline.abort(timedOut());
+    await Promise.all(searches);
+  };
+  pool.prewarm();
+  await poll(false);
+  const kept = alive();
+  assert.equal(kept, 4 + 4 + 1, 'the first HD and fallback probes and the recording');
+  for (let i = 0; i < 10; i++) {
+    await poll(false);
+    assert.equal(sent.length, kept, 'a later search joins the loads that are still running');
+  }
+  for (let i = 0; i < 10; i++) {
+    await poll(true);
+    assert.equal(alive(), kept, 'a replaced load ends');
+  }
+  t.mock.timers.tick(2800);
+  assert.equal(alive(), 0);
+
+  await poll(false);
+  assert.equal(alive(), kept);
+  reset.abort();
+  assert.equal(alive(), 0);
+  await setImmediate();
+  await poll(false);
+  assert.equal(alive(), 0, 'nothing stays running after a reset');
+});
+
+test('a load that was given up cannot bring back an old session', async () => {
+  const { pool, open, sent, answer } = slowFixture([bridge]);
+  const leave = async () => {
+    const deadline = new AbortController();
+    const result = pool.fetchCleanBackup(target, null, { deadline: deadline.signal });
+    deadline.abort(timedOut());
+    assert.equal(await result, undefined);
+    return open.shift()!.signal;
+  };
+  const invalidated = await leave();
+  pool.invalidateCandidate(bridge.id);
+  assert.equal(invalidated.aborted, true);
+
+  const outdated = await leave();
+  pool.registerPbpMaster(playlist('player'), master + '&fast_bread=true');
+  assert.equal(outdated.aborted, true);
+  await setImmediate();
+  const found = pool.fetchCleanBackup(target);
+  await setImmediate();
+  await answer('media');
+  assert.equal((await found)?.variant.url, cdn + 'player.m3u8');
+  assert.deepEqual(sent, ['token', 'token', 'media']);
+});
+
+test('loads that finish after a break leave live video and the badge alone', async (t) => {
+  mockPlaybackDeadlines(t);
+  const { open, answer, request } = slowFixture();
+  const events: Activity[] = [];
+  let native = windowAt(10);
+  const fetch = filterPlaylists(
+    async (input, init) => {
+      const url = String(input);
+      if (url.startsWith(origin) && !init?.signal) return new Response(playlist('native'));
+      return url.startsWith(media) ? new Response(native) : request(input, init);
+    },
+    { candidates: [hd], onActivity: (event) => events.push(event) },
+  );
+  const poll = async () => (await fetch(media)).text();
+  await fetch(master);
+  await poll();
+  native = ad(11);
+  const during = poll();
+  await setImmediate();
+  t.mock.timers.tick(1000);
+  await answer('token');
+  t.mock.timers.tick(500);
+  await setImmediate();
+  t.mock.timers.tick(1300);
+  await during;
+  assert.equal(events.at(-1)?.source, 'blank');
+  assert.deepEqual(
+    open.map(({ kind, signal }) => [kind, signal.aborted]),
+    [
+      ['master', false],
+      ['lookup', false],
+    ],
+  );
+
+  native = windowAt(12);
+  const seen = events.length;
+  const live = await poll();
+  for (const kind of ['master', 'lookup', 'vod-token', 'vod-master']) await answer(kind);
+  assert.equal(await poll(), live);
+  assert.ok(live.includes('/12.ts'));
+  assert.equal(events.length, seen);
+  assert.equal(open.length, 0);
+});
+
+test('a cancelled poll or an idle player stops the recording left behind at the deadline', async (t) => {
+  mockPlaybackDeadlines(t);
+  for (const cancel of [false, true]) {
+    const { open, answer, request, sent } = slowFixture([], true);
+    const events: Activity[] = [];
+    let native = ad(11);
+    const fetch = filterPlaylists(
+      async (input, init) => {
+        if (String(input).startsWith(origin)) return new Response(playlist('native'));
+        if (String(input) === media) return new Response(native);
+        return request(input, init);
+      },
+      { candidates: [], onActivity: (event) => events.push(event) },
+    );
+    const controller = new AbortController();
+    await fetch(master);
+    const pending = fetch(media, { signal: controller.signal });
+    await setImmediate();
+    t.mock.timers.tick(2500);
+    await answer('lookup');
+    t.mock.timers.tick(300);
+    await pending;
+    assert.equal(events.at(-1)?.source, 'blank');
+    assert.equal(open[0]?.signal.aborted, false);
+
+    if (cancel) {
+      controller.abort();
+    } else {
+      native = windowAt(12);
+      await fetch(media);
+      t.mock.timers.tick(2200);
+      await answer('vod-token');
+      await fetch(media);
+      assert.equal(
+        open[0]?.signal.aborted,
+        false,
+        'a short clean gap can still need the recording',
+      );
+      t.mock.timers.tick(1000);
+      await fetch(media);
+      assert.equal(events.at(-1)?.state, 'idle');
+    }
+    assert.equal(open[0]?.signal.aborted, true);
+    const before = sent.length;
+    open[0]?.answer();
+    await setImmediate();
+    assert.equal(sent.length, before);
+  }
+});
+
+test('a prepared load that hangs is dropped, but a slow one has time for every step', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { pool, open, answer } = slowFixture();
+  pool.prewarm();
+  t.mock.timers.tick(2000);
+  await answer('token');
+  t.mock.timers.tick(2000);
+  assert.equal(open[0]?.signal.aborted, false);
+  t.mock.timers.tick(800);
+  assert.equal(open.shift()?.signal.aborted, true);
+  await setImmediate();
+
+  const search = pool.fetchCleanBackup(target);
+  for (const kind of ['token', 'master', 'media']) await answer(kind);
+  assert.equal((await search)?.body, windowAt(12));
+});
+
+function pictureByPictureFixture(heights: readonly (480 | 720 | 1080)[], extraHd = 0) {
   const events: Activity[] = [];
   const anonSessions = new Set<string>();
   const sessionHeaders = {
@@ -885,6 +1793,10 @@ function pictureByPictureFixture(heights: readonly (480 | 720 | 1080)[]) {
   };
   const anonHeaderNames: string[][] = [];
   const state = {
+    token: tokenResponse,
+    archiveAvailable: true,
+    native: ad(10),
+    beforeAuthMaster: async (signal?: AbortSignal | null) => signal?.throwIfAborted(),
     authBody: async (signal?: AbortSignal | null) => {
       signal?.throwIfAborted();
       return ad(10);
@@ -915,13 +1827,13 @@ function pictureByPictureFixture(heights: readonly (480 | 720 | 1080)[]) {
         const body = JSON.parse(String(init?.body ?? '{}'));
         if (body.query?.includes('videos(')) {
           state.archiveRequests++;
-          return Response.json(recordings(true));
+          return Response.json(recordings(state.archiveAvailable));
         }
         if (body.variables.platform === 'ps4') {
           const headers = new Headers(init?.headers);
           anonHeaderNames.push(Object.keys(sessionHeaders).filter((name) => headers.has(name)));
         }
-        return tokenResponse(body.variables);
+        return state.token(body.variables);
       }
 
       if (url.hostname === 'usher.ttvnw.net') {
@@ -940,11 +1852,14 @@ function pictureByPictureFixture(heights: readonly (480 | 720 | 1080)[]) {
             state.hdAnonFirstSessionDirty && session === anonSessions.values().next().value;
           return new Response(playlist(stale ? 'hd-stale' : 'hd-anon'));
         }
-        if (sig === 'sig-site-android') return new Response(playlist('hd-auth'));
+        if (sig === 'sig-site-android') {
+          await state.beforeAuthMaster(init?.signal);
+          return new Response(playlist('hd-auth'));
+        }
         return new Response(playlist('native'));
       }
 
-      if (url.href.startsWith(media)) return new Response(ad(10));
+      if (url.href.startsWith(media)) return new Response(state.native);
       if (url.href.startsWith(cdn + 'hd-auth')) {
         return new Response(await state.authBody(init?.signal));
       }
@@ -971,6 +1886,7 @@ function pictureByPictureFixture(heights: readonly (480 | 720 | 1080)[]) {
       candidates: [
         hd,
         { id: 'site@ps4:anon', playerType: 'site', platform: 'ps4', hd: true, anonymous: true },
+        ...Array.from({ length: extraHd }, (_, i) => ({ ...hd, id: String(i) })),
         bridge,
       ],
       onActivity: (event) => events.push(event),
@@ -1042,10 +1958,186 @@ test('a slow live fallback still wins over a ready recording and cancels further
   assert.equal(events.at(-1)?.source, 'backup');
 });
 
+for (const timing of [
+  'during fallback',
+  'fallback first',
+  'dirty HD',
+  'superseded',
+  'aborted',
+  'after blank',
+  'after clean',
+  'expired',
+  'cancelled',
+]) {
+  test(`a late HD master after refusals without a recording (${timing})`, async (t) => {
+    mockPlaybackDeadlines(t);
+    const { fetch, state, events, poll } = pictureByPictureFixture([480]);
+    state.archiveAvailable = false;
+    const refused = () => new Response('', { status: 503 });
+    state.token = refused;
+    await fetch(master);
+    await poll();
+    assert.equal(events.at(-1)?.source, 'blank');
+
+    const masterReady = gate();
+    const mediaReady = gate();
+    const fallback = gate();
+    let fallbackSignal: AbortSignal | null | undefined;
+    let tokens = 0;
+    let reads = 0;
+    state.token = (variables) => {
+      tokens++;
+      return variables.platform === 'ps4' ? refused() : tokenResponse(variables);
+    };
+    state.beforeAuthMaster = async () => masterReady.wait;
+    state.beforePbp = async (signal) => {
+      fallbackSignal = signal;
+      await fallback.wait;
+    };
+    state.authBody = async (signal) => {
+      reads++;
+      await mediaReady.wait;
+      signal?.throwIfAborted();
+      return timing === 'dirty HD' ? ad(12) : windowAt(12);
+    };
+    const controller = new AbortController();
+    const retry = fetch(media, { signal: controller.signal }).then((response) => response.text());
+    await setImmediate();
+    t.mock.timers.tick(1500);
+    await setImmediate();
+    assert.deepEqual(state.pbpRequests, [480]);
+    masterReady.open();
+    await setImmediate();
+    assert.equal(reads, 1, 'read HD while the fallback is still pending');
+    assert.equal(fallbackSignal?.aborted, false);
+    const attempts = tokens;
+    if (timing === 'during fallback') {
+      mediaReady.open();
+      assert.equal(await Promise.race([retry, setImmediate('still waiting')]), windowAt(12));
+      assert.equal(fallbackSignal.aborted, true);
+      assert.equal(events.at(-1)?.resolution, '1080p');
+      fallback.open();
+    } else if (timing === 'fallback first' || timing === 'dirty HD') {
+      if (timing === 'dirty HD') mediaReady.open();
+      await setImmediate();
+      assert.equal(fallbackSignal.aborted, false);
+      fallback.open();
+      assert.equal(await Promise.race([retry, setImmediate('still waiting')]), windowAt(11));
+      assert.equal(events.at(-1)?.resolution, '480p');
+      mediaReady.open();
+    } else if (timing === 'superseded' || timing === 'aborted') {
+      if (timing === 'aborted') {
+        controller.abort();
+        await assert.rejects(retry, { name: 'AbortError' });
+      } else {
+        state.native = windowAt(13);
+        assert.equal(await poll(), windowAt(13));
+        assert.equal(await retry, windowAt(13));
+      }
+      assert.equal(fallbackSignal.aborted, true);
+      mediaReady.open();
+      fallback.open();
+      await setImmediate();
+      assert.deepEqual(
+        events.map((event) => event.source),
+        ['blank'],
+      );
+    } else {
+      t.mock.timers.tick(1300);
+      await retry;
+      assert.equal(events.at(-1)?.source, 'blank');
+      fallback.open();
+      mediaReady.open();
+      await setImmediate();
+      if (timing === 'after clean') {
+        state.native = windowAt(13);
+        await poll();
+        state.native = ad(14);
+      }
+      if (timing === 'expired') t.mock.timers.tick(3001);
+      if (timing === 'cancelled') controller.abort();
+      state.authBody = async () => windowAt(15);
+      assert.equal(await poll(), timing === 'after blank' ? windowAt(12) : windowAt(15));
+    }
+    if (timing === 'during fallback' || timing === 'after blank') assert.equal(tokens, attempts);
+    assert.equal(state.archiveRequests, 1);
+  });
+}
+
+for (const winner of ['HD', '480p', 'archive', 'cancel']) {
+  test(`slow playlists share the poll after two blank timeouts (${winner})`, async (t) => {
+    mockPlaybackDeadlines(t);
+    const { fetch, state, events, poll } = pictureByPictureFixture([480]);
+    const pending: AbortSignal[] = [];
+    const hang = async (signal?: AbortSignal | null): Promise<never> => {
+      pending.push(signal!);
+      await once(signal!, 'abort');
+      throw signal!.reason;
+    };
+    const tick = async (ms: number) => {
+      t.mock.timers.tick(ms);
+      await setImmediate();
+    };
+    state.hdAnonDirty = true;
+    state.authBody = state.beforePbp = state.beforeArchive = hang;
+    await fetch(master);
+    for (let i = 0; i < 2; i++) {
+      const first = poll();
+      await setImmediate();
+      assert.equal(state.pbpRequests.length, i, 'HD gets a head start on the first two polls');
+      await tick(1500);
+      await tick(1300);
+      await first;
+      assert.equal(events.at(-1)?.source, 'blank');
+    }
+    assert.ok(pending.every((signal) => signal.aborted));
+    pending.length = 0;
+
+    const slow = async (signal?: AbortSignal | null) => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 1350));
+      signal?.throwIfAborted();
+    };
+    if (winner !== 'cancel') state.beforeArchive = slow;
+    if (winner === 'HD' || winner === '480p') state.beforePbp = slow;
+    if (winner === 'HD') {
+      state.authBody = async () => {
+        await new Promise<void>((resolve) => setTimeout(resolve, 1700));
+        return windowAt(12);
+      };
+    }
+    const controller = new AbortController();
+    const retry = fetch(media, { signal: controller.signal });
+    await setImmediate();
+    if (winner === 'cancel') {
+      assert.equal(pending.length, 3);
+      controller.abort();
+      await assert.rejects(retry, { name: 'AbortError' });
+      assert.ok(pending.every((signal) => signal.aborted));
+      assert.equal(events.length, 2);
+      return;
+    }
+
+    await tick(1350);
+    await tick(150);
+    assert.equal(events.length, 2, 'a ready fallback must wait for HD');
+    await tick(200);
+    await tick(1100);
+    assert.equal(events.length, 3, 'the poll must finish by its deadline');
+    const text = await (await retry).text();
+    if (winner === 'archive') {
+      assert.ok(text.includes(cdn + '1.ts'));
+      assert.equal(events.at(-1)?.source, 'archive');
+    } else {
+      assert.equal(text, windowAt(winner === 'HD' ? 12 : 11));
+      assert.equal(events.at(-1)?.quality, winner);
+    }
+  });
+}
+
 for (const height of [1080, 720] as const) {
-  test(`keeps the ${height}p picture-by-picture rendition when the master also offers 480p`, async (t) => {
+  test(`keeps the ${height}p picture-by-picture rendition without probing for an HD upgrade`, async (t) => {
     t.mock.timers.enable({ apis: ['Date'], now: 20_000 });
-    const { fetch, state, events, poll } = pictureByPictureFixture(
+    const { fetch, state, events, poll, sessionCount } = pictureByPictureFixture(
       height === 1080 ? [480, 720, 1080] : [480, 720],
     );
     state.hdAnonDirty = true;
@@ -1054,11 +2146,18 @@ for (const height of [1080, 720] as const) {
     assert.equal(events.at(-1)?.source, 'backup');
     assert.equal(events.at(-1)?.quality, 'HD');
 
+    const sessions = sessionCount();
+    const authMaster = t.mock.fn(state.beforeAuthMaster);
+    state.beforeAuthMaster = authMaster;
     t.mock.timers.tick(11_000);
     state.pbpSeq++;
     assert.equal(await poll(), windowAt(12));
+    await setImmediate();
+    assert.equal(authMaster.mock.callCount(), 0);
+    assert.equal(sessionCount(), sessions);
     assert.deepEqual(state.pbpRequests, [height, height]);
     assert.equal(events.at(-1)?.quality, 'HD');
+    assert.equal(events.at(-1)?.resolution, `${height}p`);
     assert.equal(state.archiveRequests, 0);
   });
 }
@@ -1075,6 +2174,212 @@ test('retries a stale anonymous session before using picture-by-picture', async 
   assert.equal(events.at(-1)?.quality, 'HD');
   assert.equal(sessionCount(), 2);
   assert.deepEqual(anonHeaderNames, [[], []]);
+});
+
+test('a 480p bridge finishes a slow HD load without reopening dirty sessions', async (t) => {
+  mockPlaybackDeadlines(t);
+  const { fetch, state, events, poll, sessionCount } = pictureByPictureFixture([480]);
+  const masterReady = gate();
+  let masters = 0;
+  state.beforeAuthMaster = () => {
+    masters++;
+    return masterReady.wait;
+  };
+  state.authBody = async () => windowAt(12);
+  state.hdAnonDirty = true;
+  await fetch(master);
+  const first = poll();
+  await setImmediate();
+  const dirtySessions = sessionCount();
+  t.mock.timers.tick(1500);
+  assert.equal(await first, windowAt(11));
+  assert.equal(events.at(-1)?.quality, '480p');
+
+  masterReady.open();
+  await setImmediate();
+  assert.equal(await poll(), windowAt(12));
+  assert.equal(events.at(-1)?.resolution, '1080p');
+  assert.deepEqual(state.pbpRequests, [480]);
+  assert.equal(masters, 1);
+  assert.equal(sessionCount(), dirtySessions);
+});
+
+test('a slow fresh HD session can finish while the player keeps polling 480p', async (t) => {
+  mockPlaybackDeadlines(t);
+  const { fetch, state, events, poll, sessionCount } = pictureByPictureFixture([480]);
+  state.hdAnonDirty = true;
+  await fetch(master);
+  assert.equal(await poll(), windowAt(11));
+  const dirtySessions = sessionCount();
+  const ready = gate();
+  state.beforeAuthMaster = () => ready.wait;
+  state.authBody = async () => windowAt(14);
+  t.mock.timers.tick(10_000);
+  state.pbpSeq++;
+  assert.equal(await poll(), windowAt(12));
+  t.mock.timers.tick(2000);
+  state.pbpSeq++;
+  assert.equal(await poll(), windowAt(13));
+  assert.equal(events.at(-1)?.quality, '480p');
+  ready.open();
+  await setImmediate();
+  assert.equal(await poll(), windowAt(14));
+  assert.equal(events.at(-1)?.resolution, '1080p');
+  assert.equal(sessionCount(), dirtySessions + 1);
+});
+
+test('a ready HD upgrade releases a hung 480p poll before it starts another search', async (t) => {
+  mockPlaybackDeadlines(t);
+  const { fetch, state, events, poll, sessionCount } = pictureByPictureFixture([480]);
+  state.hdAnonDirty = true;
+  await fetch(master);
+  assert.equal(await poll(), windowAt(11));
+
+  const ready = gate();
+  state.beforeAuthMaster = () => ready.wait;
+  state.authBody = async () => windowAt(14);
+  let bridgeSignal: AbortSignal | null | undefined;
+  state.beforePbp = async (signal) => {
+    bridgeSignal = signal;
+    await once(signal!, 'abort');
+    throw signal!.reason;
+  };
+  t.mock.timers.tick(10_000);
+  const pending = poll();
+  await setImmediate();
+  const sessions = sessionCount();
+  assert.equal(bridgeSignal?.aborted, false);
+  t.mock.timers.tick(900);
+  ready.open();
+  await setImmediate();
+  assert.equal(bridgeSignal.aborted, true);
+  assert.equal(await pending, windowAt(14));
+  assert.equal(events.at(-1)?.resolution, '1080p');
+  t.mock.timers.tick(2000);
+  await setImmediate();
+  assert.equal(sessionCount(), sessions);
+  assert.equal(state.archiveRequests, 0);
+});
+
+test('after a slow live poll a short HD search can finish the first playlist', async (t) => {
+  mockPlaybackDeadlines(t);
+  const { fetch, state, events, poll } = pictureByPictureFixture([480]);
+  state.hdAnonDirty = true;
+  await fetch(master);
+  assert.equal(await poll(), windowAt(11));
+
+  const tick = async (ms: number) => {
+    t.mock.timers.tick(ms);
+    await setImmediate();
+  };
+  // The first upgrade already gets a longer search. Keep it dirty.
+  await tick(10_000);
+  state.pbpSeq++;
+  assert.equal(await poll(), windowAt(12));
+  await setImmediate();
+
+  const current = gate();
+  state.beforePbp = () => current.wait;
+  state.pbpSeq++;
+  const slow = poll();
+  await setImmediate();
+  await tick(1100);
+  current.open();
+  assert.equal(await slow, windowAt(13));
+
+  await tick(8900);
+  const masterReady = gate();
+  state.beforeAuthMaster = () => masterReady.wait;
+  let attempts = 0;
+  state.authBody = async (signal) => {
+    if (++attempts === 1) {
+      await once(signal!, 'abort');
+      throw signal!.reason;
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 1200));
+    signal?.throwIfAborted();
+    return windowAt(15);
+  };
+  state.pbpSeq++;
+  assert.equal(await poll(), windowAt(14));
+  await tick(2500);
+  masterReady.open();
+  await setImmediate();
+  await tick(60);
+  await tick(1200);
+  assert.equal(await poll(), windowAt(15));
+  assert.equal(events.at(-1)?.resolution, '1080p');
+  assert.deepEqual(state.pbpRequests, [480, 480, 480, 480]);
+});
+
+test('a slow HD search reaches the last candidate while 480p keeps playing', async (t) => {
+  mockPlaybackDeadlines(t);
+  const { fetch, state, events, poll } = pictureByPictureFixture([480], 9);
+  state.hdAnonDirty = true;
+  await fetch(master);
+  assert.equal(await poll(), windowAt(11));
+
+  let calls = 0;
+  state.beforeAuthMaster = () => new Promise((resolve) => setTimeout(resolve, 2400));
+  state.authBody = async () => (++calls === 10 ? windowAt(16) : ad(10));
+  t.mock.timers.tick(10_000);
+  for (const seq of [12, 13, 14]) {
+    state.pbpSeq = seq;
+    assert.equal(await poll(), windowAt(seq));
+    assert.equal(events.at(-1)?.quality, '480p');
+    await setImmediate();
+    t.mock.timers.tick(2400);
+    await setImmediate();
+  }
+  assert.equal(await poll(), windowAt(16));
+  assert.equal(events.at(-1)?.resolution, '1080p');
+  assert.equal(calls, 10);
+});
+
+test('hung playlists release HD slots, and only one search per minute goes further', async (t) => {
+  mockPlaybackDeadlines(t);
+  const { fetch, state, poll } = pictureByPictureFixture([480], 9);
+  state.hdAnonDirty = true;
+  await fetch(master);
+  assert.equal(await poll(), windowAt(11));
+
+  let starts = 0;
+  let pending = 0;
+  state.beforeAuthMaster = async () => {
+    starts++;
+  };
+  state.authBody = async (signal) => {
+    pending++;
+    await once(signal!, 'abort');
+    pending--;
+    throw signal!.reason;
+  };
+  const tick = async (ms: number) => {
+    t.mock.timers.tick(ms);
+    await setImmediate();
+  };
+  const origin = Date.now();
+  const startAt = async (seconds: number) => {
+    await tick(origin + seconds * 1000 - Date.now());
+    assert.equal(pending, 0);
+    starts = 0;
+    state.pbpSeq++;
+    assert.equal(await poll(), windowAt(state.pbpSeq));
+    await setImmediate();
+    await tick(60);
+    assert.equal(pending, 4);
+    await tick(2800 - 60);
+    return { masters: starts, pending };
+  };
+  assert.deepEqual(await startAt(10), { masters: 8, pending: 4 });
+  // The short search retries the interrupted playlists without replacing their masters.
+  assert.deepEqual(await startAt(20), { masters: 0, pending: 0 });
+  assert.deepEqual(await startAt(70), { masters: 8, pending: 4 });
+  fetch.reset();
+  await tick(0);
+  assert.equal(pending, 0);
+  await tick(10_000);
+  assert.equal(starts, 8);
 });
 
 test('uses a 480p-only live fallback ahead of the archive and returns to HD when clean', async (t) => {
@@ -1122,6 +2427,151 @@ test('uses a 480p-only live fallback ahead of the archive and returns to HD when
   assert.equal(events.at(-1)?.resolution, '1080p');
 });
 
+async function refusedArchive(t: TestContext) {
+  mockPlaybackDeadlines(t);
+  const fixture = pictureByPictureFixture([480], 4);
+  const { fetch, state, events, poll } = fixture;
+  const refused = () => new Response('', { status: 503 });
+  state.token = (vars) => (vars.isVod ? tokenResponse(vars) : refused());
+  await fetch(master);
+  await poll();
+  assert.equal(events.at(-1)?.source, 'archive');
+  state.token = (vars) => (vars.platform === 'ps4' ? refused() : tokenResponse(vars));
+  return fixture;
+}
+
+for (const outcome of ['HD', 'reset']) {
+  test(`a slow DVR poll releases without another search on ${outcome}`, async (t) => {
+    const { fetch, state, events, poll } = await refusedArchive(t);
+    const ready = gate();
+    const token = state.token;
+    let starts = 0;
+    state.token = (vars) => {
+      starts++;
+      return token(vars);
+    };
+    state.beforeAuthMaster = () => ready.wait;
+    state.authBody = async () => windowAt(20);
+    const archive = gate();
+    let archiveSignal: AbortSignal | null | undefined;
+    state.beforeArchive = (signal) => {
+      archiveSignal = signal;
+      return archive.wait;
+    };
+    t.mock.timers.tick(10_000);
+    const pending = poll();
+    await setImmediate();
+    assert.equal(archiveSignal?.aborted, false);
+    const sessions = starts;
+    t.mock.timers.tick(900);
+    if (outcome === 'reset') fetch.reset();
+    ready.open();
+    await setImmediate();
+    assert.equal(archiveSignal.aborted, true);
+    assert.equal(await pending, outcome === 'reset' ? state.native : windowAt(20));
+    archive.open();
+    t.mock.timers.tick(10_000);
+    await setImmediate();
+    assert.equal(starts, sessions);
+    assert.deepEqual(
+      events.map((e) => e.source),
+      outcome === 'reset' ? ['archive'] : ['archive', 'backup'],
+    );
+    if (outcome === 'HD') assert.equal(events.at(-1)?.resolution, '1080p');
+    assert.deepEqual(state.pbpRequests, []);
+  });
+}
+
+test('a pending 480p bridge cannot preempt HD during a slow DVR poll', async (t) => {
+  const { state, events, poll } = await refusedArchive(t);
+  state.token = (vars) =>
+    vars.playerType === 'picture-by-picture'
+      ? tokenResponse(vars)
+      : new Response('', { status: 503 });
+  state.pbpSeq = 20;
+  const archive = gate();
+  state.beforeArchive = () => archive.wait;
+  t.mock.timers.tick(10_000);
+  const pending = poll();
+  await setImmediate();
+  assert.deepEqual(state.pbpRequests, [480]);
+  assert.equal(events.at(-1)?.source, 'archive');
+  state.token = tokenResponse;
+  state.hdAnonDirty = true;
+  state.authBody = async () => windowAt(21);
+  t.mock.timers.tick(1500);
+  await setImmediate();
+  archive.open();
+  assert.equal(await pending, windowAt(21));
+  assert.equal(events.at(-1)?.resolution, '1080p');
+});
+
+test('DVR keeps playing while a later HD session recovers from refused tokens', async (t) => {
+  const { state, events, poll } = await refusedArchive(t);
+  let starts = 0;
+  state.beforeAuthMaster = async () => {
+    const index = starts++;
+    await new Promise((resolve) => setTimeout(resolve, 2100));
+    if (index < 4) throw new TypeError('Failed to fetch');
+  };
+  state.authBody = async () => windowAt(20);
+  state.beforeArchive = () => new Promise((resolve) => setTimeout(resolve, 1200));
+  t.mock.timers.tick(2000);
+  const current = poll();
+  await setImmediate();
+  t.mock.timers.tick(1000);
+  await setImmediate();
+  assert.equal(starts, 0, 'an ordinary archive poll does not reopen refused sessions');
+  t.mock.timers.tick(200);
+  await current;
+  t.mock.timers.tick(6800);
+  const upgrade = poll();
+  await setImmediate();
+  assert.equal(starts, 4);
+  t.mock.timers.tick(1200);
+  await upgrade;
+  assert.equal(events.at(-1)?.source, 'archive');
+  t.mock.timers.tick(900);
+  await setImmediate();
+  assert.equal(starts, 5);
+  t.mock.timers.tick(2100);
+  await setImmediate();
+  assert.equal(await poll(), windowAt(20));
+  assert.equal(events.at(-1)?.resolution, '1080p');
+  assert.deepEqual(state.pbpRequests, []);
+});
+
+test('a hung HD retry from DVR still leaves time for a slow live fallback', async (t) => {
+  const { state, events, poll } = await refusedArchive(t);
+  state.pbpSeq = 20;
+  state.authBody = async (signal) => {
+    await once(signal!, 'abort');
+    throw signal!.reason;
+  };
+  state.beforePbp = async (signal) => {
+    if (state.pbpRequests.length === 1) {
+      await once(signal!, 'abort');
+      throw signal!.reason;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  };
+  t.mock.timers.tick(10_000);
+  await poll();
+  assert.equal(events.at(-1)?.source, 'archive');
+  t.mock.timers.tick(60);
+  await setImmediate();
+  t.mock.timers.tick(6140);
+  await setImmediate();
+  assert.deepEqual(state.pbpRequests, [480]);
+  t.mock.timers.tick(60);
+  await setImmediate();
+  t.mock.timers.tick(1000);
+  await setImmediate();
+  assert.equal(await poll(), windowAt(20));
+  assert.equal(events.at(-1)?.source, 'backup');
+  assert.equal(events.at(-1)?.quality, '480p');
+});
+
 test('a stalled archive gives way to a newly clean low-latency bridge when HD is dirty', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 20_000 });
   const { fetch, state, events, poll } = pictureByPictureFixture([480]);
@@ -1136,6 +2586,38 @@ test('a stalled archive gives way to a newly clean low-latency bridge when HD is
   assert.equal(await poll(), windowAt(25));
   assert.equal(events.at(-1)?.quality, '480p');
   assert.equal(events.at(-1)?.source, 'backup');
+});
+
+test('marked live polls limit refused prewarms without delaying a real HD search', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100_000 });
+  const { fetch, state, events, poll } = fixture();
+  let tokens = 0;
+  state.token = () => {
+    tokens++;
+    return new Response('', { status: 503 });
+  };
+  await fetch(master);
+  await setImmediate();
+  t.mock.timers.tick(120_000);
+  tokens = 0;
+  state.native = windowAt(10).replace('#EXTINF:', '#EXT-X-DATERANGE:ID="stitched-ad-1"\n#EXTINF:');
+  for (let i = 0; i < 45; i++) {
+    t.mock.timers.tick(2000);
+    assert.equal(await poll(), windowAt(10));
+    await setImmediate();
+  }
+  assert.equal(tokens, 6, 'each of two candidates is retried three times in 90 seconds');
+  fetch.reset('demo');
+  await poll();
+  await setImmediate();
+  assert.equal(tokens, 8, 'a new session can prewarm immediately');
+
+  state.token = tokenResponse;
+  state.native = ad(11);
+  state.backupBody = () => windowAt(11);
+  assert.equal(await poll(), windowAt(11));
+  assert.equal(events.at(-1)?.source, 'backup');
+  assert.equal(events.at(-1)?.quality, 'HD');
 });
 
 test('non-stitched active ad markers over live video strip cleanly and emit HD blocking activity', async (t) => {

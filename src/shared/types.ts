@@ -53,6 +53,8 @@ export interface TabStatus {
   creatorId?: string | undefined;
   avatar?: string | undefined;
   displayName?: string | undefined;
+  /** A full status request can still fill in the name or picture. */
+  profilePending?: boolean | undefined;
 }
 
 export function isAdKind(value: unknown): value is AdKind {

@@ -1,7 +1,7 @@
 import { addBounded } from '../../../shared/bounded.ts';
 import { formatResolution } from '../../../shared/format.ts';
 import type { Activity, AdType, BlockSource } from '../../../shared/types.ts';
-import { isHdQuality, type BackupPool, type BackupResult } from './backups.ts';
+import { isHdQuality, untilAborted, type BackupPool, type BackupResult } from './backups.ts';
 import {
   alignLive,
   archiveWindow,
@@ -19,12 +19,17 @@ const RECOVERY_DEADLINE_MS = 2800;
 const ALTERNATE_PROBE_DELAY_MS = 1000;
 const HD_PROBE_DEADLINE_MS = 1500;
 const UPGRADE_INTERVAL_MS = 10_000;
-const HD_UPGRADE_DEADLINE_MS = 1800;
+const FULL_UPGRADE_INTERVAL_MS = 60_000;
+const FULL_UPGRADE_DEADLINE_MS = 9000;
+const FULL_HD_WINDOW_MS = FULL_UPGRADE_DEADLINE_MS - RECOVERY_DEADLINE_MS;
+const HD_SESSION_WINDOW_MS = 1800;
 const UPGRADE_MAX_AGE_MS = 3000;
 const MIN_ADVANCE_STALL_MS = 4500;
 const MAX_ADVANCE_STALL_MS = 12_000;
 const ADVANCE_STALL_MARGIN_MS = 2500;
 const BACKUP_SWITCH_LAG_SEGS = 2;
+const ARCHIVE_WINDOW_SIZE = 2;
+const MAX_ARCHIVE_CACHE_CHARS = 1_048_576;
 
 function lastSequence(text: string): number | undefined {
   const first = /^#EXT-X-MEDIA-SEQUENCE:(\d+)/m.exec(text);
@@ -121,12 +126,23 @@ interface AdCreditContext {
 interface PendingUpgrade {
   result: BackupResult;
   fetchedAt: number;
+  signal: AbortSignal;
+}
+
+interface ArchiveState {
+  first: number;
+  base: number;
+  newest: number;
+  advancedAt: number;
+  playing: boolean;
+  cached?: { url: string; body: string; window: NonNullable<ReturnType<typeof archiveWindow>> };
 }
 
 interface Poll {
   id: number;
   result?: Promise<string>;
   controller?: AbortController;
+  onUpgrade?: () => void;
 }
 
 export interface RecoveryOptions {
@@ -152,13 +168,12 @@ export function recovery({
 }: RecoveryOptions) {
   const timeline: { offset?: number; discontinuity?: number } = {};
   let activeBackup: Pick<BackupResult, 'variant' | 'candidateId'> | undefined;
-  let archiveState:
-    | { first: number; base: number; newest: number; advancedAt: number; playing: boolean }
-    | undefined;
+  let archiveState: ArchiveState | undefined;
   let lastAd = 0;
   let cleanCount = 0;
   let active = false;
   let latest: Poll;
+  let blankTimeouts = 0;
   let changed = false;
   let seenLive = false;
   let breakAdType: AdType | undefined;
@@ -167,8 +182,29 @@ export function recovery({
   let lastSeq: number | undefined;
   let advancedAt = 0;
   let lastUpgradeAt = 0;
+  let slowPlaylist = false;
+  let nextFullUpgradeAt = 0;
   let pendingUpgrade: PendingUpgrade | undefined;
   let probe: AbortController | undefined;
+  let retainedHd: AbortController | undefined;
+  let retainedFallback: AbortController | undefined;
+
+  function retainUntil(tier: 'hd' | 'fallback', signal?: AbortSignal | null) {
+    const controller =
+      tier === 'hd'
+        ? (retainedHd ??= new AbortController())
+        : (retainedFallback ??= new AbortController());
+    return signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
+  }
+
+  function cancelRetained(keepHd = false) {
+    if (!keepHd) {
+      retainedHd?.abort();
+      retainedHd = undefined;
+    }
+    retainedFallback?.abort();
+    retainedFallback = undefined;
+  }
 
   function cancelUpgrade() {
     probe?.abort();
@@ -178,6 +214,7 @@ export function recovery({
 
   function clearBreakState() {
     cancelUpgrade();
+    cancelRetained();
     activeBackup = undefined;
     archiveState = undefined;
     breakAdType = statedAdType = undefined;
@@ -267,9 +304,14 @@ export function recovery({
     resolution?: string,
     credit?: AdCreditContext,
   ) {
+    if (source !== 'blank') {
+      blankTimeouts = 0;
+      if (!activeBackup && !archiveState?.playing) cancelUpgrade();
+    }
     // Keep the DVR cursor across brief returns to live so old chunks cannot replay.
     if (archiveState?.playing && source !== 'archive') {
       archiveState.playing = false;
+      delete archiveState.cached;
       advancedAt = Date.now();
     }
     const end = lastSequence(text);
@@ -315,9 +357,11 @@ export function recovery({
     const end = lastSequence(aligned);
     const lag = switching ? BACKUP_SWITCH_LAG_SEGS : 0;
     if (!isAdvancing(aligned, end, lastSeq, advancedAt, lag)) return;
+    cancelRetained(!isHdQuality(found.variant, target));
     if (switching) {
       cancelUpgrade();
       lastUpgradeAt = Date.now();
+      slowPlaylist = false;
       activeBackup = { variant: found.variant, candidateId: found.candidateId };
     }
 
@@ -333,12 +377,16 @@ export function recovery({
 
   function acceptArchive(
     native: string,
-    archive: { url: string; body: string; variant?: Variant },
+    { url, body, variant }: { url: string; body: string; variant?: Variant },
     credit?: AdCreditContext,
   ): string | undefined {
-    if (archive.body.includes('#EXT-X-ENDLIST')) return;
+    if (body.includes('#EXT-X-ENDLIST')) return;
     const nextSeq = Math.max(lastSeq ?? lastSequence(native) ?? 0, archiveState?.newest ?? 0) + 1;
-    const windowed = archiveWindow(archive.body, archive.url, archiveState ?? null, nextSeq);
+    const cached = archiveState?.cached;
+    const windowed =
+      cached?.url === url && cached.body === body
+        ? cached.window
+        : archiveWindow(body, url, archiveState ?? null, nextSeq, ARCHIVE_WINDOW_SIZE);
     if (!windowed || (lastSeq !== undefined && windowed.newest < lastSeq)) return;
     if (
       archiveState &&
@@ -346,7 +394,10 @@ export function recovery({
     )
       return;
 
-    if (!archiveState?.playing) lastUpgradeAt = Date.now();
+    if (!archiveState?.playing) {
+      lastUpgradeAt = Date.now();
+      slowPlaylist = false;
+    }
     archiveState = {
       playing: true,
       first: windowed.first,
@@ -354,11 +405,20 @@ export function recovery({
       newest: windowed.newest,
       advancedAt: archiveState?.newest === windowed.newest ? archiveState.advancedAt : Date.now(),
     };
+    // A catch-up window spans extra chunks. The same EVENT playlist must shrink on the next poll.
+    const count = windowed.newest - windowed.base - windowed.first + 1;
+    if (
+      Number.isSafeInteger(windowed.newest) &&
+      count <= ARCHIVE_WINDOW_SIZE &&
+      body.length + url.length + windowed.text.length <= MAX_ARCHIVE_CACHE_CHARS
+    ) {
+      archiveState.cached = { url, body, window: windowed };
+    }
     return recordOutput(
       windowed.text,
       'archive',
       'Archive',
-      archive.variant ? formatResolution(archive.variant.height) : undefined,
+      variant ? formatResolution(variant.height) : undefined,
       credit,
     );
   }
@@ -367,26 +427,52 @@ export function recovery({
     const ready = pendingUpgrade;
     pendingUpgrade = undefined;
     if (ready && Date.now() - ready.fetchedAt <= UPGRADE_MAX_AGE_MS) {
+      if (
+        !activeBackup &&
+        !archiveState?.playing &&
+        (ready.signal.aborted || !pool.hasCachedMaster(ready.result))
+      )
+        return;
       return acceptBackup(ready.result, true, credit);
     }
   }
 
-  function startUpgradeProbe(fromArchive: boolean, signal?: AbortSignal | null) {
+  function startUpgradeProbe(mode: 'resume' | 'fresh' | 'archive', signal?: AbortSignal | null) {
     const now = Date.now();
-    if (probe || now - lastUpgradeAt < UPGRADE_INTERVAL_MS) return;
+    if (probe || (mode !== 'resume' && now - lastUpgradeAt < UPGRADE_INTERVAL_MS)) return;
     lastUpgradeAt = now;
     const controller = new AbortController();
     probe = controller;
     const cancelled = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
+    // On slow links the same first four sessions can consume every upgrade window.
+    // Occasionally let the search reach the rest, keeping each probe on its usual budget.
+    const fullSearch = mode === 'fresh' && now >= nextFullUpgradeAt;
+    if (fullSearch) nextFullUpgradeAt = now + FULL_UPGRADE_INTERVAL_MS;
+    // DVR keeps playing during a retry. Give slow HD sessions time to reach their
+    // first playlist and reserve a full recovery window for low-latency live video.
+    const fromArchive = mode === 'archive';
+    const retry = fromArchive && pool.hasRecentRefusal();
+    // On a slow link the token and master can consume the entire probe. Leave time
+    // for the playlist without extending the window for opening new sessions.
+    const upgradeMs = RECOVERY_DEADLINE_MS + (slowPlaylist ? HD_PROBE_DEADLINE_MS : 0);
     const deadline = AbortSignal.timeout(
-      fromArchive ? RECOVERY_DEADLINE_MS : HD_UPGRADE_DEADLINE_MS,
+      fullSearch || retry ? FULL_UPGRADE_DEADLINE_MS : upgradeMs,
     );
+    const archiveHdMs = retry ? FULL_HD_WINDOW_MS : HD_PROBE_DEADLINE_MS;
+    const sessionWindow = fullSearch
+      ? FULL_HD_WINDOW_MS
+      : retry
+        ? RECOVERY_DEADLINE_MS
+        : HD_SESSION_WINDOW_MS;
     void (async () => {
       let result = await pool
         .fetchCleanBackup(target, cancelled, {
           tier: 'hd',
-          deadline: fromArchive ? AbortSignal.timeout(HD_PROBE_DEADLINE_MS) : deadline,
-          forceFresh: true,
+          retainUntil: retainUntil('hd', signal),
+          deadline: fromArchive ? AbortSignal.timeout(archiveHdMs) : deadline,
+          newSessionUntil: mode === 'resume' ? now : now + sessionWindow,
+          ...(fullSearch ? { candidateTimeoutMs: RECOVERY_DEADLINE_MS } : {}),
+          forceFresh: mode !== 'resume',
           canSwitch,
         })
         .catch(() => undefined);
@@ -394,6 +480,7 @@ export function recovery({
         result = await pool
           .fetchCleanBackup(target, cancelled, {
             tier: 'fallback',
+            retainUntil: retainUntil('fallback', signal),
             deadline,
             forceFresh: true,
             canSwitch,
@@ -401,7 +488,8 @@ export function recovery({
           .catch(() => undefined);
       }
       if (result && !cancelled.aborted && probe === controller) {
-        pendingUpgrade = { result, fetchedAt: Date.now() };
+        pendingUpgrade = { result, fetchedAt: Date.now(), signal: cancelled };
+        latest.onUpgrade?.();
       }
     })().finally(() => {
       if (probe === controller) probe = undefined;
@@ -470,12 +558,15 @@ export function recovery({
     const limited = AbortSignal.any([cancelled, deadline]);
     const backup = activeBackup;
     const fromArchive = !!archiveState?.playing;
+    let receivedUpgrade = false;
     let archiveRequest: ReturnType<BackupPool['fetchArchivePlaylist']> | undefined;
     let archiveTimer: ReturnType<typeof setTimeout> | undefined;
 
     function prepareArchive() {
       if (!fromArchive && !limited.aborted) {
-        archiveRequest ??= pool.fetchArchivePlaylist(target, limited).catch(() => undefined);
+        archiveRequest ??= pool
+          .fetchArchivePlaylist(target, limited, retainUntil('fallback', signal))
+          .catch(() => undefined);
       }
     }
 
@@ -486,10 +577,36 @@ export function recovery({
       else prepareArchive();
     }
 
+    async function raceUpgrade(reading: Promise<unknown>) {
+      if (!pendingUpgrade) {
+        const ready = new Promise<void>((resolve) => {
+          current.onUpgrade = resolve;
+        });
+        await Promise.race([reading, ready]);
+        delete current.onUpgrade;
+      }
+      if (cancelled.aborted || current !== latest || !pendingUpgrade) return;
+      // DVR also probes lower renditions. Give the alternate HD search its usual chance.
+      if (fromArchive && pendingUpgrade.result.variant.height < target.height) return;
+      receivedUpgrade = true;
+      const upgraded = consumeUpgrade(credit);
+      if (upgraded) controller.abort();
+      return upgraded;
+    }
+
     async function pollCurrent() {
-      const polled = backup
-        ? await pollVariant(backup.variant, limited).catch(() => undefined)
-        : await pool.fetchArchivePlaylist(target, limited).catch(() => undefined);
+      const reading = backup
+        ? untilAborted(pollVariant(backup.variant, limited), limited).catch(() => undefined)
+        : pool
+            .fetchArchivePlaylist(target, limited, retainUntil('fallback', signal))
+            .catch(() => undefined);
+
+      // A slow DVR or bridge poll can otherwise start another search while HD is ready.
+      if (probe && (!backup || !isHdQuality(backup.variant, target))) {
+        const upgraded = await raceUpgrade(reading);
+        if (upgraded) return upgraded;
+      }
+      const polled = await reading;
       if (cancelled.aborted || current !== latest) return;
       let accepted = consumeUpgrade(credit);
       if (!accepted && polled && !limited.aborted) {
@@ -498,6 +615,7 @@ export function recovery({
           : acceptArchive(native, polled, credit);
       }
       if (accepted) {
+        slowPlaylist = Date.now() - now >= ALTERNATE_PROBE_DELAY_MS;
         controller.abort();
         return accepted;
       }
@@ -506,6 +624,7 @@ export function recovery({
         pool.invalidateCandidate(
           backup.candidateId,
           limited.aborted || (!!text && !isCleanBackup(text)),
+          backup.variant,
         );
         activeBackup = undefined;
       }
@@ -513,24 +632,65 @@ export function recovery({
     }
 
     async function findLive() {
-      for (const tier of ['hd', 'fallback'] as const) {
-        if (limited.aborted) return;
-        if (tier === 'fallback' && !backup && !fromArchive) scheduleArchive();
-        const found = await pool
+      if (limited.aborted) return;
+      // The first timeout can just be a cold master. After two, even a prepared
+      // playlist may not fit its share of the poll. Without a master, overlapping
+      // the searches would just repeat the same refused requests.
+      const retry = blankTimeouts >= 2 && pool.hasCachedMaster();
+      const hdDeadline = retry
+        ? deadline
+        : AbortSignal.any([deadline, AbortSignal.timeout(HD_PROBE_DEADLINE_MS)]);
+      // After a refusal with no recording, an HD master can arrive during the fallback
+      // search. Read its playlist now without opening another session or delaying fallback.
+      const resume =
+        !backup &&
+        !fromArchive &&
+        pool.hasArchiveMiss() &&
+        pool.hasRecentRefusal() &&
+        !pool.hasCachedMaster();
+      function finishHd() {
+        // Another rendition can invalidate the result while fallback is still pending.
+        if (!limited.aborted && current === latest && !pendingUpgrade && !receivedUpgrade)
+          startUpgradeProbe('resume', signal);
+      }
+      function search(tier: 'hd' | 'fallback') {
+        return pool
           .fetchCleanBackup(target, cancelled, {
             tier,
-            deadline:
-              tier === 'hd'
-                ? AbortSignal.any([deadline, AbortSignal.timeout(HD_PROBE_DEADLINE_MS)])
-                : deadline,
+            retainUntil: retainUntil(tier, signal),
+            deadline: tier === 'hd' ? hdDeadline : deadline,
+            ...(resume && tier === 'hd' && { onLateMaster: finishHd }),
             canSwitch,
             pendingUrl: activeBackup?.variant.url,
           })
           .catch(() => undefined);
-        if (!found || cancelled.aborted || current !== latest) continue;
+      }
+      const hd = search('hd');
+      let fallback = retry ? search('fallback') : undefined;
+      if (retry) prepareArchive();
+      let hdTimedOut = false;
+      for (const tier of ['hd', 'fallback'] as const) {
+        if (tier === 'fallback' && !fallback) {
+          if (limited.aborted) return;
+          if (!backup && !fromArchive) scheduleArchive();
+          fallback = search('fallback');
+          if (resume && hdTimedOut) {
+            if (pool.hasCachedMaster()) finishHd();
+            const upgraded = await raceUpgrade(fallback);
+            if (upgraded) return upgraded;
+          }
+        }
+        const found = await (tier === 'hd' ? hd : fallback);
+        if (tier === 'hd') hdTimedOut = hdDeadline.aborted;
+        if (cancelled.aborted || current !== latest) return;
+        if (!found) continue;
         const accepted = acceptBackup(found, true, credit);
         if (accepted) {
           controller.abort();
+          // The HD search can time out while its sessions are still loading. Finish it
+          // behind the live bridge, keeping the cooldown for sessions that returned ads.
+          if (hdTimedOut && !isHdQuality(found.variant, target))
+            startUpgradeProbe('resume', signal);
           return accepted;
         }
       }
@@ -538,17 +698,19 @@ export function recovery({
     }
 
     let live: string | undefined;
+    const ready = consumeUpgrade(credit);
+    if (ready) return ready;
     if (backup || fromArchive) {
-      const ready = consumeUpgrade(credit);
-      if (ready) return ready;
       if (backup) scheduleArchive();
       if (fromArchive || (backup && !isHdQuality(backup.variant, target)))
-        startUpgradeProbe(fromArchive, signal);
+        startUpgradeProbe(fromArchive ? 'archive' : 'fresh', signal);
 
       // Start looking elsewhere after a slow response, but keep the current stream usable.
+      const alternateDelay =
+        fromArchive && pool.hasRecentRefusal() ? HD_PROBE_DEADLINE_MS : ALTERNATE_PROBE_DELAY_MS;
       let timer: ReturnType<typeof setTimeout>;
       const delay = new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), ALTERNATE_PROBE_DELAY_MS);
+        timer = setTimeout(() => resolve(null), alternateDelay);
       });
       const activePoll = pollCurrent();
       const first = await Promise.race([activePoll, delay]);
@@ -561,6 +723,7 @@ export function recovery({
         live = first ?? (await findLive());
       }
     } else {
+      cancelUpgrade();
       live = await findLive();
     }
     clearTimeout(archiveTimer);
@@ -578,6 +741,7 @@ export function recovery({
     }
 
     if (current !== latest) return latest.result!;
+    blankTimeouts = deadline.aborted ? blankTimeouts + 1 : 0;
     return recordOutput(
       blankAdSegments(native, playlistUrl, onBlankUri, detection),
       'blank',

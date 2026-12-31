@@ -1,5 +1,5 @@
 import { extractKickChannelProfile, type KickChannelProfile } from '../../../api/Kick/channel.ts';
-import { createLiveAdSource } from '../../../api/Kick/liveSource.ts';
+import { createLiveAdSource, type VerifiedLiveMaster } from '../../../api/Kick/liveSource.ts';
 import { createVodAdSource, inspectVodAdSegments } from '../../../api/Kick/vodSource.ts';
 import { asRecord } from '../../../shared/record.ts';
 import { MAX_AD_DURATION_SEC } from '../../../shared/types.ts';
@@ -12,6 +12,7 @@ export interface PlaybackInterceptorOptions {
   signal: () => AbortSignal;
   onVodBlocked: (channel: string, savedSec: number, preroll: boolean) => void;
   onProfile?: (profile: KickChannelProfile) => void;
+  onLiveMaster?: (verification: VerifiedLiveMaster | undefined) => void;
 }
 
 const AD_SDK_KEYS = ['ima_sdk', 'google_ads_sdk', 'pal_sdk'] as const;
@@ -116,6 +117,8 @@ export function installKickPlaybackInterceptor(
       return response;
     }
 
+    if (!isKickPlaybackEndpoint(url)) return nativeFetch(input, init);
+
     const route = getKickRoute(
       page.location.pathname,
       page.location.search,
@@ -123,9 +126,7 @@ export function installKickPlaybackInterceptor(
     );
     const routePolicy = options.policy(route.channelSlug);
 
-    if (!isKickPlaybackEndpoint(url) || (!routePolicy.live && !routePolicy.vod)) {
-      return nativeFetch(input, init);
-    }
+    if (!routePolicy.live && !routePolicy.vod) return nativeFetch(input, init);
 
     const activeSignal = options.signal();
     const requestPath = page.location.pathname;
@@ -182,10 +183,11 @@ export function installKickPlaybackInterceptor(
                 rewriteSignal,
               )
             : undefined;
-        const cleanSource =
+        const liveResult =
           kind === 'live'
-            ? (await (prefetchedLive ?? resolveLiveSource(channel, rewriteSignal)))?.address
-            : vodResult?.address;
+            ? await (prefetchedLive ?? resolveLiveSource(channel, rewriteSignal))
+            : undefined;
+        const cleanSource = liveResult?.address ?? vodResult?.address;
 
         if (
           !cleanSource ||
@@ -204,6 +206,7 @@ export function installKickPlaybackInterceptor(
         disableAdSdks(payload, playback, session);
 
         const nextJson = JSON.stringify(envelope);
+        if (liveResult) options.onLiveMaster?.(liveResult.verification);
         if (nextJson === originalJson) return response;
 
         if (
@@ -211,26 +214,29 @@ export function installKickPlaybackInterceptor(
           typeof previousSource === 'string' &&
           previousSource !== cleanSource
         ) {
-          const reportVodBlocked = (segments: readonly BlockedAdSegment[]) =>
-            options.onVodBlocked(channel, sumPrerollDurations(segments), areVodPrerolls(segments));
           // Count only confirmed ad segments present in the replaced manifest, not disabled SDK flags.
-          if (vodResult?.inspectedSegments) {
-            if (vodResult.inspectedSegments.length) {
-              reportVodBlocked(vodResult.inspectedSegments);
-            }
-          } else {
-            inspectVodAdSegments(
-              previousSource,
-              nativeFetch,
-              deadline(VOD_SEGMENT_INSPECT_TIMEOUT_MS),
-            )
-              .then((segments) => {
-                if (segments.length && stillCurrent() && options.policy(channel).vod) {
-                  reportVodBlocked(segments);
-                }
-              })
-              .catch(() => undefined);
-          }
+          const inspectSignal = vodResult?.inspection
+            ? rewriteSignal
+            : deadline(VOD_SEGMENT_INSPECT_TIMEOUT_MS);
+          const inspection =
+            vodResult?.inspection ??
+            inspectVodAdSegments(previousSource, nativeFetch, inspectSignal);
+          inspection
+            .then((segments) => {
+              if (
+                segments.length &&
+                !inspectSignal.aborted &&
+                stillCurrent() &&
+                options.policy(channel).vod
+              ) {
+                options.onVodBlocked(
+                  channel,
+                  sumPrerollDurations(segments),
+                  areVodPrerolls(segments),
+                );
+              }
+            })
+            .catch(() => undefined);
         }
 
         return replaceResponseBody(response, nextJson, 'application/json');

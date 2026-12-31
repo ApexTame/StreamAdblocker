@@ -16,8 +16,15 @@ const EMPTY_VMAP =
   '<?xml version="1.0" encoding="UTF-8"?><vmap:VMAP xmlns:vmap="http://www.iab.net/videosuite/vmap" version="1.0"/>';
 const PEACOCK_RELEVANT_URL_RE =
   /playouts\/|browser-config\.json|nbcuni\.com|ssai\.peacocktv\.com|\/dai\/|fwmrm\.net|doubleclick\.net|imasdk\.googleapis\.com/i;
+// Skip long queries only for plain origin media. Dot segments and escapes can resolve to /dai/.
+const ORIGIN_MEDIA_RE =
+  /^https:\/\/[\w-]+\.cdn\.peacocktv\.com\/pub\/[\w/-]+\.(?:m4s|mp4|mpd)(?:[?#]|$)/;
 const textDecoder = new TextDecoder();
 const textEncoder = new TextEncoder();
+
+function mayIntercept(url: string): boolean {
+  return !ORIGIN_MEDIA_RE.test(url) && PEACOCK_RELEVANT_URL_RE.test(url);
+}
 
 function getRequestUrl(input: RequestInfo | URL): string {
   if (typeof input === 'string') return input;
@@ -38,36 +45,33 @@ function adResponseSpec(kind: PeacockAdEndpointKind): {
   return { status: 204, statusText: 'No Content', body: '', contentType: 'text/plain' };
 }
 
-function decodeXhrText(raw: unknown, responseType: XMLHttpRequestResponseType): string | undefined {
-  if (typeof raw === 'string') return raw;
+function decodePayload(raw: unknown, responseType?: XMLHttpRequestResponseType): unknown {
+  if (responseType === 'json') return raw;
   if (responseType === 'arraybuffer' && raw instanceof ArrayBuffer) {
-    return textDecoder.decode(raw);
+    raw = textDecoder.decode(raw);
   }
-  if (responseType === 'json' && raw !== null && typeof raw === 'object') {
-    try {
-      return JSON.stringify(raw);
-    } catch {
-      return undefined;
-    }
+  if (typeof raw !== 'string' || !raw) return;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return undefined;
   }
-  return undefined;
 }
 
-function encodeXhrValue(text: string, responseType: XMLHttpRequestResponseType): unknown {
-  if (responseType === 'arraybuffer') {
-    return textEncoder.encode(text).buffer;
-  }
-  if (responseType === 'json') {
-    try {
-      return JSON.parse(text);
-    } catch {
-      return null;
-    }
-  }
-  return text;
+function encodeXhrValue(
+  body: string | Record<string, unknown>,
+  responseType: XMLHttpRequestResponseType,
+): unknown {
+  // Synthetic ad responses are either empty or XML.
+  if (responseType === 'json') return typeof body === 'string' ? null : body;
+  const text = typeof body === 'string' ? body : JSON.stringify(body);
+  return responseType === 'arraybuffer' ? textEncoder.encode(text).buffer : text;
 }
 
-type Rewrite = (text: string) => string | undefined;
+type Rewrite = (
+  raw: unknown,
+  responseType?: XMLHttpRequestResponseType,
+) => Record<string, unknown> | undefined;
 
 interface AdResponse {
   spec: ReturnType<typeof adResponseSpec>;
@@ -86,7 +90,6 @@ function activeKind(ctx: PeacockHookContext): PeacockPlayoutKind | undefined {
 }
 
 function intercept(ctx: PeacockHookContext, url: string): Rewrite | AdResponse | undefined {
-  if (!PEACOCK_RELEVANT_URL_RE.test(url)) return;
   const config = ctx.getConfig();
   if (!config.vod && !config.live) return;
   const href = globalThis.location?.href;
@@ -101,20 +104,19 @@ function intercept(ctx: PeacockHookContext, url: string): Rewrite | AdResponse |
 
   const kind = classifyPeacockPlayoutUrl(url);
   if (kind && config[kind]) {
-    return (text) => {
+    return (raw, responseType) => {
       if (globalThis.location?.href !== href || !ctx.getConfig()[kind]) return;
-      const result = rewritePeacockPlayout(text);
-      if (!result.blocked) return;
+      const result = rewritePeacockPlayout(decodePayload(raw, responseType));
+      if (!result) return;
       ctx.onBlocked({ source: kind });
-      return result.text;
+      return result;
     };
   }
   if (config.vod && config.live && isPeacockBrowserConfigUrl(url)) {
-    return (text) => {
+    return (raw, responseType) => {
       const current = ctx.getConfig();
       if (!current.vod || !current.live) return;
-      const result = rewritePeacockBrowserConfig(text);
-      if (result.modified) return result.text;
+      return rewritePeacockBrowserConfig(decodePayload(raw, responseType));
     };
   }
 }
@@ -172,8 +174,7 @@ function rewriteXhr(xhr: XMLHttpRequest, request: XhrRequest, rewrite: Rewrite):
     ) {
       processed = true;
       const { responseType } = xhr;
-      const text = decodeXhrText(rawResponse.call(xhr), responseType);
-      const updated = text && rewrite(text);
+      const updated = rewrite(rawResponse.call(xhr), responseType);
       if (updated) value = encodeXhrValue(updated, responseType);
     }
     return value;
@@ -194,7 +195,8 @@ export function installPeacockNetworkHook(ctx: PeacockHookContext): void {
   const nativeFetch = window.fetch.bind(window);
 
   window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    const plan = intercept(ctx, getRequestUrl(input));
+    const url = getRequestUrl(input);
+    const plan = mayIntercept(url) ? intercept(ctx, url) : undefined;
     if (!plan) return nativeFetch(input, init);
     if (typeof plan !== 'function') {
       const { spec, source } = plan;
@@ -208,8 +210,8 @@ export function installPeacockNetworkHook(ctx: PeacockHookContext): void {
 
     const response = await nativeFetch(input, init);
     if (!response.ok) return response;
-    const text = plan(await response.clone().text());
-    return text === undefined ? response : replaceBody(response, text);
+    const updated = plan(await response.clone().text());
+    return updated ? replaceBody(response, JSON.stringify(updated)) : response;
   };
 
   const { open, send, abort } = XMLHttpRequest.prototype;
@@ -234,7 +236,7 @@ export function installPeacockNetworkHook(ctx: PeacockHookContext): void {
   ) {
     reset(this);
     const raw = typeof url === 'string' ? url : url.href;
-    if (PEACOCK_RELEVANT_URL_RE.test(raw)) requests.set(this, { url: raw, sync: async === false });
+    if (mayIntercept(raw)) requests.set(this, { url: raw, sync: async === false });
     return open.call(this, method, url, async ?? true, username, password);
   };
 

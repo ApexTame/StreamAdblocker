@@ -1,75 +1,74 @@
 import { asRecord, isRecord } from '../../shared/record.ts';
 
-function parsePayload(text: string): Record<string, unknown> | undefined {
-  try {
-    return asRecord(JSON.parse(text));
-  } catch {
-    return undefined;
+function disableAdInsertion(
+  config: Record<string, unknown>,
+  keys: string[],
+): Record<string, unknown> | undefined {
+  let updated: Record<string, unknown> | undefined;
+  for (const key of keys) {
+    const section = config[key];
+    if (!isRecord(section)) continue;
+    const addons = asRecord(section.addons);
+    const insertion = asRecord(addons?.adInsertion);
+    const disable =
+      insertion && (insertion.enabled !== false || insertion.forceDisableAdInsertion !== true);
+    if (!disable && section.requestSlePreroll !== true) continue;
+
+    updated ??= { ...config };
+    const next = { ...section };
+    if (disable) {
+      next.addons = {
+        ...addons,
+        adInsertion: { ...insertion, enabled: false, forceDisableAdInsertion: true },
+      };
+    }
+    if (section.requestSlePreroll === true) next.requestSlePreroll = false;
+    updated[key] = next;
   }
+  return updated;
 }
 
-function disableAdInsertionNode(target: Record<string, unknown>): boolean {
-  let modified = false;
-  if (isRecord(target.addons) && isRecord(target.addons.adInsertion)) {
-    const adInsertion = target.addons.adInsertion;
-    if (adInsertion.enabled !== false) {
-      adInsertion.enabled = false;
-      modified = true;
-    }
-    if (adInsertion.forceDisableAdInsertion !== true) {
-      adInsertion.forceDisableAdInsertion = true;
-      modified = true;
-    }
-  }
-  if (target.requestSlePreroll === true) {
-    target.requestSlePreroll = false;
-    modified = true;
-  }
-  return modified;
-}
-
-export function rewritePeacockBrowserConfig(text: string): { text: string; modified: boolean } {
-  const parsed = parsePayload(text);
-  if (!parsed) return { text, modified: false };
-
-  let modified = false;
-  for (const key of ['default', 'VOD', 'Live', 'SingleLiveEvent', 'Clip', 'FER', 'Advert']) {
-    const section = parsed[key];
-    if (isRecord(section) && disableAdInsertionNode(section)) {
-      modified = true;
-    }
-  }
-
+export function rewritePeacockBrowserConfig(parsed: unknown): Record<string, unknown> | undefined {
+  if (!isRecord(parsed)) return;
+  let updated = disableAdInsertion(parsed, [
+    'default',
+    'VOD',
+    'Live',
+    'SingleLiveEvent',
+    'Clip',
+    'FER',
+    'Advert',
+  ]);
   if (Array.isArray(parsed.deviceMatchers)) {
-    for (const matcher of parsed.deviceMatchers) {
+    let matchers: unknown[] | undefined;
+    for (const [index, matcher] of parsed.deviceMatchers.entries()) {
       if (!isRecord(matcher) || !isRecord(matcher.config)) continue;
-      for (const value of Object.values(matcher.config)) {
-        if (isRecord(value) && disableAdInsertionNode(value)) {
-          modified = true;
-        }
-      }
+      const config = disableAdInsertion(matcher.config, Object.keys(matcher.config));
+      if (!config) continue;
+      matchers ??= parsed.deviceMatchers.slice();
+      matchers[index] = { ...matcher, config };
     }
+    if (matchers) updated = { ...(updated ?? parsed), deviceMatchers: matchers };
   }
-
-  return modified ? { text: JSON.stringify(parsed), modified: true } : { text, modified: false };
+  return updated;
 }
 
-export function rewritePeacockPlayout(text: string): { text: string; blocked: boolean } {
-  const parsed = parsePayload(text);
-  if (!parsed) return { text, blocked: false };
+export function rewritePeacockPlayout(parsed: unknown): Record<string, unknown> | undefined {
+  if (!isRecord(parsed)) return;
 
   const adInstructions = asRecord(parsed.adInstructions);
   // CVSDK playoutResponseAdapter defaults vamMidrollEnabled to true unless explicitly "false".
   const needsRewrite = adInstructions
     ? adInstructions.dai_PreRollEnabled === 'true' || adInstructions.dai_MidRollEnabled !== 'false'
     : isRecord(asRecord(parsed.thirdParties)?.FREEWHEEL);
-  if (!needsRewrite) return { text, blocked: false };
+  if (!needsRewrite) return;
 
-  parsed.adInstructions = {
-    ...adInstructions,
-    dai_MidRollEnabled: 'false',
-    dai_PreRollEnabled: 'false',
+  return {
+    ...parsed,
+    adInstructions: {
+      ...adInstructions,
+      dai_MidRollEnabled: 'false',
+      dai_PreRollEnabled: 'false',
+    },
   };
-
-  return { text: JSON.stringify(parsed), blocked: true };
 }

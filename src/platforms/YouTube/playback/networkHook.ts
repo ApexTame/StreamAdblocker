@@ -1,4 +1,8 @@
-import { classifyYouTubeRequest, type YouTubeRequestKind } from '../../../api/YouTube/endpoints.ts';
+import {
+  classifyYouTubeRequest,
+  isYouTubeChatOrLogUrl,
+  type YouTubeRequestKind,
+} from '../../../api/YouTube/endpoints.ts';
 import {
   pruneYouTubeDynamicObject,
   rewriteYouTubeJsonText,
@@ -176,7 +180,9 @@ function installFetchHook(realm: Window, ctx: YouTubeHookContext): void {
       !ctx.getConfig().video ||
       !REWRITTEN_KINDS.has(kind) ||
       !response.ok ||
-      !isNetworkUrl(response.url)
+      !isNetworkUrl(response.url) ||
+      // Leave chat polls and logging to the JSON hooks without draining a clone before fetch resolves.
+      (kind === 'api' && !response.redirected && isYouTubeChatOrLogUrl(response.url))
     ) {
       return response;
     }
@@ -296,24 +302,19 @@ function installRealmNetworkHooks(realm: Window, ctx: YouTubeHookContext): void 
   installXhrHook(realm, ctx);
 }
 
-function hookSubRealm(childWin: Window, ctx: YouTubeHookContext): void {
-  if (hookedRealms.has(childWin)) return;
-  hookedRealms.add(childWin);
+function inspectAppendedNode(node: unknown, ctx: YouTubeHookContext): void {
+  if (!(node instanceof HTMLIFrameElement)) return;
   try {
+    // Reading contentWindow can initialize a sandboxed realm we cannot access. Check the
+    // current document, since even an external src can start with a same-origin about:blank.
+    const childWin = node.contentDocument?.defaultView;
+    if (!childWin || hookedRealms.has(childWin)) return;
+    hookedRealms.add(childWin);
     installYouTubePromiseGuard(childWin, ctx);
     installYouTubeJsonParseHook(childWin, ctx);
     installRealmNetworkHooks(childWin, ctx);
   } catch {
     // Ignore cross-origin or torn-down iframe realms.
-  }
-}
-
-function inspectAppendedNode(node: unknown, ctx: YouTubeHookContext): void {
-  if (!(node instanceof HTMLIFrameElement)) return;
-  try {
-    if (node.contentWindow) hookSubRealm(node.contentWindow, ctx);
-  } catch {
-    // Cross-origin iframe; browser enforces isolation.
   }
 }
 

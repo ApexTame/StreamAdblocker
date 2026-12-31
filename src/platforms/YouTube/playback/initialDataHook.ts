@@ -1,5 +1,8 @@
 import { readRequestedVideoId, withNoAdsRequest } from '../../../api/YouTube/playerRequest.ts';
-import { extractYouTubePlayerProfile } from '../../../api/YouTube/profile.ts';
+import {
+  extractYouTubePlayerProfile,
+  mayHaveYouTubePlayerProfile,
+} from '../../../api/YouTube/profile.ts';
 import {
   pruneYouTubeDynamicObject,
   pruneYouTubeFeedPayload,
@@ -77,7 +80,12 @@ export function installYouTubeJsonParseHook(realm: Window, ctx: YouTubeHookConte
   realmGlobal.JSON.parse = proxyApply(nativeParse, (target, thisArg, args) => {
     const parsed = Reflect.apply(target, thisArg, args);
     const raw = args[0];
-    if (typeof raw === 'string' && raw.includes('"videoDetails"')) {
+    // Skip scanning entire feeds for a player profile. A reviver can return arbitrary objects.
+    if (
+      typeof raw === 'string' &&
+      (typeof args[1] === 'function' || mayHaveYouTubePlayerProfile(parsed)) &&
+      raw.includes('"videoDetails"')
+    ) {
       ctx.onProfile(parsed);
     }
     if (pruneYouTubeParsedText(parsed, ctx.getConfig()).changed) {

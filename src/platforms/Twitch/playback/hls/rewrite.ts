@@ -176,14 +176,11 @@ export function archiveWindow(
 
   for (const raw of body.split(/\r?\n/)) {
     const line = raw.trim();
-    if (!line || line === '#EXT-X-ENDLIST' || isAdTag(line)) continue;
+    if (!line || line === '#EXT-X-ENDLIST') continue;
 
     if (!line.startsWith('#')) {
-      if (!duration || !URL.canParse(line, base)) return;
-      const resolved = new URL(line, base);
-      if (!isMediaHost(resolved)) return;
-
-      segments.push({ lines: pending, uri: resolved.href, map: currentMap, elapsed });
+      if (!duration) return;
+      segments.push({ lines: pending, uri: line, map: currentMap, elapsed });
       elapsed += duration;
       duration = 0;
       pending = [];
@@ -191,17 +188,11 @@ export function archiveWindow(
       continue;
     }
 
-    let rewritten = raw;
-    if (line.includes('URI=')) {
-      try {
-        rewritten = resolveUriAttributes(raw, base);
-      } catch {
-        return;
-      }
-    }
+    if (isAdTag(line)) continue;
+
     if (line.startsWith('#EXT-X-MAP:')) {
       if (!/\bURI="[^"]+"/.test(line)) return;
-      currentMap = rewritten;
+      currentMap = raw;
       started = true;
       continue;
     }
@@ -216,11 +207,9 @@ export function archiveWindow(
       if (!Number.isFinite(duration) || duration <= 0) return;
     }
 
-    if (ARCHIVE_SEGMENT_TAGS.some((tag) => line.startsWith(tag))) {
-      started = true;
-    }
+    started ||= ARCHIVE_SEGMENT_TAGS.some((tag) => line.startsWith(tag));
 
-    (started ? pending : header).push(rewritten);
+    (started ? pending : header).push(raw);
   }
 
   if (!segments.length || duration) return;
@@ -240,10 +229,26 @@ export function archiveWindow(
   const numbering = cursor?.playing ? cursor.base : nextNumber - first;
   if (!Number.isSafeInteger(numbering + first) || numbering + first < 0) return;
 
+  // The archive lists the whole stream, so resolve and check only what the player will get.
+  let resolvedHeader: string[];
+  let served: ArchiveSegment[];
+  try {
+    const resolveLine = (line: string) => resolveUriAttributes(line, base);
+    resolvedHeader = header.map(resolveLine);
+    served = segments.slice(first).map((seg) => ({
+      lines: seg.lines.map(resolveLine),
+      uri: resolveTrustedUri(seg.uri, base),
+      map: seg.map && resolveLine(seg.map),
+      elapsed: seg.elapsed,
+    }));
+  } catch {
+    return;
+  }
+
   const output: string[] = [];
   let wroteSequence = false;
 
-  for (const raw of header) {
+  for (const raw of resolvedHeader) {
     const line = raw.trim();
     if (line.startsWith('#EXT-X-PLAYLIST-TYPE:')) continue;
 
@@ -251,7 +256,7 @@ export function archiveWindow(
       output.push(`#EXT-X-MEDIA-SEQUENCE:${numbering + first}`);
       wroteSequence = true;
     } else if (line.startsWith('#EXT-X-TWITCH-ELAPSED-SECS:')) {
-      output.push(`#EXT-X-TWITCH-ELAPSED-SECS:${segments[first]!.elapsed.toFixed(3)}`);
+      output.push(`#EXT-X-TWITCH-ELAPSED-SECS:${served[0]!.elapsed.toFixed(3)}`);
     } else {
       output.push(raw);
     }
@@ -265,7 +270,7 @@ export function archiveWindow(
   output.push('#EXT-X-START:TIME-OFFSET=-4.0,PRECISE=NO');
 
   let writtenMap: string | undefined;
-  for (const seg of segments.slice(first)) {
+  for (const seg of served) {
     if (seg.map && seg.map !== writtenMap) {
       output.push(seg.map);
       writtenMap = seg.map;

@@ -22,10 +22,23 @@ import {
   type ProtectionState,
   type TabStatus,
 } from '../shared/types.ts';
+import { normalizeKickChannelSlug } from '../platforms/Kick/channel.ts';
+import { isChannelName } from '../platforms/Twitch/channel.ts';
 import { channelFromUrl, platformFromUrl } from '../platforms/urls.ts';
 import { isYouTubeCreatorId } from '../platforms/YouTube/channel.ts';
+import {
+  allowList,
+  isPlatformBlocking,
+  platformOptions,
+  setChannelAllowed,
+  setPlatformEnabled,
+  type PopupChange,
+} from '../ui/popup/options.ts';
+import { setPause } from '../ui/popup/pause.ts';
+import { canChangeChannel, setPlatformPower } from '../ui/popup/power.ts';
 import { updateTabBadge } from './badge.ts';
 import {
+  badgeLists,
   PLATFORM_HANDLERS,
   PLATFORM_REGISTRY,
   platformScripts,
@@ -103,49 +116,164 @@ async function apply({ scripts, rulesets }: ReturnType<typeof planFor>) {
 }
 
 // Only this worker writes the settings, so its copy stays right for as long as it runs.
-let cachedSettings: Settings | undefined;
-async function getSettingsCached(): Promise<Settings> {
-  if (cachedSettings) return cachedSettings;
-  const loaded = await readSettings();
-  return (cachedSettings ??= loaded);
+let cachedSettings: Promise<Settings> | undefined;
+let needsRepair = false;
+function getSettingsCached(): Promise<Settings> {
+  cachedSettings ??= readSettings(
+    undefined,
+    () => {
+      // A partial write would leave the invalid value in place and lose the change on reload.
+      needsRepair = true;
+    },
+    badgeLists,
+  ).catch((error: unknown) => {
+    cachedSettings = undefined;
+    throw error;
+  });
+  return cachedSettings;
 }
 
 let pending = Promise.resolve();
-function refresh(settings?: Settings) {
-  pending = pending
-    .catch(() => {})
-    .then(async () => {
-      const previous = await getSettingsCached();
-      if (!settings) {
-        await apply(planFor(previous));
-        await applyRequestPauses(previous);
-        await syncBadgesForSettings(previous, PLATFORM_HANDLERS);
-        return;
-      }
-      const changed = PLATFORM_HANDLERS.filter(
-        ({ id }) => settingsKey(settings, id) !== settingsKey(previous, id),
+function queueSettingsTask(run: (settings: Settings) => Promise<void>) {
+  const task = pending.then(getSettingsCached).then(run);
+  pending = task.catch(() => {});
+  return task;
+}
+
+function isChannelKey(platform: PlatformId, key: unknown): key is string {
+  if (platform === 'twitch') return isChannelName(key) && key === key.toLowerCase();
+  if (platform === 'kick') return typeof key === 'string' && normalizeKickChannelSlug(key) === key;
+  return platform === 'youtube' && isYouTubeCreatorId(key);
+}
+
+function parseUpdate(message: Record<string, unknown>): Settings | PopupChange | undefined {
+  if (!('type' in message)) return parseSettings(message, badgeLists);
+  const handler = PLATFORM_HANDLERS.find(({ id }) => id === message.platform);
+  if (message.type === 'blocking') {
+    const platform = message.platform === 'all' ? 'all' : handler?.id;
+    if (!platform || typeof message.on !== 'boolean' || Object.keys(message).length !== 3) return;
+    return { type: 'blocking', platform, on: message.on };
+  }
+  if (!handler) return;
+  if (message.type === 'pause') {
+    const { until } = message;
+    if (typeof until !== 'number' || Object.keys(message).length !== 3) return;
+    return { type: 'pause', platform: handler.id, until };
+  }
+  if (message.type === 'channel') {
+    const { key, allowed } = message;
+    if (
+      !isChannelKey(handler.id, key) ||
+      typeof allowed !== 'boolean' ||
+      Object.keys(message).length !== 4
+    )
+      return;
+    return { type: 'channel', platform: handler.id, key, allowed };
+  }
+  const { option, checked } = message;
+  if (
+    message.type !== 'toggle' ||
+    typeof option !== 'string' ||
+    typeof checked !== 'boolean' ||
+    Object.keys(message).length !== 4
+  )
+    return;
+  return { type: 'toggle', platform: handler.id, option, checked };
+}
+
+function changedValues(previous: Settings, settings: Settings) {
+  return Object.fromEntries(
+    Object.entries(settings).filter(([key, value]) => value !== previous[key as keyof Settings]),
+  );
+}
+
+function settingsChange(previous: Settings, update: Settings | PopupChange) {
+  if ('type' in update) {
+    if (update.type === 'blocking') {
+      const settings = setPlatformPower(previous, update.platform, update.on);
+      if (settings === previous) return;
+      const badgeChanges = PLATFORM_HANDLERS.filter(
+        ({ id }) => settingsKey(settings, id, 'controls') !== settingsKey(previous, id, 'controls'),
       );
-      if (changed.length === 0) return;
-      const plan = planFor(settings);
-      const previousPlan = planFor(previous);
-      const planChanged = JSON.stringify(plan) !== JSON.stringify(previousPlan);
-      const pausesChanged =
-        previous.pausedUntil.twitch !== settings.pausedUntil.twitch ||
-        previous.pausedUntil.youtube !== settings.pausedUntil.youtube;
-      try {
-        if (pausesChanged) await applyRequestPauses(settings);
-        if (planChanged) await apply(plan);
-        cachedSettings = settings;
-        await api.storage.local.set(settings);
-        await syncBadgesForSettings(settings, changed);
-      } catch (error) {
-        cachedSettings = previous;
-        if (pausesChanged) await applyRequestPauses(previous);
-        if (planChanged) await apply(previousPlan);
-        throw error;
-      }
-    });
-  return pending;
+      return { settings, values: changedValues(previous, settings), badgeChanges };
+    }
+    const { platform } = update;
+    const handler = PLATFORM_REGISTRY[platform];
+    if (update.type === 'pause') {
+      const { until } = update;
+      if (parsePausedUntil(until) !== until || !isPlatformBlocking(previous, platform))
+        throw new Error('Invalid pause');
+      if (previous.pausedUntil[platform] === until) return;
+      const settings = setPause(previous, platform, until);
+      return { settings, values: { pausedUntil: settings.pausedUntil }, badgeChanges: [handler] };
+    }
+    if (update.type === 'channel') {
+      const { key, allowed } = update;
+      if (!canChangeChannel(previous, platform)) throw new Error('Invalid channel change');
+      if (handler.isWhitelisted(previous, key) === allowed) return;
+      const settings = setChannelAllowed(previous, platform, key, allowed);
+      const list = allowList(settings, platform);
+      if (list?.length) badgeLists.set(list, new Set(list));
+      const field = platform === 'twitch' ? 'whitelist' : platform;
+      return { settings, values: { [field]: settings[field] }, badgeChanges: [handler] };
+    }
+    const { option, checked } = update;
+    if (option === 'enabled') {
+      if (previous.platforms[platform] === checked) return;
+      const settings = setPlatformEnabled(previous, platform, checked);
+      return { settings, values: { platforms: settings.platforms }, badgeChanges: [handler] };
+    }
+    const control = platformOptions(previous, platform).find(({ id }) => id === option);
+    if (!control || control.disabled || !previous.platforms[platform])
+      throw new Error('Invalid switch');
+    if (control.checked === checked) return;
+    const settings = control.set(checked);
+    const values = changedValues(previous, settings);
+    return { settings, values, badgeChanges: control.notice ? [] : [handler] };
+  }
+  const badgeChanges = PLATFORM_HANDLERS.filter(
+    ({ id }) => settingsKey(update, id, 'badge') !== settingsKey(previous, id, 'badge'),
+  );
+  const notificationsChanged = PLATFORM_HANDLERS.some(({ id }) =>
+    id === 'twitch'
+      ? update.indicator !== previous.indicator
+      : update[id].indicator !== previous[id].indicator,
+  );
+  if (!badgeChanges.length && !notificationsChanged) return;
+  return { settings: update, values: update, badgeChanges };
+}
+
+function refresh(update?: Settings | PopupChange) {
+  return queueSettingsTask(async (previous) => {
+    if (!update) {
+      await apply(planFor(previous));
+      await applyRequestPauses(previous);
+      await syncBadgesForSettings(previous, PLATFORM_HANDLERS);
+      return;
+    }
+    const change = settingsChange(previous, update);
+    if (!change) return;
+    const { settings, values, badgeChanges } = change;
+    const plan = planFor(settings);
+    const previousPlan = planFor(previous);
+    const planChanged = JSON.stringify(plan) !== JSON.stringify(previousPlan);
+    const pausesChanged =
+      previous.pausedUntil.twitch !== settings.pausedUntil.twitch ||
+      previous.pausedUntil.youtube !== settings.pausedUntil.youtube;
+    try {
+      if (pausesChanged) await applyRequestPauses(settings);
+      if (planChanged) await apply(plan);
+      cachedSettings = Promise.resolve(settings);
+      await api.storage.local.set(needsRepair ? settings : values);
+      needsRepair = false;
+      if (badgeChanges.length > 0) await syncBadgesForSettings(settings, badgeChanges);
+    } catch (error) {
+      cachedSettings = Promise.resolve(previous);
+      if (pausesChanged) await applyRequestPauses(previous);
+      if (planChanged) await apply(previousPlan);
+      throw error;
+    }
+  });
 }
 
 // Several tabs can block ads at once, so their counts and saved time share one write a second.
@@ -229,20 +357,23 @@ async function syncBadgesForSettings(settings: Settings, handlers: readonly Plat
       ),
     );
 
+    const clears: Promise<void>[] = [];
     for (const [handler, tabs] of groups) {
       const active = handler.isActive(settings);
       for (const tab of tabs) {
         if (tab.id === undefined) continue;
         const channel = channelFromUrl(handler.id, tab.url ?? '');
         if (!active || handler.isWhitelisted(settings, channel)) {
-          bumpBadgeGen(tab.id);
-          await updateTabBadge(tab.id, 0);
+          // Invalidate older reads without filling the generation cache and evicting pending restores.
+          tabBadgeGen.delete(tab.id);
+          clears.push(updateTabBadge(tab.id, 0));
         } else {
           // Frozen tabs may never answer, so saving settings must not wait for them.
           void restoreTabBadge(tab.id, handler, settings, channel);
         }
       }
     }
+    await Promise.all(clears);
   } catch {
     // Ignore if tabs query fails during startup.
   }
@@ -276,13 +407,14 @@ const PROFILE_TTL_MS = 10 * 60_000;
 
 function createProfileLookup(
   load: (id: string, signal: AbortSignal) => Promise<Profile | undefined>,
-): (id: string) => Promise<Profile | undefined> {
+): (id: string, cachedOnly: boolean) => Promise<Profile | undefined> {
   const cache = new Map<string, { profile: Profile; fetchedAt: number }>();
   const pendingLookups = new Map<string, Promise<Profile | undefined>>();
 
-  return async (id) => {
+  return async (id, cachedOnly) => {
     const cached = cache.get(id);
     if (cached && Date.now() - cached.fetchedAt < PROFILE_TTL_MS) return cached.profile;
+    if (cachedOnly) return undefined;
 
     const inflight = pendingLookups.get(id);
     if (inflight) return inflight;
@@ -315,9 +447,14 @@ function bumpBadgeGen(tabId: number): number {
   return lastBadgeGen;
 }
 
-async function readTabCounters(tabId: number, channel: string | undefined, gen: number) {
+async function readTabCounters(
+  tabId: number,
+  channel: string | undefined,
+  gen: number,
+  options: { quick: boolean } | { badgeOnly: true },
+) {
   const info = await api.tabs
-    .sendMessage(tabId, { type: 'counters' }, { frameId: 0 })
+    .sendMessage(tabId, { type: 'counters', ...options }, { frameId: 0 })
     .catch(() => undefined);
   if (!info || info.channel !== channel) {
     if (tabBadgeGen.get(tabId) === gen) lastTabCounts.delete(tabId);
@@ -344,18 +481,19 @@ async function restoreTabBadge(
 
   // A busy tab can take seconds to answer, so show its last known count until it does.
   if (lastTabCounts.has(tabId)) await showLastCount(false);
-  const current = await readTabCounters(tabId, channel, gen);
+  const current = await readTabCounters(tabId, channel, gen, { badgeOnly: true });
   if (tabBadgeGen.get(tabId) === gen) await showLastCount(current?.subscribed === true);
 }
 
-async function tabStatus(tabId: number): Promise<TabStatus> {
+async function tabStatus(tabId: number, quick: boolean): Promise<TabStatus> {
   const gen = bumpBadgeGen(tabId);
   const [settings, tab] = await Promise.all([getSettingsCached(), api.tabs.get(tabId)]);
   const url = tab.url ?? '';
   const platform = platformFromUrl(url) ?? 'twitch';
   const handler = PLATFORM_REGISTRY[platform];
   const channel = channelFromUrl(platform, url);
-  const current = await readTabCounters(tabId, channel, gen);
+  const current = await readTabCounters(tabId, channel, gen, { quick });
+  let profilePending = quick && current?.profilePending === true;
 
   const state = resolveProtectionState(
     platform,
@@ -377,7 +515,8 @@ async function tabStatus(tabId: number): Promise<TabStatus> {
 
   // Fallback for Kick tabs opened before extension reload, player embeds, or when DOM/bridge missed.
   if (platform === 'kick' && channel && !avatar) {
-    const fallback = await fetchKickFallbackProfile(channel);
+    const fallback = await fetchKickFallbackProfile(channel, quick);
+    profilePending ||= quick && !fallback;
     if (fallback?.avatar && handler.isTrustedAvatar(fallback.avatar)) {
       avatar = fallback.avatar;
     }
@@ -393,7 +532,8 @@ async function tabStatus(tabId: number): Promise<TabStatus> {
   // Fallback for YouTube tabs opened before extension reload or before DOM hydration so
   // the popup shows the creator/video name instead of the raw 11-character video ID.
   if (platform === 'youtube' && channel && !displayName) {
-    const fallback = await fetchYouTubeFallbackProfile(channel);
+    const fallback = await fetchYouTubeFallbackProfile(channel, quick);
+    profilePending ||= quick && !fallback;
     if (fallback?.displayName && fallback.displayName.length <= handler.maxNameLength) {
       displayName = fallback.displayName;
     } else {
@@ -414,6 +554,7 @@ async function tabStatus(tabId: number): Promise<TabStatus> {
     creatorId: isYouTubeCreatorId(current?.creatorId) ? current.creatorId : undefined,
     avatar,
     displayName,
+    ...(profilePending ? { profilePending } : {}),
   };
 }
 
@@ -426,8 +567,7 @@ api.runtime.onStartup.addListener(() => {
 });
 
 api.alarms.onAlarm.addListener(({ name }) => {
-  if (name !== RESUME_ALARM) return;
-  pending = pending.catch(() => {}).then(async () => applyRequestPauses(await getSettingsCached()));
+  if (name === RESUME_ALARM) void queueSettingsTask(applyRequestPauses);
 });
 
 // Browsers keep a tab's badge until it loads a new page, and content scripts report in-page
@@ -467,18 +607,25 @@ api.runtime.onMessage.addListener((message, sender, reply) => {
     const gen = bumpBadgeGen(tabId);
     rememberTabCount(tabId, channel, message);
     if (!subscribed) addTotalBlocked(platform, delta, savedSec);
-    void getSettingsCached().then((settings) => {
-      if (tabBadgeGen.get(tabId) !== gen) return;
-      const effectiveState = resolveProtectionState(
-        platform,
-        settings,
-        allowListKey(platform, channel, message.creatorId),
-        blocking,
-        true,
-        subscribed,
-      );
-      return updateTabBadge(tabId, blocked, effectiveState);
-    });
+    if (blocked === 0) {
+      void updateTabBadge(tabId, 0);
+      return;
+    }
+    void getSettingsCached().then(
+      (settings) => {
+        if (tabBadgeGen.get(tabId) !== gen) return;
+        const effectiveState = resolveProtectionState(
+          platform,
+          settings,
+          allowListKey(platform, channel, message.creatorId),
+          blocking,
+          true,
+          subscribed,
+        );
+        return updateTabBadge(tabId, blocked, effectiveState);
+      },
+      () => {},
+    );
     return;
   }
 
@@ -494,11 +641,11 @@ api.runtime.onMessage.addListener((message, sender, reply) => {
     typeof message.tabId === 'number' &&
     Number.isInteger(message.tabId)
   ) {
-    tabStatus(message.tabId).then(reply, () => reply(null));
+    tabStatus(message.tabId, message.quick === true).then(reply, () => reply(null));
     return true;
   }
 
-  const settings = parseSettings(message);
+  const settings = parseUpdate(message);
   if (!settings) {
     reply(false);
     return;

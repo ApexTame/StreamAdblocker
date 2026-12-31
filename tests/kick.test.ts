@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { extractKickChannelProfile } from '../src/api/Kick/channel.ts';
 import { createLiveAdSource } from '../src/api/Kick/liveSource.ts';
-import { createVodAdSource } from '../src/api/Kick/vodSource.ts';
+import { createVodAdSource, inspectVodAdSegments } from '../src/api/Kick/vodSource.ts';
 import {
   getKickRoute,
   isKickUrl,
@@ -120,6 +120,96 @@ test('rewriteKickAds marks mid-roll ad segments with #EXT-X-GAP and version 8', 
   assert.ok(result.playlist.includes('#EXT-X-GAP\nhttps://imasdk.googleapis.com/ad/midroll.ts'));
 });
 
+test('rewriteKickAds leaves a playlist that names no ad host without parsing its URLs', (t) => {
+  const source = 'https://stream.kick.com/ivs/v1/123/media/hls/1080p60/playlist.m3u8';
+  const segments = Array.from({ length: 50 }, (_, index) => `#EXTINF:12.5,\n${index}.ts`);
+  const playlist = ['#EXTM3U', ...segments, '#EXT-X-ENDLIST'].join('\n');
+  const parse = t.mock.method(globalThis, 'URL');
+
+  const result = rewriteKickAds(playlist, source, KICK_AD_DOMAINS);
+  assert.deepEqual(result, { playlist, segments: [] });
+  assert.equal(parse.mock.callCount(), 0);
+});
+
+test('rewriteKickAds skips plain Kick video URLs but counts their time between ads', (t) => {
+  const source = 'https://example.cloudfront.net/playlist.m3u8';
+  const video = Array.from(
+    { length: 50 },
+    (_, i) => `#EXTINF:12.5,\r\nhttps://stream.kick.com/media/hls/${i}.ts?v=1#start`,
+  );
+  const playlist = [
+    '#EXTM3U',
+    '#EXTINF:5,',
+    '/tm/pre.ts',
+    '#EXT-X-DISCONTINUITY',
+    ...video,
+    '#EXTINF:6,',
+    '/tm/mid.ts',
+    ...video,
+    '#EXT-X-ENDLIST',
+  ].join('\r\n');
+  const parse = t.mock.method(globalThis, 'URL');
+
+  const result = rewriteKickAds(playlist, source, KICK_AD_DOMAINS);
+  assert.equal(parse.mock.callCount(), 2);
+  assert.deepEqual(result.segments, [
+    { id: 'example.cloudfront.net/tm/pre.ts', duration: 5, offset: 0, preroll: true },
+    { id: 'example.cloudfront.net/tm/mid.ts', duration: 6, offset: 630 },
+  ]);
+  assert.ok(result.playlist.includes('#EXT-X-DISCONTINUITY\n#EXTINF:12.5,'));
+  assert.ok(result.playlist.includes('#EXT-X-GAP\n/tm/mid.ts'));
+});
+
+test('rewriteKickAds uses the actual host and path when deciding whether to trim', () => {
+  const source = 'https://stream.kick.com/media/list.m3u8';
+  const ad = 'https://doubleclick.net/pre.ts';
+  const video = 'https://stream.kick.com/media/video';
+  const playlist = (url: string) =>
+    ['#EXTM3U', '#EXTINF:5,', ad, '#EXTINF:4,', url, '#EXT-X-ENDLIST'].join('\n');
+  for (const suffix of ['.mp4?file=.ts', '.mp4#file.ts']) {
+    const result = rewriteKickAds(playlist(video + suffix), source, KICK_AD_DOMAINS);
+    assert.ok(result.playlist.includes('#EXT-X-GAP\n' + ad));
+  }
+
+  const body = playlist(video + '.ts?v=1');
+  assert.ok(!rewriteKickAds(body, source, KICK_AD_DOMAINS).playlist.includes(ad));
+  const invalid = rewriteKickAds(body, 'invalid', KICK_AD_DOMAINS);
+  assert.deepEqual(invalid, { playlist: body, segments: [] });
+  const custom = rewriteKickAds(body, source, ['kick.com']);
+  assert.equal(custom.segments[0]?.id, 'stream.kick.com/media/video.ts');
+});
+
+test('rewriteKickAds finds ad hosts in every spelling the URL parser accepts', () => {
+  const content = 'https://stream.kick.com/ivs/v1/123/media/hls/0.ts';
+  const rewrite = (ad: string, source = content) =>
+    rewriteKickAds(
+      ['#EXTM3U', '#EXTINF:4,', content, '#EXTINF:6,', ad].join('\n'),
+      source,
+      KICK_AD_DOMAINS,
+    ).segments.map((segment) => segment.id);
+
+  for (const host of [
+    'stream.kick.com@doubleclick.net',
+    'DoubleClick.NET',
+    'double%63lick.net',
+    'double\tclick.net',
+    'double\u00adclick.net',
+    'doubleclick\u3002net',
+    '\uff44oubleclick.net',
+  ]) {
+    assert.deepEqual(rewrite(`https://${host}/ad.ts`), ['doubleclick.net/ad.ts'], host);
+  }
+
+  const relativeAd = '/v1/segment/abc/production-kick-vod/0';
+  for (const host of ['d1.cloudfront.net', 'D1.CloudFront.net', 'd1.cloud%66ront.net']) {
+    assert.deepEqual(
+      rewrite(relativeAd, `https://${host}/v1/manifest/0.m3u8`),
+      [`d1.cloudfront.net${relativeAd}`],
+      host,
+    );
+  }
+});
+
 const masterUrl = 'https://fa723fc1b171.us-west-2.playback.live-video.net/api/video/v1/demo.m3u8';
 const cleanMaster = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6000000\n1080p/index.m3u8';
 const channel = async (playback_url = masterUrl) => ({
@@ -140,6 +230,13 @@ test('createLiveAdSource accepts only clean, trusted masters including redirects
 
   const dirty = cleanMaster.replace('#EXTM3U', '#EXTM3U\n#EXT-X-CUE-OUT:30');
   assert.equal(await resolve(async () => new Response(dirty)), undefined);
+
+  const target = masterUrl + '?redirect';
+  const redirected = await resolve(async () =>
+    Object.defineProperty(new Response(cleanMaster), 'url', { value: target }),
+  );
+  assert.equal(redirected?.address, target);
+  assert.equal(redirected?.verification, undefined);
 
   const foreign = 'https://live-video.net.example/demo.m3u8';
   const redirect = t.mock.fn(async () =>
@@ -262,5 +359,122 @@ test('createVodAdSource derives clean master.m3u8 from VOD thumbnail, DVR, or Me
     signal,
   );
   assert.equal(endedResult?.address, endedMaster);
-  assert.equal(endedResult?.inspectedSegments?.length, 1);
+  assert.equal((await endedResult?.inspection)?.length, 1);
+});
+
+test('Kick retries a temporarily unavailable thumbnail master rediscovered in the manifest', async () => {
+  const root = 'https://stream.kick.com/recording/media/';
+  const master = root + 'hls/master.m3u8';
+  const vod = 'https://web.kick.com/recording.m3u8';
+  const calls: string[] = [];
+  const signal = new AbortController().signal;
+  const resolve = createVodAdSource(async (input, init) => {
+    assert.equal(init?.signal, signal);
+    calls.push(String(input));
+    if (input === vod) return new Response('#EXTM3U\n#EXTINF:12,\n' + root + 'hls/0.ts');
+    return calls.length === 1 ? new Response(null, { status: 503 }) : new Response(cleanMaster);
+  });
+  const playback = { thumbnail: root + 'thumbnails/cover.jpg', vod };
+  const result = await resolve('demo', { video_id: 'vid' }, playback, 'vid', signal);
+  assert.equal(result?.address, master);
+  assert.deepEqual(calls, [master, vod, master]);
+});
+
+test('Kick VOD follows trusted playlist redirects and caches only unsigned masters', async () => {
+  const manifest = 'https://web.kick.com/recording.m3u8';
+  const base = 'https://example.cloudfront.net/v1/manifest/abc/production-kick-vod/session/';
+  const root = 'https://stream.kick.com/recording/media/hls/';
+  const foreign = 'https://kick.com.example/recording.m3u8';
+  const redirect = (body: string, url: string) =>
+    Object.defineProperty(new Response(body), 'url', { value: url });
+  for (const mode of ['manifest', 'variant', 'unsigned', 'signed', 'single']) {
+    const query = mode === 'signed' ? '?v=2' : '';
+    const video = '#EXTM3U\n#EXTINF:12,\n' + root + '0.ts' + query;
+    const calls: string[] = [];
+    const resolve = createVodAdSource(async (input) => {
+      const url = String(input);
+      calls.push(url);
+      if (url === manifest) {
+        if (mode === 'single') return new Response(video);
+        return redirect(
+          '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5000000\n0.m3u8',
+          mode === 'manifest' ? foreign : base + 'master.m3u8',
+        );
+      }
+      if (url === base + '0.m3u8') return redirect(video, mode === 'variant' ? foreign : url);
+      return new Response(cleanMaster);
+    });
+    const load = () =>
+      resolve('demo', { video_id: 'vid' }, { vod: manifest }, 'vid', new AbortController().signal);
+    const first = await load();
+    if (mode === 'manifest' || mode === 'variant') {
+      assert.equal(first, undefined);
+      assert.deepEqual(calls, mode === 'manifest' ? [manifest] : [manifest, base + '0.m3u8']);
+      continue;
+    }
+    const expected = root + 'master.m3u8' + query;
+    assert.equal(first?.address, expected);
+    assert.deepEqual(await first?.inspection, []);
+    assert.equal((await load())?.address, expected);
+    const lookup = mode === 'single' ? [manifest, expected] : [manifest, base + '0.m3u8', expected];
+    assert.deepEqual(calls, mode === 'signed' ? [...lookup, ...lookup] : lookup);
+  }
+});
+
+test('VOD ad counts skip the rest of a long recording but keep its leading and later ads', async (t) => {
+  const manifestUrl = 'https://web.kick.com/api/v1/stream/manifest.m3u8?init=tok';
+  const ad = (name: string) => `../../../../segment/abc123/production-kick-vod/sess-1/0/${name}`;
+  const video = (name: string) => `https://stream.kick.com/0ad6/ivs/v1/999/media/hls/${name}.ts`;
+  const hours = Array.from({ length: 2_000 }, (_, index) => video(String(index)));
+
+  let parsedUrls = 0;
+  const NativeURL = globalThis.URL;
+  t.after(() => (globalThis.URL = NativeURL));
+  globalThis.URL = class extends NativeURL {
+    constructor(url: string | URL, base?: string | URL) {
+      super(url, base);
+      parsedUrls += 1;
+    }
+  };
+
+  const inspect = async (segments: string[]) => {
+    const body = ['#EXTM3U', ...segments.flatMap((segment) => ['#EXTINF:4.0,', segment])];
+    const variantUrl =
+      'https://d26yk4zpyhjeeq.cloudfront.net/v1/manifest/abc123/production-kick-vod/sess-1/0.m3u8';
+    parsedUrls = 0;
+    const ads = await inspectVodAdSegments(
+      manifestUrl,
+      async (input) =>
+        new Response(
+          String(input) === manifestUrl
+            ? `#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5000000\n${variantUrl}`
+            : [...body, '#EXT-X-ENDLIST'].join('\r\n'),
+        ),
+      new AbortController().signal,
+    );
+    return ads.map((segment) => [segment.id.split('/').at(-1), segment.preroll ?? false]);
+  };
+
+  const leading = [ad('a'), ad('b')];
+  const prerolls = [
+    ['a', true],
+    ['b', true],
+  ];
+  assert.deepEqual(await inspect([...leading, ...hours]), prerolls);
+  assert.ok(parsedUrls < 20, `${parsedUrls} addresses parsed`);
+  assert.deepEqual(await inspect([...leading, ...hours, ad('c'), ...hours]), [
+    ...prerolls,
+    ['c', false],
+  ]);
+  assert.ok(parsedUrls < 20, `${parsedUrls} addresses parsed`);
+  assert.deepEqual(await inspect(hours), []);
+  assert.ok(parsedUrls < 20, `${parsedUrls} addresses parsed`);
+
+  // An unknown host after the video is no ad, so an ad behind it still has to be found.
+  const unknown = 'https://cdn.example/0.ts';
+  assert.deepEqual(await inspect([...leading, video('0'), unknown, video('1'), ad('c')]), [
+    ...prerolls,
+    ['c', false],
+  ]);
+  assert.deepEqual(await inspect(['https://pubads.g.doubleclick.net/a', unknown]), [['a', true]]);
 });

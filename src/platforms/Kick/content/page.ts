@@ -1,3 +1,4 @@
+import { isFreshLiveMaster } from '../../../api/Kick/liveSource.ts';
 import { createPlayerNotification } from '../../../shared/playerNotification.ts';
 import { savePageCache } from '../../../shared/pageCache.ts';
 import { readPauseHint } from '../../../shared/pause.ts';
@@ -107,6 +108,8 @@ function isValidWorkerReport(value: unknown): value is KickWorkerReport {
 
 let preferences = readPauseHint() > 0 ? DISABLED_KICK_PREFERENCES : readCachedPreferences();
 let cancellation = new AbortController();
+let playbackPath = location.pathname;
+let verifiedMaster: KickWorkerSettings['verifiedMaster'];
 let stopPageWatchers = (): void => {};
 const notification = createPlayerNotification({
   currentId: () => kickChannelFromUrl(location.href),
@@ -153,10 +156,12 @@ function buildWorkerSettings(): KickWorkerSettings {
   const route = getKickRoute(location.pathname, location.search, location.hostname);
   const channel = normalizeKickChannelSlug(route.channelSlug) ?? '';
   const current = policy(channel);
+  const blockLiveAds = route.kind === 'channel' && !!channel && current.live;
   return {
-    blockLiveAds: route.kind === 'channel' && !!channel && current.live,
+    blockLiveAds,
     blockVodAds: current.vod,
     channel,
+    ...(blockLiveAds && isFreshLiveMaster(verifiedMaster) ? { verifiedMaster } : {}),
   };
 }
 
@@ -262,7 +267,20 @@ class KickPlayerWorker extends NativeWorker {
 
 window.Worker = KickPlayerWorker;
 
+// A playback request can precede the navigation callback for its new path.
+function syncPlaybackSignal(settingsChanged = false): AbortSignal {
+  if (settingsChanged || playbackPath !== location.pathname) {
+    playbackPath = location.pathname;
+    verifiedMaster = undefined;
+    const previous = cancellation;
+    cancellation = new AbortController();
+    previous.abort();
+  }
+  return cancellation.signal;
+}
+
 function syncWorkers(): void {
+  syncPlaybackSignal();
   for (const worker of workers) worker.synchronize();
 }
 
@@ -295,7 +313,11 @@ function syncPageWatchers(): void {
 
 installKickPlaybackInterceptor(window, {
   policy,
-  signal: () => cancellation.signal,
+  signal: syncPlaybackSignal,
+  onLiveMaster: (verification) => {
+    verifiedMaster = verification;
+    syncWorkers();
+  },
   onVodBlocked: (channel, savedSec, preroll) =>
     reportBlocked('vod', channel, preroll ? 'preroll' : undefined, savedSec),
   onProfile: (profile) => {
@@ -308,10 +330,30 @@ syncPageWatchers();
 window.addEventListener('pageshow', syncWorkers);
 window.addEventListener('popstate', syncWorkers);
 window.navigation?.addEventListener('currententrychange', syncWorkers);
+// Without the Navigation API, history writes do not emit popstate.
+const restoreHistory: Array<() => void> = [];
+if (!window.navigation && window.history) {
+  const { history } = window;
+  for (const method of ['pushState', 'replaceState'] as const) {
+    const original = history[method];
+    const wrapped = new Proxy(original, {
+      apply(target, receiver, args) {
+        const result = Reflect.apply(target, receiver, args);
+        syncWorkers();
+        return result;
+      },
+    });
+    Reflect.set(history, method, wrapped);
+    restoreHistory.push(() => {
+      if (history[method] === wrapped) Reflect.set(history, method, original);
+    });
+  }
+}
 window.addEventListener('pagehide', (event) => {
   // The browser may show a page it keeps in memory again, and then blocking has to go on.
   if (event.persisted) return;
   cancellation.abort();
+  for (const restore of restoreHistory) restore();
   stopPageWatchers();
   flushKickBlobRevokes();
   notification.clear();
@@ -331,8 +373,7 @@ window.addEventListener('message', (event) => {
   notification.setEnabled(next.indicator && (next.live || next.vod));
 
   if (changed) {
-    cancellation.abort();
-    cancellation = new AbortController();
+    syncPlaybackSignal(true);
     syncPageWatchers();
   }
   syncWorkers();

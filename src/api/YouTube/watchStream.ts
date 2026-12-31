@@ -20,6 +20,12 @@ function joinChunks(chunks: Uint8Array[]): Uint8Array {
   return joined;
 }
 
+function endsInEscape(chunk: Uint8Array, start: number, end: number): boolean {
+  let index = end;
+  while (index > start && chunk[index - 1] === BACKSLASH) index -= 1;
+  return (end - index) % 2 === 1;
+}
+
 // YouTube streams get_watch as a JSON array and starts the player from the first object, so each
 // top-level object is rewritten and released as soon as it closes. All other bytes pass through.
 export function createJsonObjectRewriter(
@@ -45,9 +51,17 @@ export function createJsonObjectRewriter(
       for (let index = 0; index < chunk.length; index += 1) {
         const byte = chunk[index];
         if (inString) {
-          if (escaped) escaped = false;
-          else if (byte === BACKSLASH) escaped = true;
-          else if (byte === QUOTE) inString = false;
+          if (escaped) {
+            escaped = false;
+            continue;
+          }
+          const quote = chunk.indexOf(QUOTE, index);
+          if (quote < 0) {
+            escaped = endsInEscape(chunk, index, chunk.length);
+            break;
+          }
+          inString = endsInEscape(chunk, index, quote);
+          index = quote;
         } else if (byte === QUOTE) {
           inString = depth > 0;
         } else if (byte === OPEN_BRACE) {

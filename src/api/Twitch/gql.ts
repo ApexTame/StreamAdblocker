@@ -63,43 +63,42 @@ const CAPTURED_HEADERS = [
   'Client-Session-Id',
 ] as const;
 
-const HEADER_ALIASES: Record<string, readonly string[]> = {
-  'X-Device-Id': ['Device-ID'],
-};
-
 const DEVICE_ID_HEADERS = ['X-Device-Id', 'Device-ID', 'Client-Session-Id'] as const;
 export const VOD_PATH = /^\/(?:videos\/\d+|[^/]+\/v\/\d+)/i;
 
-function requestHeaders(input: RequestInfo | URL, init?: RequestInit): Headers {
-  return new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+function requestHeaders(input: RequestInfo | URL, init?: RequestInit): HeadersInit | undefined {
+  return init?.headers ?? (input instanceof Request ? input.headers : undefined);
 }
 
 function randomCacheBuster(): string {
   return String(Math.floor(Math.random() * 1e7));
 }
 
-function isEdgeAdsHost(host: string): boolean {
-  const lower = host.toLowerCase();
-  return lower === 'edge.ads.twitch.tv' || lower.endsWith('.edge.ads.twitch.tv');
-}
+export type AdHost = 'twitch' | 'amazon';
 
-export function isCsaiOrVodAdUrl(raw: string, pathname = ''): boolean {
-  if (!URL.canParse(raw, TWITCH_BASE_URL)) return false;
+export function adHost(raw: string): AdHost | undefined {
+  if (/^https:\/\/[\w.-]+\.net\//i.test(raw) || /^\/[\w.-]/.test(raw)) return;
+  // Both ad domains contain "ads". Leave credentials, escapes and non-ASCII hosts to URL.
+  if (/^https:\/\/(?![\w.-]*ads)[\w.-]+\//i.test(raw)) return;
+  if (!URL.canParse(raw, TWITCH_BASE_URL)) return;
 
   const host = new URL(raw, TWITCH_BASE_URL).hostname.toLowerCase();
-  if (isEdgeAdsHost(host)) return true;
+  if (host === 'edge.ads.twitch.tv' || host.endsWith('.edge.ads.twitch.tv')) return 'twitch';
+  if (host === 'amazon-adsystem.com' || host.endsWith('.amazon-adsystem.com')) return 'amazon';
+}
 
-  const isAmazonAdHost = host === 'amazon-adsystem.com' || host.endsWith('.amazon-adsystem.com');
-  return VOD_PATH.test(pathname) && isAmazonAdHost;
+export function isCsaiOrVodAd(host: AdHost | undefined, getPathname: () => string): boolean {
+  return host === 'twitch' || (host === 'amazon' && VOD_PATH.test(getPathname()));
 }
 
 export function extractGqlHeaders(input: RequestInfo | URL, init?: RequestInit): GqlHeaders {
-  const headers = requestHeaders(input, init);
+  const source = requestHeaders(input, init);
+  if (!source) return {};
+  const headers = source instanceof Headers ? source : new Headers(source);
   const found: GqlHeaders = {};
 
   for (const name of CAPTURED_HEADERS) {
-    const candidates = [name, ...(HEADER_ALIASES[name] ?? [])];
-    const value = candidates.map((alias) => headers.get(alias)).find(Boolean);
+    const value = headers.get(name) || (name === 'X-Device-Id' && headers.get('Device-ID'));
     if (value) found[name] = value;
   }
 
@@ -107,7 +106,7 @@ export function extractGqlHeaders(input: RequestInfo | URL, init?: RequestInit):
 }
 
 export function headersWithoutDeviceId(input: RequestInfo | URL, init?: RequestInit): Headers {
-  const headers = requestHeaders(input, init);
+  const headers = new Headers(requestHeaders(input, init));
 
   for (const name of DEVICE_ID_HEADERS) {
     headers.delete(name);
@@ -309,7 +308,10 @@ export async function postGql(
     signal: options.signal ?? null,
   });
 
-  if (!response.ok) return;
+  // Only a rate limit or an outage is certain to refuse any query. Another error can mean that
+  // Twitch no longer accepts this one, so it counts as an answer without data.
+  if (response.status === 429 || response.status > 501) return null;
+  if (!response.ok) return {};
   return response.json().catch(() => undefined);
 }
 
@@ -330,19 +332,22 @@ function readToken(answer: unknown): AccessToken | undefined {
   }
 }
 
+// Null means that Twitch refused the token, undefined that no answer arrived.
 async function fetchPlaybackToken(
   request: typeof fetch,
   variables: Record<string, string | boolean>,
   captured: GqlHeaders,
   options: GqlCallOptions,
-): Promise<AccessToken | undefined> {
+): Promise<AccessToken | null | undefined> {
   const persistedPayload = {
     operationName: 'PlaybackAccessToken',
     variables,
     extensions: { persistedQuery: { version: 1, sha256Hash: PAT_HASH } },
   };
 
-  const persisted = readToken(await postGql(request, persistedPayload, captured, options));
+  const stored = await postGql(request, persistedPayload, captured, options);
+  if (stored === null) return null;
+  const persisted = readToken(stored);
   if (persisted || options.signal?.aborted) return persisted;
 
   const templatePayload = {
@@ -351,7 +356,8 @@ async function fetchPlaybackToken(
     variables,
   };
 
-  return readToken(await postGql(request, templatePayload, captured, options));
+  const answer = await postGql(request, templatePayload, captured, options);
+  return answer === undefined ? undefined : (readToken(answer) ?? null);
 }
 
 export async function fetchAccessToken(
@@ -360,7 +366,7 @@ export async function fetchAccessToken(
   params: { playerType: string; platform: string; anonymous?: boolean },
   captured: GqlHeaders,
   options: GqlCallOptions = {},
-): Promise<AccessToken | undefined> {
+): Promise<AccessToken | null | undefined> {
   return fetchPlaybackToken(
     request,
     {
@@ -381,7 +387,7 @@ export async function fetchVodAccessToken(
   vodId: string,
   captured: GqlHeaders,
   options: GqlCallOptions = {},
-): Promise<AccessToken | undefined> {
+): Promise<AccessToken | null | undefined> {
   return fetchPlaybackToken(
     request,
     {

@@ -438,7 +438,13 @@ try {
     });
     assert.equal(saved, true);
   };
-  const setPause = (youtube) => saveSettings({ pausedUntil: { youtube } });
+  const setPause = async (until) => {
+    const saved = await inPopup(
+      (until) => browser.runtime.sendMessage({ type: 'pause', platform: 'youtube', until }),
+      until,
+    );
+    assert.equal(saved, true);
+  };
   const sessionRules = () =>
     inPopup(async () =>
       (await browser.declarativeNetRequest.getSessionRules()).map(
@@ -504,7 +510,17 @@ try {
   const twitch = await openTab(twitchUrl);
   await waitFor(() => readSlot(twitch), 'block');
   for (const display of [true, false, true]) {
-    await saveSettings({ display });
+    const saved = await inPopup(
+      (checked) =>
+        browser.runtime.sendMessage({
+          type: 'toggle',
+          platform: 'twitch',
+          option: 'display',
+          checked,
+        }),
+      display,
+    );
+    assert.equal(saved, true);
     await waitFor(() => readSlot(twitch), display ? 'none' : 'block');
   }
 

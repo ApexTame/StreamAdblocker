@@ -8,6 +8,7 @@ import {
   serveStatus,
   watchNavigation,
 } from '../../../shared/bridge.ts';
+import { createWhitelistUpdate } from '../../../shared/pageSettings.ts';
 import { isRecord } from '../../../shared/record.ts';
 import { sanitizeDuration } from '../../../shared/settings.ts';
 import { isActivity, isAdBlockedEvent, sanitizeSavedSec } from '../../../shared/types.ts';
@@ -95,42 +96,51 @@ function syncChannel(checkDom = false): string | undefined {
   if (changed || checkDom) {
     detectDomSubscribed(channel);
   }
-  void profiles.refresh();
   return channel;
 }
 
-function detectDomSubscribed(channel?: string): boolean {
-  if (!channel) return false;
-  if (subscribedChannels.has(channel)) return true;
-  // Twitch renders manage-sub / resub controls only when the viewer holds an active sub.
-  const manageBtn = document.querySelector(
-    '[data-a-target="manage-sub-button"], [data-a-target="resub-button"]',
-  );
-  if (manageBtn) {
-    const heading = document
-      .querySelector('[data-a-target="channel-info-content"] h1, .channel-info-content h1')
-      ?.textContent?.trim()
-      .toLowerCase();
-    const displayName = profiles.get(channel)?.displayName?.toLowerCase();
-    if (!heading || heading === channel || heading === displayName) {
-      addBounded(subscribedChannels, channel, 128, stats.channel);
-      clearPendingSaved();
-      stats = fresh(channel);
-      reportBadge(0);
-      window.postMessage({ twitchAdblockerDomSub: { channel, subscribed: true } }, location.origin);
-      return true;
-    }
+function detectDomSubscribed(channel?: string): void {
+  if (!channel || subscribedChannels.has(channel)) return;
+  // Twitch shows either button only for active subs. In Chromium a selector list is
+  // much slower than separate queries on large pages when neither button exists.
+  const subButton =
+    document.querySelector('[data-a-target="manage-sub-button"]') ??
+    document.querySelector('[data-a-target="resub-button"]');
+  if (!subButton) return;
+  const heading = document
+    .querySelector('[data-a-target="channel-info-content"] h1, .channel-info-content h1')
+    ?.textContent?.trim()
+    .toLowerCase();
+  const displayName = profiles.get(channel)?.displayName?.toLowerCase();
+  if (heading && heading !== channel && heading !== displayName) {
+    // A localized heading can identify a subscription even when the popup is closed.
+    const checking = stats;
+    void profiles.refresh('displayName')?.then(() => {
+      if (
+        stats === checking &&
+        channelFromUrl(location.href) === channel &&
+        profiles.get(channel)?.displayName
+      ) {
+        detectDomSubscribed(channel);
+      }
+    });
+    return;
   }
-  return false;
+  addBounded(subscribedChannels, channel, 128, stats.channel);
+  clearPendingSaved();
+  stats = fresh(channel);
+  reportBadge(0);
+  window.postMessage({ twitchAdblockerDomSub: { channel, subscribed: true } }, location.origin);
 }
 
+const whitelistUpdate = createWhitelistUpdate();
 const settingsWatcher = createSettingsWatcher(
   'twitch',
-  (settings, paused) => {
+  (settings, paused, includeList) => {
     allowedChannels = settings.whitelist;
     const active = settings.platforms.twitch;
     videoDisabled = paused || !active || !settings.stream;
-    syncChannel();
+    syncChannel(true);
     const allowed = channelAllowed();
     if ((videoDisabled || allowed) && stats.state === 'blocking') {
       stats.state = 'ready';
@@ -144,7 +154,7 @@ const settingsWatcher = createSettingsWatcher(
           paused,
           stream: active && settings.stream,
           indicator: active && settings.stream && settings.indicator,
-          whitelist: settings.whitelist,
+          ...whitelistUpdate(settings.whitelist, includeList),
         },
       },
       location.origin,
@@ -181,6 +191,9 @@ window.addEventListener('message', (event) => {
     const displayName =
       trimmedName.length > 0 && trimmedName.length <= 50 ? trimmedName : undefined;
     profiles.merge(channel, avatar, displayName);
+    if (displayName && channel === stats.channel && channelFromUrl(location.href) === channel) {
+      detectDomSubscribed(channel);
+    }
     return;
   }
 
@@ -248,7 +261,7 @@ function readChannelProfile(channel?: string): ChannelProfile {
 
   if (!displayName) {
     for (const heading of document.querySelectorAll<HTMLElement>(
-      '[data-a-target="channel-info-content"] h1, .channel-info-content h1, main h1',
+      ':is([data-a-target="channel-info-content"], .channel-info-content, main) h1',
     )) {
       const text = heading.textContent?.trim();
       if (text && text.toLowerCase() === channel) {
@@ -269,10 +282,12 @@ function readChannelProfile(channel?: string): ChannelProfile {
       `a[href="/${channel}" i] img[src*="jtvnw.net"]`,
       `a[href="/${channel}/home" i] img[src*="jtvnw.net"]`,
       `a[href="/${channel}/about" i] img[src*="jtvnw.net"]`,
-      `img.tw-image-avatar[alt="${channel}" i]`,
-      `img[alt="${channel}" i][src*="jtvnw.net"]`,
+      `.tw-image-avatar[alt="${channel}" i]`,
+      `[alt="${channel}" i][src*="jtvnw.net"]`,
     ];
-    for (const img of document.querySelectorAll<HTMLImageElement>(selectors.join(', '))) {
+    for (const img of document.querySelectorAll<HTMLImageElement>(
+      `img:is(${selectors.join(', ')})`,
+    )) {
       if (isTrustedAvatarUrl(img.src)) {
         avatar = img.src;
         break;
@@ -306,9 +321,10 @@ function readChannelProfile(channel?: string): ChannelProfile {
 }
 
 notifyStatus = serveStatus(
-  () => {
-    const channel = syncChannel();
-    const subscribed = detectDomSubscribed(channel);
+  (badgeOnly) => {
+    const channel = syncChannel(true);
+    const subscribed = isSubscribed(channel);
+    if (badgeOnly) return { ...stats, subscribed };
     const countdown = document.querySelector(
       ':is([data-a-target="video-player"], .video-player) [data-a-target="video-ad-countdown"]',
     );

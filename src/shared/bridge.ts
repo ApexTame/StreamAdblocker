@@ -8,7 +8,7 @@ import {
 } from './pause.ts';
 import type { PlatformId } from './platforms.ts';
 import {
-  parseSettings,
+  parseSettingsChange,
   readSettings,
   sanitizeDuration,
   settingsKey,
@@ -161,18 +161,43 @@ export function createTabTracker(
   };
 }
 
+// Twitch predates the per-site objects and stores its options at the top level.
+const TWITCH_KEYS = ['stream', 'display', 'indicator', 'whitelist'] as const;
+type PageSettings<Id extends PlatformId> = Pick<
+  Settings,
+  'platforms' | 'pausedUntil' | (Id extends 'twitch' ? (typeof TWITCH_KEYS)[number] : Id)
+>;
+
+function pageSettingKeys(id: PlatformId): (keyof Settings)[] {
+  return ['platforms', 'pausedUntil', ...(id === 'twitch' ? TWITCH_KEYS : [id])];
+}
+
+function samePageList(previous: Settings, next: Settings, id: PlatformId): boolean {
+  if (id === 'peacock') return true;
+  const before = id === 'twitch' ? previous.whitelist : previous[id].whitelist;
+  const after = id === 'twitch' ? next.whitelist : next[id].whitelist;
+  return (
+    before === after ||
+    (before.length === after.length && before.every((value, i) => value === after[i]))
+  );
+}
+
 /** Hands the page its settings, and tells it while blocking is paused. */
-export function createSettingsWatcher(
-  platform: PlatformId,
-  onSettings: (settings: Settings, paused: boolean) => void,
+export function createSettingsWatcher<Id extends PlatformId>(
+  platform: Id,
+  onSettings: (settings: PageSettings<Id>, paused: boolean, includeList: boolean) => void,
   onPauseChange: () => void,
 ): {
   pushCached: () => void;
   /** Whether the page script runs here, which it does not in pages opened while it was off. */
   hooked: () => boolean;
 } {
+  const keys = pageSettingKeys(platform);
+  const reusesList = platform === 'twitch' || platform === 'youtube';
   let latest: Settings | undefined;
   let latestKey = '';
+  let pending: Promise<Settings> | undefined;
+  let retryRequested = false;
   let pausedUntil = readPauseHint();
   let paused = false;
   let hooked = false;
@@ -192,7 +217,7 @@ export function createSettingsWatcher(
     });
   }
 
-  function applyPause(pushSettings = false): void {
+  function applyPause(pushSettings?: 'full' | 'controls'): void {
     const until = parsePausedUntil(pausedUntil);
     window.clearTimeout(resumeTimer);
     // Timers cannot wait that long, and only the viewer ends such a pause.
@@ -204,22 +229,38 @@ export function createSettingsWatcher(
     const changed = paused !== next;
     paused = next;
     applyBannerStyles();
-    if (latest && (changed || pushSettings)) onSettings(latest, paused);
+    if (latest && (changed || pushSettings)) {
+      onSettings(latest, paused, pushSettings === 'full');
+    }
     if (changed) onPauseChange();
   }
 
   function apply(next: Settings): void {
-    const key = settingsKey(next, platform);
-    const relevant = key !== latestKey;
+    const key = settingsKey(next, platform, 'controls');
+    const sameControls = key === latestKey;
+    const sameList = latest && (sameControls || reusesList) && samePageList(latest, next, platform);
     latest = next;
     latestKey = key;
-    if (!relevant) return;
+    if (sameControls && sameList) return;
     pausedUntil = next.pausedUntil[platform];
-    applyPause(true);
+    applyPause(sameList ? 'controls' : 'full');
   }
 
   async function refresh(): Promise<void> {
-    apply(await readSettings());
+    // A restore or recovery needs a fresh list, even for requests made during the read.
+    if (reusesList && latest) {
+      latest = undefined;
+      retryRequested = true;
+    }
+    const read = readSettings(keys);
+    pending = read;
+    const next = await read.catch(() => undefined);
+    if (pending !== read) return;
+    pending = undefined;
+    const retry = retryRequested;
+    retryRequested = false;
+    if (next) apply(next);
+    else if (retry) void refresh();
   }
 
   applyPause();
@@ -232,20 +273,20 @@ export function createSettingsWatcher(
   // Every open tab hears every save, so they take the new values from it instead of all reading
   // the storage again, and stay idle when it is about something else.
   api.storage.onChanged.addListener((changes, area) => {
-    if (area !== 'local') return;
+    if (area !== 'local' || !keys.some((key) => Object.hasOwn(changes, key))) return;
     const current = latest;
-    if (!current) {
+    // A pending restore or recovery may include changes missing from the cached settings.
+    if (!current || pending) {
       // The first read can already include this save, which came after the page got its styles.
-      stylesRequested = false;
+      if (!latestKey) stylesRequested = false;
       void refresh();
       return;
     }
-    const changed = Object.entries(changes).filter(([name]) => name in current);
-    if (changed.length === 0) return;
-    const next = parseSettings({
-      ...current,
-      ...Object.fromEntries(changed.map(([name, { newValue }]) => [name, newValue])),
-    });
+    const candidate: Partial<Record<keyof Settings, unknown>> = {};
+    for (const key of keys) {
+      if (Object.hasOwn(changes, key)) candidate[key] = changes[key]?.newValue;
+    }
+    const next = parseSettingsChange(current, candidate);
     if (next) apply(next);
     else void refresh();
   });
@@ -254,7 +295,9 @@ export function createSettingsWatcher(
     hooked: () => hooked,
     pushCached() {
       hooked = true;
-      if (latest) onSettings(latest, paused);
+      if (latest) onSettings(latest, paused, true);
+      // The startup read already pushes settings. Retry once if it fails with a page waiting.
+      else if (pending) retryRequested = true;
       else void refresh();
     },
   };
@@ -265,7 +308,7 @@ const NOTIFY_MS = 200;
 
 /** Answers the popup, and while it is open also tells it when the page shows something else. */
 export function serveStatus(
-  read: () => object,
+  read: (badgeOnly?: boolean) => object,
   hooked: () => boolean,
   /** Loads what the page does not show yet, if anything. */
   complete: () => Promise<unknown> | undefined = () => undefined,
@@ -279,10 +322,15 @@ export function serveStatus(
       return;
     }
     if (message?.type !== 'counters') return;
-    const current = read();
-    const pending = complete();
+    const badgeOnly = message.badgeOnly === true;
+    const current = read(badgeOnly);
+    const pending = badgeOnly ? undefined : complete();
     if (!pending) {
       reply(current);
+      return;
+    }
+    if (message.quick === true) {
+      reply({ ...current, profilePending: true });
       return;
     }
     void pending.then(() => reply(read()));

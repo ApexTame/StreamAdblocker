@@ -13,6 +13,7 @@ import { isPlatformBlocking, platformOptions, setPlatformEnabled } from '../opti
 import { readPause, setPause } from '../pause.ts';
 import { canTogglePower, isBlockingHere, setBlockingHere, type PopupTarget } from '../power.ts';
 import { summarizeTab } from '../tabSummary.ts';
+import type { PopupAction } from '../usePopupState.ts';
 
 interface HomeViewProps {
   settings: Settings;
@@ -25,7 +26,7 @@ interface HomeViewProps {
   busy: boolean;
   error: string;
   returning: boolean;
-  onSave: (next: Settings, source?: 'power') => void;
+  onSave: (next: Settings, action: PopupAction) => void;
   onOpenChangelog: () => void;
   onReload: (() => void) | undefined;
 }
@@ -59,8 +60,13 @@ export function HomeView({
   const active = canToggle && on && !paused;
 
   function togglePower() {
-    const next = paused ? settings : setBlockingHere(settings, !on, target);
-    onSave(tab ? setPause(next, tab.platform, 0) : next, 'power');
+    const next =
+      paused && tab ? setPause(settings, tab.platform, 0) : setBlockingHere(settings, !on, target);
+    onSave(next, { type: 'power', intent: paused ? 'resume' : on ? 'off' : 'on' });
+  }
+
+  function toggle(next: Settings, option: string, checked: boolean) {
+    onSave(next, { type: 'toggle', platform: selected, option, checked });
   }
 
   return (
@@ -104,8 +110,8 @@ export function HomeView({
         counts={active && tab?.platform === selected ? tab.status?.kinds : undefined}
         options={platformOptions(settings, selected)}
         busy={optionsBusy}
-        onToggle={(enabled) => onSave(setPlatformEnabled(settings, selected, enabled))}
-        onToggleOption={(option, checked) => onSave(option.set(checked))}
+        onToggle={(on) => toggle(setPlatformEnabled(settings, selected, on), 'enabled', on)}
+        onToggleOption={(option, on) => toggle(option.set(on), option.id, on)}
       >
         <PauseOption
           key={selected}
@@ -113,7 +119,13 @@ export function HomeView({
           until={readPause(settings, selected)}
           available={isPlatformBlocking(settings, selected)}
           busy={optionsBusy}
-          onPause={(until) => onSave(setPause(settings, selected, until))}
+          onPause={(until) =>
+            onSave(setPause(settings, selected, until), {
+              type: 'pause',
+              platform: selected,
+              until,
+            })
+          }
         />
       </PlatformOptions>
 

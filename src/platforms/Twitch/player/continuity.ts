@@ -1,4 +1,5 @@
 const TICK_MS = 500;
+const PLAYER_COUNT_TICKS = 3;
 const STUCK_MS = 1000;
 const MOVED_S = 0.05;
 const MIN_GAP_S = 0.05;
@@ -53,20 +54,46 @@ export interface ContinuityOptions {
 export function startGapJumper(options: ContinuityOptions = {}) {
   let seen = new WeakMap<HTMLVideoElement, { time: number; ticks: number }>();
   const lastCatchUp = new WeakMap<HTMLVideoElement, number>();
+  let players: { url: string; videos: HTMLVideoElement[]; ticks: number } | undefined;
   let timer: number | undefined;
 
   const stop = () => {
     window.clearInterval(timer);
     timer = undefined;
+    players = undefined;
     seen = new WeakMap();
   };
 
   const tick = () => {
     if (options.isBypassed?.()) return stop();
     let playing = false;
-    const videos = document.querySelectorAll('video');
+    const catchUp = options.shouldCatchUp?.();
+    const url = document.URL;
+    const pageVideos = document.getElementsByTagName('video');
+    // A video can stall before joining the page and never fire a playback event. Check
+    // its container first. Chat mutations can invalidate the page-wide live count.
+    if (
+      !players ||
+      players.url !== url ||
+      catchUp ||
+      players.videos.some((video, _, videos) => {
+        if (video.getRootNode() !== document) return true;
+        const parent = video.parentElement;
+        return (
+          parent &&
+          parent !== document.body &&
+          parent.getElementsByTagName('video').length > videos.length
+        );
+      }) ||
+      players.videos.every((video) => video.paused) ||
+      (players.ticks % PLAYER_COUNT_TICKS === 0 && pageVideos.length !== players.videos.length)
+    ) {
+      players = { url, videos: Array.from(pageVideos), ticks: 0 };
+    }
+    players.ticks++;
+    const { videos } = players;
     let catchUpVideo: HTMLVideoElement | undefined;
-    if (options.shouldCatchUp?.()) {
+    if (catchUp) {
       let largest = -1;
       for (const video of videos) {
         if (video.paused || video.ended || Number.isFinite(video.duration)) continue;
@@ -113,9 +140,12 @@ export function startGapJumper(options: ContinuityOptions = {}) {
     if (!playing) stop();
   };
 
-  const start = () => {
-    if (timer === undefined && options.isBypassed?.()) return;
-    timer ??= window.setInterval(tick, TICK_MS);
+  const start = (event: Event) => {
+    if (timer !== undefined) {
+      if (players && !players.videos.some((video) => video === event.target)) players = undefined;
+      return;
+    }
+    if (!options.isBypassed?.()) timer = window.setInterval(tick, TICK_MS);
   };
   for (const type of START_EVENTS) document.addEventListener(type, start, true);
 

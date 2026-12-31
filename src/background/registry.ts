@@ -3,7 +3,7 @@ import { isTrustedPeacockAvatarUrl } from '../platforms/Peacock/channel.ts';
 import { isTrustedAvatarUrl as isTrustedTwitchAvatarUrl } from '../platforms/Twitch/channel.ts';
 import { isTrustedYouTubeAvatarUrl } from '../platforms/YouTube/channel.ts';
 import type { PlatformId } from '../shared/platforms.ts';
-import { usesBannerStyles, type Settings } from '../shared/settings.ts';
+import { usesBannerStyles, type AllowListIndex, type Settings } from '../shared/settings.ts';
 
 interface ScriptEntry {
   enabled: boolean;
@@ -19,6 +19,15 @@ export interface PlatformHandler {
   isWhitelisted: (settings: Settings, channel?: string) => boolean;
 }
 
+// Only the background keeps the sets used to deduplicate lists. Edits replace the list,
+// so a pending badge read or a rolled-back save still sees its own membership.
+export const badgeLists: AllowListIndex = new WeakMap();
+
+function isAllowed(list: readonly string[], key?: string): boolean {
+  if (!key || !list.length) return false;
+  return badgeLists.get(list)?.has(key) ?? list.includes(key);
+}
+
 export const PLATFORM_REGISTRY: Record<PlatformId, PlatformHandler> = {
   twitch: {
     id: 'twitch',
@@ -28,7 +37,7 @@ export const PLATFORM_REGISTRY: Record<PlatformId, PlatformHandler> = {
     isActive: (settings, includeDisplay = true) =>
       settings.platforms.twitch &&
       (includeDisplay ? settings.stream || settings.display : settings.stream),
-    isWhitelisted: (settings, channel) => Boolean(channel && settings.whitelist.includes(channel)),
+    isWhitelisted: (settings, channel) => isAllowed(settings.whitelist, channel),
   },
   kick: {
     id: 'kick',
@@ -40,8 +49,7 @@ export const PLATFORM_REGISTRY: Record<PlatformId, PlatformHandler> = {
       const { live, vod, endStream, banners } = settings.kick;
       return live || vod || endStream || banners;
     },
-    isWhitelisted: (settings, channel) =>
-      Boolean(channel && settings.kick.whitelist.includes(channel)),
+    isWhitelisted: (settings, channel) => isAllowed(settings.kick.whitelist, channel),
   },
   peacock: {
     id: 'peacock',
@@ -59,8 +67,7 @@ export const PLATFORM_REGISTRY: Record<PlatformId, PlatformHandler> = {
     isTrustedAvatar: isTrustedYouTubeAvatarUrl,
     isActive: (settings) =>
       settings.platforms.youtube && (settings.youtube.video || settings.youtube.banners),
-    isWhitelisted: (settings, creatorId) =>
-      Boolean(creatorId && settings.youtube.whitelist.includes(creatorId)),
+    isWhitelisted: (settings, creatorId) => isAllowed(settings.youtube.whitelist, creatorId),
   },
 };
 

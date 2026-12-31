@@ -155,7 +155,16 @@ function parsePlatforms(value: unknown): PlatformFlags | undefined {
   return { twitch, kick, peacock, youtube };
 }
 
-function parseKickSettings(value: unknown): KickSettings | undefined {
+export type AllowListIndex = WeakMap<readonly string[], ReadonlySet<string>>;
+
+function uniqueList(values: string[], index?: AllowListIndex): string[] {
+  const members = new Set(values);
+  const list = [...members];
+  if (list.length) index?.set(list, members);
+  return list;
+}
+
+function parseKickSettings(value: unknown, index?: AllowListIndex): KickSettings | undefined {
   if (value === undefined) return { ...DEFAULT_KICK, whitelist: [] };
   if (typeof value !== 'object' || value === null) return;
   const candidate = value as Record<string, unknown>;
@@ -182,7 +191,10 @@ function parseKickSettings(value: unknown): KickSettings | undefined {
     endStream,
     banners,
     indicator,
-    whitelist: [...new Set(whitelist.map((name) => name.toLowerCase()))],
+    whitelist: uniqueList(
+      whitelist.map((name) => name.toLowerCase()),
+      index,
+    ),
   };
 }
 
@@ -199,7 +211,7 @@ function parsePeacockSettings(value: unknown): PeacockSettings | undefined {
   return { vod, live, indicator };
 }
 
-function parseYouTubeSettings(value: unknown): YouTubeSettings | undefined {
+function parseYouTubeSettings(value: unknown, index?: AllowListIndex): YouTubeSettings | undefined {
   if (value === undefined) return { ...DEFAULT_YOUTUBE, whitelist: [] };
   if (typeof value !== 'object' || value === null) return;
   const candidate = value as Record<string, unknown>;
@@ -216,7 +228,7 @@ function parseYouTubeSettings(value: unknown): YouTubeSettings | undefined {
   ) {
     return;
   }
-  return { video, banners, indicator, whitelist: [...new Set(whitelist)] };
+  return { video, banners, indicator, whitelist: uniqueList(whitelist, index) };
 }
 
 function parsePausedSites(value: unknown): Settings['pausedUntil'] {
@@ -232,14 +244,14 @@ function parsePausedSites(value: unknown): Settings['pausedUntil'] {
   };
 }
 
-export function parseSettings(value: unknown): Settings | undefined {
+export function parseSettings(value: unknown, index?: AllowListIndex): Settings | undefined {
   if (typeof value !== 'object' || value === null) return;
   const candidate = value as Record<string, unknown>;
   const { stream, display, indicator, whitelist } = candidate;
   const platforms = parsePlatforms(candidate.platforms);
-  const kick = parseKickSettings(candidate.kick);
+  const kick = parseKickSettings(candidate.kick, index);
   const peacock = parsePeacockSettings(candidate.peacock);
-  const youtube = parseYouTubeSettings(candidate.youtube);
+  const youtube = parseYouTubeSettings(candidate.youtube, index);
   if (
     !platforms ||
     !kick ||
@@ -258,7 +270,10 @@ export function parseSettings(value: unknown): Settings | undefined {
     stream,
     display,
     indicator,
-    whitelist: [...new Set(whitelist.map((name) => name.toLowerCase()))],
+    whitelist: uniqueList(
+      whitelist.map((name) => name.toLowerCase()),
+      index,
+    ),
     kick,
     peacock,
     youtube,
@@ -266,11 +281,32 @@ export function parseSettings(value: unknown): Settings | undefined {
   };
 }
 
-/** Everything one platform's pages use, to tell whether a save concerns them. */
-export function settingsKey(settings: Settings, id: PlatformId): string {
+/** A storage event only needs validation for the keys it supplies. Pauses can also expire. */
+export function parseSettingsChange(
+  current: Settings,
+  changes: Partial<Record<keyof Settings, unknown>>,
+): Settings | undefined {
+  const parsed = parseSettings({ ...defaults, pausedUntil: current.pausedUntil, ...changes });
+  if (!parsed) return;
+  const next = { ...current, pausedUntil: parsed.pausedUntil };
+  for (const key of Object.keys(changes) as (keyof Settings)[]) {
+    Object.assign(next, { [key]: parsed[key] });
+  }
+  return next;
+}
+
+/** Badges ignore notifications. Pages compare lists separately so shared switches stay cheap. */
+export function settingsKey(
+  settings: Settings,
+  id: PlatformId,
+  scope: 'page' | 'badge' | 'controls' = 'page',
+): string {
   const { platforms, pausedUntil, stream, display, indicator, whitelist } = settings;
   const own = id === 'twitch' ? { stream, display, indicator, whitelist } : settings[id];
-  return JSON.stringify([platforms[id], pausedUntil[id], own]);
+  let options: object = own;
+  if (scope === 'badge') options = { ...own, indicator: undefined };
+  if (scope === 'controls') options = { ...own, whitelist: undefined };
+  return JSON.stringify([platforms[id], pausedUntil[id], options]);
 }
 
 /** Whether a platform's banner styles apply, or undefined where it has none. */
@@ -280,17 +316,21 @@ export function usesBannerStyles(settings: Settings, id: PlatformId): boolean | 
   return undefined;
 }
 
-export async function readSettings(): Promise<Settings> {
-  const values = await api.storage.local.get(defaults);
-  return (
-    parseSettings(values) ?? {
-      ...defaults,
-      platforms: { ...DEFAULT_PLATFORMS },
-      kick: { ...DEFAULT_KICK, whitelist: [] },
-      peacock: { ...DEFAULT_PEACOCK },
-      youtube: { ...DEFAULT_YOUTUBE, whitelist: [] },
-    }
-  );
+/** Pages can request just their keys. Other sites retain empty lists and default options. */
+export async function readSettings(
+  keys?: (keyof Settings)[],
+  onInvalid?: () => void,
+  index?: AllowListIndex,
+): Promise<Settings> {
+  const values = await api.storage.local.get(keys ?? defaults);
+  const candidate: Record<string, unknown> = { ...defaults };
+  for (const key of keys ?? Object.keys(defaults)) {
+    if (Object.hasOwn(values, key)) candidate[key] = values[key];
+  }
+  const settings = parseSettings(candidate, index);
+  if (settings) return settings;
+  onInvalid?.();
+  return structuredClone(defaults);
 }
 
 export async function readPlatformStats(): Promise<PlatformStats> {

@@ -35,16 +35,10 @@ const profiles = createChannelProfiles({
 
 tracker.report();
 
-function syncChannel(): string | undefined {
-  const channel = tracker.sync();
-  void profiles.refresh();
-  return channel;
-}
-
 const settingsWatcher = createSettingsWatcher(
   'kick',
   (settings, paused) => {
-    syncChannel();
+    tracker.sync();
     const active = settings.platforms.kick;
     window.postMessage(
       {
@@ -64,7 +58,7 @@ const settingsWatcher = createSettingsWatcher(
   tracker.report,
 );
 
-watchNavigation(syncChannel, tracker.report);
+watchNavigation(tracker.sync, tracker.report);
 
 window.addEventListener('message', (event) => {
   if (event.source !== window || event.origin !== location.origin || !event.data) return;
@@ -89,7 +83,7 @@ window.addEventListener('message', (event) => {
 
   const adEvent = asRecord(event.data.kickAdblockerAdBlocked);
   if (adEvent && (adEvent.kind === 'endStream' || adEvent.kind === 'banners')) {
-    if (adEvent.channel !== (syncChannel() ?? '')) return;
+    if (adEvent.channel !== (tracker.sync() ?? '')) return;
     tracker.count(
       adEvent.kind,
       adEvent.kind === 'endStream' ? sanitizeSavedSec(adEvent.savedSec) : 0,
@@ -99,7 +93,7 @@ window.addEventListener('message', (event) => {
 
   const activity = event.data.kickAdblockerActivity;
   if (!isActivity(activity)) return;
-  const channel = syncChannel();
+  const channel = tracker.sync();
   if (channel && activity.id !== channel) return;
   tracker.record(activity);
 });
@@ -112,9 +106,12 @@ function readKickChannelProfile(channel?: string): ChannelProfile {
   let displayName = cached?.displayName;
 
   if (!displayName) {
-    for (const heading of document.querySelectorAll<HTMLElement>(
-      '#channel-username, [data-testid="channel-username"], main h1',
-    )) {
+    // Keep the common missing-header query tag-specific without changing document order.
+    const headings = ['main h1'];
+    for (const selector of ['#channel-username', '[data-testid="channel-username"]']) {
+      if (document.querySelector(selector)) headings.push(selector);
+    }
+    for (const heading of document.querySelectorAll(headings.join(', '))) {
       const text = heading.textContent?.trim();
       if (text && normalizeKickChannelSlug(text) === channel) {
         displayName = text;
@@ -129,7 +126,7 @@ function readKickChannelProfile(channel?: string): ChannelProfile {
 
     // Prefer channel-header avatars in main content (excluding recommended sidebar cards).
     for (const img of document.querySelectorAll<HTMLImageElement>(
-      'main img[src*="/profile_image/"], #channel-content img[src*="/profile_image/"]',
+      ':is(main, #channel-content) img[src*="/profile_image/"]',
     )) {
       if (img.closest('aside, nav')) continue;
       const alt = img.alt?.trim().toLowerCase();
@@ -143,14 +140,14 @@ function readKickChannelProfile(channel?: string): ChannelProfile {
 
   if (!avatar) {
     const escaped = CSS.escape(channel);
-    const candidates = document.querySelectorAll<HTMLImageElement>(
-      [
-        `a[href="/${escaped}" i] img`,
-        `img[alt="${escaped}" i]`,
-        ...(displayName ? [`img[alt="${CSS.escape(displayName)}" i]`] : []),
-      ].join(', '),
-    );
-    for (const img of candidates) {
+    const selectors = [
+      `a[href="/${escaped}" i] img`,
+      `[alt="${escaped}" i]`,
+      ...(displayName ? [`[alt="${CSS.escape(displayName)}" i]`] : []),
+    ];
+    for (const img of document.querySelectorAll<HTMLImageElement>(
+      `img:is(${selectors.join(', ')})`,
+    )) {
       const resolved = resolveKickAvatarUrl(img.src);
       if (
         resolved &&
@@ -178,8 +175,9 @@ function readKickChannelProfile(channel?: string): ChannelProfile {
 }
 
 serveStatus(
-  () => {
-    const channel = syncChannel();
+  (badgeOnly) => {
+    const channel = tracker.sync();
+    if (badgeOnly) return tracker.current();
     return {
       ...tracker.current(),
       adPlaying: false,

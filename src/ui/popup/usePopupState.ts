@@ -14,9 +14,18 @@ import {
   type Settings,
 } from '../../shared/settings.ts';
 import { readAdCounts, STATUS_PORT, type TabStatus } from '../../shared/types.ts';
+import type { PopupChange } from './options.ts';
 import { nextPauseChange } from './pause.ts';
-import { sameTarget, targetForTab, type PopupTarget } from './power.ts';
+import {
+  powerChange,
+  sameTarget,
+  targetForTab,
+  type PopupTarget,
+  type PowerAction,
+} from './power.ts';
 import { findReloadTarget, type ReloadTarget } from './reload.ts';
+
+export type PopupAction = PopupChange | { type: 'power'; intent: PowerAction };
 
 function readStatus(value: unknown): TabStatus | null {
   if (!isRecord(value)) return null;
@@ -45,7 +54,12 @@ function readStatus(value: unknown): TabStatus | null {
     creatorId: typeof creatorId === 'string' ? creatorId : undefined,
     displayName: typeof displayName === 'string' ? displayName : undefined,
     avatar: typeof avatar === 'string' ? avatar : undefined,
+    profilePending: value.profilePending === true,
   };
+}
+
+function askStatus(tabId: number, quick: boolean): Promise<TabStatus | null> {
+  return api.runtime.sendMessage({ type: 'status', tabId, quick }).then(readStatus, () => null);
 }
 
 async function isCurrent(target: PopupTarget): Promise<boolean> {
@@ -88,6 +102,7 @@ function useActiveTab(settings?: Settings) {
     let outdated = false;
     let activeId: number | undefined;
     let page: chrome.runtime.Port | undefined;
+    let lookup: PopupTarget;
 
     function disconnect() {
       page?.disconnect();
@@ -112,6 +127,7 @@ function useActiveTab(settings?: Settings) {
       const tab = targetForTab(active);
       const switched = activeId !== active?.id;
       activeId = active?.id;
+      if (!sameTarget(lookup, tab)) lookup = undefined;
       if (!tab || tab === 'all') {
         disconnect();
         setTarget(tab);
@@ -120,10 +136,20 @@ function useActiveTab(settings?: Settings) {
       if (switched) disconnect();
       setTarget((previous) => (sameTarget(previous, tab) ? previous : tab));
       if (!page) listenTo(tab.id);
-      const status = await api.runtime
-        .sendMessage({ type: 'status', tabId: tab.id })
-        .then(readStatus, () => null);
-      if (!closed && !outdated) setTarget({ ...tab, status });
+      const status = await askStatus(tab.id, true);
+      if (closed || outdated) return;
+      setTarget({ ...tab, status });
+
+      // The slow reply can be seconds out of date. Read the cached profile with fresh
+      // counters and permissions, without retrying a failed lookup on every update.
+      if (!status?.profilePending) {
+        lookup = undefined;
+      } else if (!lookup) {
+        lookup = tab;
+        void askStatus(tab.id, false).then(() => {
+          if (!closed && lookup === tab) void refresh();
+        });
+      }
     }
 
     // Changes during a load count for one more load after it.
@@ -148,6 +174,7 @@ function useActiveTab(settings?: Settings) {
     const navigate = (activation?: chrome.tabs.OnActivatedInfo) => {
       if (activation) activeId = activation.tabId;
       setTarget(undefined);
+      lookup = undefined;
       disconnect();
       void refresh();
     };
@@ -233,17 +260,23 @@ export function usePopupState() {
     };
   }, [opened, saved, id, url, creatorId]);
 
-  async function save(next: Settings, source?: 'power') {
-    if (busy) return;
+  async function save(next: Settings, action: PopupAction) {
+    if (busy || !settings) return;
     const focused = document.activeElement;
     setBusy(true);
     setError('');
     try {
-      if (source === 'power' && !(await isCurrent(target))) {
-        setError('The active tab changed. Try again.');
-        return;
+      let message: Settings | PopupChange;
+      if (action.type === 'power') {
+        if (!(await isCurrent(target))) {
+          setError('The active tab changed. Try again.');
+          return;
+        }
+        message = powerChange(settings, target, action.intent) ?? next;
+      } else {
+        message = action;
       }
-      if ((await api.runtime.sendMessage(next)) !== true) throw new Error('Save failed');
+      if ((await api.runtime.sendMessage(message)) !== true) throw new Error('Save failed');
       setSaved(next);
     } catch {
       setError('Could not save settings. Try again.');

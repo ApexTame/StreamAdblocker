@@ -2,7 +2,12 @@ import { setBounded } from '../../../shared/bounded.ts';
 import type { Activity } from '../../../shared/types.ts';
 import { createBackupPool, type BackupCandidate, type BackupPool } from './backups.ts';
 import { blankSegmentResponse, createBlankRegistry } from './blank.ts';
-import { isCsaiOrVodAdUrl, type GqlHeaders, type GqlTransport } from '../../../api/Twitch/gql.ts';
+import {
+  adHost,
+  isCsaiOrVodAd,
+  type GqlHeaders,
+  type GqlTransport,
+} from '../../../api/Twitch/gql.ts';
 import { isPlaylistHost, playlistKey, streamFromUrl, variants, type Variant } from './hls.ts';
 import { createAdCreditLedger, recovery, type AdCreditLedger } from './recovery.ts';
 
@@ -246,7 +251,7 @@ export function filterPlaylists(
     const raw = input instanceof Request ? input.url : String(input);
 
     const blank = blanks.get(raw);
-    if (blank || isCsaiOrVodAdUrl(raw, getPathname())) {
+    if (blank || isCsaiOrVodAd(adHost(raw), getPathname)) {
       if (bypassed(blank?.channel ?? (getChannel ? getChannel() : lastChannel))) {
         if (blank) blanks.clear(blank.channel);
         return request(input, init);

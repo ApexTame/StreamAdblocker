@@ -546,6 +546,21 @@ test('streamed get_watch objects are cleaned at every chunk boundary', () => {
   }
 });
 
+test('streamed get_watch keeps even and odd runs of backslashes across chunks', () => {
+  const title = 'prefix' + '\\'.repeat(3) + '"}{' + '\\'.repeat(3);
+  const player = JSON.stringify({ title, adSlots: [{}] });
+  const bytes = new TextEncoder().encode(player);
+  for (let split = 1; split < bytes.length; split++) {
+    const rewriter = createJsonObjectRewriter(
+      (text) => rewriteYouTubeJsonText(text, WATCH_URL, videoOnly)?.text,
+    );
+    assert.deepEqual(rewriter.push(bytes.subarray(0, split)), []);
+    assert.deepEqual(rewriter.push(bytes.subarray(split)), [
+      new TextEncoder().encode(JSON.stringify({ title })),
+    ]);
+  }
+});
+
 test('streamed get_watch bodies pass through unchanged without ads or when malformed', () => {
   for (const body of [
     '[{"a":{"b":"}"}},\r\n{"c":1}]',

@@ -2,7 +2,10 @@ import {
   createLiveChannelLookup,
   fetchMaster,
   isCleanMaster,
+  isDirectLiveMaster,
+  isFreshLiveMaster,
   isTrustedLivePlaylistUrl,
+  liveMasterFingerprint,
 } from '../../../api/Kick/liveSource.ts';
 import { addBounded, setBounded } from '../../../shared/bounded.ts';
 import { asRecord } from '../../../shared/record.ts';
@@ -20,6 +23,12 @@ interface KickWorkerInit {
   entry: string;
   settings: KickWorkerSettings;
   isModule: boolean;
+}
+
+interface ChannelCheck {
+  path: Promise<string | undefined>;
+  expiresAt: number;
+  verify?: () => Promise<void>;
 }
 
 type KickWorkerScope = typeof globalThis & {
@@ -42,18 +51,37 @@ if (initConfig) {
   const reportedIds = new Set<string>();
   const separateAudioPaths = new Set<string>();
   const liveMediaPaths = new Map<string, string>();
-  let channelCheck: { path: Promise<string | undefined>; expiresAt: number } | undefined;
+  let channelCheck: ChannelCheck | undefined;
   let cancellation = new AbortController();
 
-  const channelMaster = (refresh = false): Promise<string | undefined> => {
-    if (!channelCheck || refresh || Date.now() >= channelCheck.expiresAt) {
-      const path = lookup(state.settings.channel, cancellation.signal, (url) => url.pathname);
-      channelCheck = { path, expiresAt: Infinity };
-      void path.then((result) => {
-        if (!result && channelCheck?.path === path) channelCheck.expiresAt = Date.now() + 30_000;
+  const pageVerified = async (url: URL): Promise<boolean> => {
+    const fingerprint = await liveMasterFingerprint(state.settings.channel, url);
+    const hint = state.settings.verifiedMaster;
+    return isFreshLiveMaster(hint) && fingerprint === hint.fingerprint;
+  };
+
+  const startChannelCheck = (directMaster?: URL): ChannelCheck => {
+    const request = new AbortController();
+    const signal = AbortSignal.any([cancellation.signal, request.signal]);
+    const path = lookup(state.settings.channel, signal, (url) => url.pathname);
+    const check: ChannelCheck = { path, expiresAt: Infinity };
+    if (directMaster) {
+      // IVS can already be waiting on the channel lookup when /playback confirms its master.
+      const verified = new Promise<string>((resolve) => {
+        check.verify = async () => {
+          if ((await pageVerified(directMaster)) && channelCheck === check && check.verify) {
+            resolve(directMaster.pathname);
+            request.abort();
+          }
+        };
       });
+      check.path = Promise.race([path, verified]);
     }
-    return channelCheck.path;
+    void check.path.then((result) => {
+      delete check.verify;
+      if (!result) check.expiresAt = Date.now() + 30_000;
+    });
+    return check;
   };
 
   const mediaPath = (url: URL): string => url.origin + url.pathname;
@@ -130,8 +158,18 @@ if (initConfig) {
 
         // IVS can keep fetching the same media paths across a pause without reloading the master.
         if (!settings.blockLiveAds || isCleanMaster(body)) {
+          if (settings.blockLiveAds) {
+            const direct = isDirectLiveMaster(url, response);
+            const matches =
+              direct &&
+              isFreshLiveMaster(state.settings.verifiedMaster) &&
+              (await pageVerified(url));
+            if (stale()) return response;
+            channelCheck = matches
+              ? { path: Promise.resolve(url.pathname), expiresAt: Infinity }
+              : startChannelCheck(direct ? url : undefined);
+          }
           recordTracks(body, source, url.pathname);
-          if (settings.blockLiveAds) void channelMaster(true);
           return response;
         }
         const signal = callerSignal ? AbortSignal.any([callerSignal, activeSignal]) : activeSignal;
@@ -154,7 +192,11 @@ if (initConfig) {
         (source !== url.href && separateAudioPaths.has(mediaPath(new URL(source, entry))));
       const adResult = rewriteKickAds(body, source, KICK_AD_DOMAINS, preserveTimeline);
       if (adResult.playlist === body) return response;
-      if (masterPath && ((await channelMaster()) !== masterPath || stale())) return response;
+      if (masterPath) {
+        if (!channelCheck || Date.now() >= channelCheck.expiresAt)
+          channelCheck = startChannelCheck();
+        if ((await channelCheck.path) !== masterPath || stale()) return response;
+      }
       const replacement = replaceResponseBody(
         response,
         adResult.playlist,
@@ -198,6 +240,15 @@ if (initConfig) {
         liveMediaPaths.clear();
         separateAudioPaths.clear();
         reportedIds.clear();
+      } else if (
+        isFreshLiveMaster(message.settings.verifiedMaster) &&
+        message.settings.blockLiveAds === state.settings.blockLiveAds &&
+        message.settings.blockVodAds === state.settings.blockVodAds
+      ) {
+        // A page verification can arrive while the same player's master is in flight.
+        state.settings = message.settings;
+        void channelCheck?.verify?.();
+        return;
       }
       state.settings = message.settings;
       channelCheck = undefined;

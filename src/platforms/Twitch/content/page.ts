@@ -1,13 +1,14 @@
 import {
   extractGqlHeaders,
   headersWithoutDeviceId,
-  isCsaiOrVodAdUrl,
+  isCsaiOrVodAd,
   rewritePageTokenRequest,
   VOD_PATH,
   type GqlHeaders,
 } from '../../../api/Twitch/gql.ts';
 import { inspectGqlResponse } from '../../../api/Twitch/profile.ts';
 import { addBounded, setBounded } from '../../../shared/bounded.ts';
+import { createPageSettingsReader } from '../../../shared/pageSettings.ts';
 import { createPlayerNotification } from '../../../shared/playerNotification.ts';
 import { readPauseHint } from '../../../shared/pause.ts';
 import { isRecord } from '../../../shared/record.ts';
@@ -68,6 +69,7 @@ function installTwitchPage(): void {
   }
   const currentChannelBypassed = () => {
     if (paused) return true;
+    if (!whitelist.size && !subscribedChannels.size) return false;
     const channel = channelFromUrl(location.href);
     return Boolean(channel && isBypassed(channel));
   };
@@ -134,8 +136,9 @@ function installTwitchPage(): void {
   }
 
   const nativeFetch = window.fetch.bind(window);
+  const getPathname = () => location.pathname;
   const xhr = installCsaiXhrBlocker({
-    shouldBlock: (url) => isCsaiOrVodAdUrl(url, location.pathname) && !currentChannelBypassed(),
+    shouldBlock: (host) => isCsaiOrVodAd(host, getPathname) && !currentChannelBypassed(),
     onBlocked: () => reportAdBlocked('csai'),
   });
 
@@ -238,7 +241,7 @@ function installTwitchPage(): void {
     getChannel: () => channelFromUrl(location.href),
     isCurrentChannel: (channel) => channel === channelFromUrl(location.href),
     getGqlHeaders: () => capturedHeaders,
-    getPathname: () => location.pathname,
+    getPathname,
     onActivity: reportActivity,
     onAdBlocked: reportAdBlocked,
   });
@@ -282,8 +285,13 @@ function installTwitchPage(): void {
     // Firefox before 147 has no event for in-page navigation, but a new page starts with a query.
     if (!window.navigation && route !== channelFromUrl(location.href)) syncPolicy();
 
+    const signal =
+      init?.signal === undefined && input instanceof Request ? input.signal : init?.signal;
+    if (signal?.aborted) return nativeFetch(input, init);
     mergeCapturedHeaders(extractGqlHeaders(input, init));
     const text = await readBodyText(input, init);
+    // The caller can cancel and reuse init while the body is read. Check before enabling Hermes.
+    signal?.throwIfAborted();
     const rewritten = text && rewritePageTokenRequest(text, isBypassed);
     if (!rewritten) return observeGqlResponse(await nativeFetch(input, init), text);
 
@@ -309,8 +317,15 @@ function installTwitchPage(): void {
     return playlistFetch(input, init);
   };
 
+  const settings = createPageSettingsReader(
+    { twitchAdblockerGetSettings: true },
+    isChannelName,
+    'indicator',
+    'stream',
+  );
   window.addEventListener('message', (event) => {
-    if (event.source !== window || event.origin !== location.origin || !event.data) return;
+    if (event.source !== window || event.origin !== location.origin || !isRecord(event.data))
+      return;
 
     const domSub = event.data.twitchAdblockerDomSub;
     if (
@@ -322,19 +337,13 @@ function installTwitchPage(): void {
       return;
     }
 
-    const incoming = event.data.twitchAdblockerSettings;
-    if (
-      !isRecord(incoming) ||
-      typeof incoming.indicator !== 'boolean' ||
-      typeof incoming.paused !== 'boolean' ||
-      typeof incoming.stream !== 'boolean' ||
-      !Array.isArray(incoming.whitelist) ||
-      !incoming.whitelist.every(isChannelName)
-    )
-      return;
+    const incoming = settings.read(event.data.twitchAdblockerSettings);
+    if (!incoming) return;
 
     paused = incoming.paused || !incoming.stream;
-    whitelist = new Set(incoming.whitelist.map((channel) => channel.toLowerCase()));
+    if (incoming.whitelist) {
+      whitelist = new Set(incoming.whitelist.map((channel) => channel.toLowerCase()));
+    }
     syncPolicy();
     notification.setEnabled(incoming.indicator);
   });
@@ -359,7 +368,7 @@ function installTwitchPage(): void {
     clearHermes();
     workerHook.dispose();
   });
-  window.postMessage({ twitchAdblockerGetSettings: true }, location.origin);
+  settings.requestFull();
 }
 
 if (!pageScope[pageGuard]) {

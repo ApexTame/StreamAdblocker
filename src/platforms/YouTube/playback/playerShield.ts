@@ -13,6 +13,10 @@ const SKIP_BUTTON_SELECTOR = [
 const OVERLAY_CLOSE_SELECTOR = '.ytp-ad-overlay-close-button';
 const ANTI_ADBLOCK_HELP_SELECTOR = 'a[href*="support.google.com/youtube/answer/3037019"]';
 const CAPTCHA_SELECTOR = 'yt-player-captcha-view-model, [class*="captcha"]';
+const FLEXY_SELECTOR = 'ytd-watch-flexy';
+const ENFORCEMENT_SELECTOR = 'ytd-enforcement-message-view-model';
+const MAX_ADDED_ELEMENTS = 32;
+const LOCAL_SEARCH_BUDGET = 2_048;
 const PLAYER_VISIBLE_SELECTORS = [
   '#player-container-outer',
   '#cinematics-container',
@@ -43,7 +47,9 @@ interface ShieldState {
   video: HTMLVideoElement | null;
   flexy: Element | null;
   errorScreen: HTMLElement | null;
-  domChanged: boolean;
+  flexySearchDue: boolean;
+  remainingSearchElements: number;
+  enforcementMissing: boolean;
   enforcementSearchDue: boolean;
   lastEnforcementSearchAt: number;
   activeAd: 'class' | 'ssap' | undefined;
@@ -67,7 +73,9 @@ function createShieldState(): ShieldState {
     video: null,
     flexy: null,
     errorScreen: null,
-    domChanged: true,
+    flexySearchDue: true,
+    remainingSearchElements: LOCAL_SEARCH_BUDGET,
+    enforcementMissing: false,
     enforcementSearchDue: true,
     lastEnforcementSearchAt: Number.NEGATIVE_INFINITY,
     activeAd: undefined,
@@ -108,10 +116,11 @@ function trackPlayerElements(state: ShieldState, observer: MutationObserver): vo
     state.errorScreen = errorScreen;
     if (errorScreen) observer.observe(errorScreen, { attributeFilter: ['class', 'hidden'] });
   }
-  if (state.domChanged && !state.flexy?.isConnected) {
-    state.flexy = document.querySelector('ytd-watch-flexy');
+  if (state.flexy ? !state.flexy.isConnected : state.flexySearchDue) {
+    state.flexy = document.querySelector(FLEXY_SELECTOR);
     if (state.flexy) observer.observe(state.flexy, { attributeFilter: ['player-unavailable'] });
   }
+  state.flexySearchDue = false;
 }
 
 function readPlayerResponse(player: YouTubePlayerElement): unknown {
@@ -212,34 +221,63 @@ function checkSsapAd(
   }
 }
 
-function isUrgentMutation(records: readonly MutationRecord[], state: ShieldState): boolean {
+function invalidatePageTags(state: ShieldState): void {
+  state.flexySearchDue = true;
+  state.enforcementMissing = false;
+}
+
+function mayAddPageTag(node: Element, state: ShieldState): boolean {
+  if (node.localName === FLEXY_SELECTOR) return true;
+  if (!node.firstElementChild) return false;
+  const walker = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT);
+  for (let i = 0; i < MAX_ADDED_ELEMENTS; i++) {
+    const child = walker.nextNode() as Element | null;
+    if (!child) return false;
+    if (child.localName === FLEXY_SELECTOR || child.localName === ENFORCEMENT_SELECTOR) return true;
+  }
+
+  // Probe one index before reading length. Huge inserts and repeated moves share
+  // a single budget until the next coalesced check can search the document.
+  const descendants = node.getElementsByTagName('*');
+  if (descendants.item(state.remainingSearchElements)) return true;
+  state.remainingSearchElements -= descendants.length;
+  return Boolean(node.querySelector(FLEXY_SELECTOR) || node.querySelector(ENFORCEMENT_SELECTOR));
+}
+
+function inspectMutations(records: readonly MutationRecord[], state: ShieldState): boolean {
+  let urgent = false;
+  let previousAddition: Node | undefined;
   for (const record of records) {
     if (record.type === 'attributes') {
-      if (record.target !== state.player) return true;
-      if (hasAdClass(state.player) || state.activeAd === 'class') return true;
+      if (record.target !== state.player || hasAdClass(state.player) || state.activeAd === 'class')
+        urgent = true;
       continue;
     }
+    state.enforcementSearchDue = true;
     const { addedNodes } = record;
     for (let i = 0; i < addedNodes.length; i++) {
       const node = addedNodes[i] as Element;
+      if (node === previousAddition) continue;
+      previousAddition = node;
       const { localName } = node;
-      if (
-        localName === 'ytd-enforcement-message-view-model' ||
-        localName === 'tp-yt-paper-dialog'
-      ) {
+      if (localName === ENFORCEMENT_SELECTOR || localName === 'tp-yt-paper-dialog') {
+        invalidatePageTags(state);
         state.lastEnforcementSearchAt = Number.NEGATIVE_INFINITY;
         return true;
+      }
+      if ((!state.flexySearchDue || state.enforcementMissing) && mayAddPageTag(node, state)) {
+        invalidatePageTags(state);
       }
       if (
         localName === 'yt-playability-error-supported-renderers' ||
         localName === 'yt-player-captcha-view-model' ||
         (localName === 'div' && node.className.includes('ytp-error'))
       ) {
-        return true;
+        urgent = true;
       }
     }
   }
-  return false;
+  return urgent;
 }
 
 // Searching all of a long YouTube page is slow, so unrelated DOM changes share one search per
@@ -249,8 +287,10 @@ function dismissEnforcement(state: ShieldState): void {
   if (now - state.lastEnforcementSearchAt < ENFORCEMENT_SEARCH_INTERVAL_MS) return;
   state.lastEnforcementSearchAt = now;
   state.enforcementSearchDue = false;
-  const enforcement = document.querySelector('ytd-enforcement-message-view-model');
+  if (state.enforcementMissing) return;
+  const enforcement = document.querySelector(ENFORCEMENT_SELECTOR);
   if (!enforcement) {
+    state.enforcementMissing = true;
     state.handledEnforcement = false;
     return;
   }
@@ -484,7 +524,6 @@ function skipActiveAd(
 // Returns true when an ad or recovery is in progress and needs a follow-up check.
 function inspectPlayer(state: ShieldState, ctx: YouTubeHookContext): boolean {
   const config = ctx.getConfig();
-  state.domChanged = false;
   const { player, errorScreen } = state;
   const video = player?.querySelector<HTMLVideoElement>('video.html5-main-video, video') ?? null;
   if (video !== state.video) state.lastSsapCheckAt = Number.NEGATIVE_INFINITY;
@@ -605,6 +644,7 @@ export function startYouTubePlayerShield(ctx: YouTubeHookContext): {
   };
 
   const run = (): void => {
+    state.remainingSearchElements = LOCAL_SEARCH_BUDGET;
     trackPlayerElements(state, observer);
     if (inspectPlayer(state, ctx)) {
       schedule(state.activeAd === 'ssap' ? state.lastSsapCheckAt + SSAP_CHECK_INTERVAL_MS : 0);
@@ -627,15 +667,15 @@ export function startYouTubePlayerShield(ctx: YouTubeHookContext): {
   };
 
   const observer = new MutationObserver((records) => {
-    if (records.some((record) => record.type === 'childList')) {
-      state.domChanged = true;
-      state.enforcementSearchDue = true;
-    }
     const newPlayer = document.getElementById('movie_player') !== state.player;
     // A new player is followed even while idle, because filters can come back at any time.
-    if (newPlayer) runSoon();
-    else if (isIdle()) return;
-    else if (isUrgentMutation(records, state)) runSoon();
+    if (isIdle()) {
+      invalidatePageTags(state);
+      state.enforcementSearchDue = true;
+      if (newPlayer) runSoon();
+      return;
+    }
+    if (inspectMutations(records, state) || newPlayer) runSoon();
     else if (isPlayerSettled(state) && isPageChange(records, state)) scheduleEnforcementSearch();
     else schedule();
   });
@@ -651,7 +691,7 @@ export function startYouTubePlayerShield(ctx: YouTubeHookContext): {
     state.reportedAdKey = undefined;
     state.lastSsapCheckAt = Number.NEGATIVE_INFINITY;
     state.flexy = null;
-    state.domChanged = true;
+    invalidatePageTags(state);
     runSoon();
   };
 

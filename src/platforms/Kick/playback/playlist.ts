@@ -24,9 +24,20 @@ export function rewriteKickAds(
     !/#EXT-X-(?:STREAM-INF|I-FRAME-STREAM-INF|MEDIA):/u.test(body);
   if (!isMediaPlaylist) return unchanged;
 
+  // Recordings list thousands of segments, so parse their URLs only if one can have an ad host.
+  // Upper case, `%`, control characters, and non-ASCII are all that can hide a host's name.
+  const canNameAdHost = (text: string): boolean => {
+    const lowerCase = text.toLowerCase();
+    return (
+      ['cloudfront.net', ...adDomains].some((domain) => lowerCase.includes(domain)) ||
+      /[^\n\r -$&-~]/.test(text)
+    );
+  };
+  if (!canNameAdHost(source) && !canNameAdHost(body)) return unchanged;
+
   const lines = body.replace(/\r\n?/gu, '\n').split('\n');
-  const isAdHost = (url: URL): boolean =>
-    adDomains.some((domain) => url.hostname === domain || url.hostname.endsWith(`.${domain}`));
+  const isAdHost = (hostname: string): boolean =>
+    adDomains.some((domain) => hostname === domain || hostname.endsWith(`.${domain}`));
   const isMediaTailorAdSegment = (url: URL): boolean =>
     url.hostname.endsWith('.cloudfront.net') &&
     /^\/(?:v1\/segment\/[^/]+\/production-kick-vod|tm\/)/u.test(url.pathname);
@@ -34,12 +45,14 @@ export function rewriteKickAds(
   interface MediaEntry {
     startLine: number;
     endLine: number;
-    url: URL;
+    // Only known stream.kick.com .ts content can omit its parsed URL.
+    url: URL | undefined;
     duration: number;
     isAd: boolean;
   }
 
   const entries: MediaEntry[] = [];
+  let kickIsContent: boolean | undefined;
   let entryStart = -1;
   let entryDuration = Number.NaN;
 
@@ -55,13 +68,16 @@ export function rewriteKickAds(
         if (entryStart === -1 || !Number.isFinite(entryDuration) || entryDuration <= 0) {
           return unchanged;
         }
-        const url = new URL(trimmed, source);
+        const plainVideo =
+          /^https:\/\/stream\.kick\.com\/[\w./-]+\.ts(?:[?#]|$)/u.test(trimmed) &&
+          (kickIsContent ??= !isAdHost('stream.kick.com'));
+        const url = plainVideo ? undefined : new URL(trimmed, source);
         entries.push({
           startLine: entryStart,
           endLine: index,
           url,
           duration: entryDuration,
-          isAd: isAdHost(url),
+          isAd: !!url && isAdHost(url.hostname),
         });
         entryStart = -1;
         entryDuration = Number.NaN;
@@ -72,9 +88,9 @@ export function rewriteKickAds(
   }
 
   // Kick VODs delivered via AWS MediaTailor mix CloudFront SSAI ad segments with stream.kick.com content.
-  if (entries.some((entry) => entry.url.hostname === 'stream.kick.com')) {
+  if (entries.some((entry) => !entry.url || entry.url.hostname === 'stream.kick.com')) {
     for (const entry of entries) {
-      if (!entry.isAd && isMediaTailorAdSegment(entry.url)) {
+      if (entry.url && !entry.isAd && isMediaTailorAdSegment(entry.url)) {
         entry.isAd = true;
       }
     }
@@ -87,7 +103,7 @@ export function rewriteKickAds(
   let offset = 0;
   for (let index = 0; index < entries.length; index += 1) {
     const entry = entries[index]!;
-    if (entry.isAd && entry.duration <= MAX_AD_DURATION_SEC) {
+    if (entry.isAd && entry.url && entry.duration <= MAX_AD_DURATION_SEC) {
       blockedSegments.push({
         id: `${entry.url.hostname}${entry.url.pathname}`,
         duration: entry.duration,
@@ -108,7 +124,7 @@ export function rewriteKickAds(
     lines.includes('#EXT-X-ENDLIST') &&
     firstContentIndex > 0 &&
     entries.slice(firstContentIndex).every((entry) => !entry.isAd) &&
-    entries.every((entry) => /\.ts$/iu.test(entry.url.pathname));
+    entries.every((entry) => !entry.url || /\.ts$/iu.test(entry.url.pathname));
 
   if (canTrimLeadingPreroll) {
     const removedLines = new Set<number>();
