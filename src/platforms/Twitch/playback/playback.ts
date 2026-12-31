@@ -196,10 +196,11 @@ export function filterPlaylists(
       const beforeLookup = revision;
       const meta = await lookup(key).catch(() => undefined);
       if (meta && beforeLookup === revision) {
-        track = tracks.get(key) ?? remember(key, meta);
+        track = tracks.get(key) ?? meta;
       }
     }
     if (!track) return request(input, init);
+    remember(key, track);
     const { channel, target, masterUrl } = track;
     const { filters, controller, ledger } = getSession(channel);
     const generation = controller.signal;

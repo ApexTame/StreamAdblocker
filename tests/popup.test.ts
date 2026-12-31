@@ -63,15 +63,15 @@ test('every popup option flips only its own setting and stays valid', () => {
 test('unresolved, failed and navigating targets cannot change the scope of power', () => {
   const video = { platform: 'youtube', channel: 'video123' } as const;
   const url = 'https://www.youtube.com/watch?v=video123';
+  assert.equal(targetForTab(), null);
+  assert.equal(targetForTab({ url }), null);
+  assert.equal(targetForTab({ id: 1 }), null);
+  assert.equal(targetForTab({ id: 1, url, pendingUrl: 'https://kick.com/' }), undefined);
+  assert.equal(targetForTab({ id: 1, url, status: 'loading' }), undefined);
   assert.deepEqual(targetForTab({ id: 1, url }), { ...video, id: 1, url });
   for (const target of [
     undefined,
     null,
-    targetForTab(),
-    targetForTab({ url }),
-    targetForTab({ id: 1 }),
-    targetForTab({ id: 1, url, pendingUrl: 'https://kick.com/' }),
-    targetForTab({ id: 1, url, status: 'loading' }),
     targetForTab({ id: 1, url }),
     { ...video, status: null },
     { ...video, status },
@@ -88,6 +88,19 @@ test('unresolved, failed and navigating targets cannot change the scope of power
   assert.equal(summarizeTab(null, false).text, 'Could not check this tab');
   assert.equal(summarizeTab(undefined, false).text, 'Checking this tab…');
   assert.equal(targetForTab({ id: 2, url: 'https://example.com/' }), 'all');
+});
+
+test('Twitch directories and collections target the platform, not a channel', () => {
+  for (const path of ['drops/campaigns', 'drops/inventory', 'team/group', 'collections/123']) {
+    const target = targetForTab({ id: 1, url: 'https://www.twitch.tv/' + path });
+    assert.ok(target && target !== 'all');
+    assert.equal(target.channel, undefined);
+    assert.deepEqual(powerChange(settings, { ...target, status }, 'off'), {
+      type: 'blocking',
+      platform: 'twitch',
+      on: false,
+    });
+  }
 });
 
 test('a power or reload action cannot follow a new tab or a new route', () => {

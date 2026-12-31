@@ -105,6 +105,10 @@ function claimTimeRange(ranges: Array<[number, number]>, start: number, end: num
 }
 
 export interface AdCreditLedger {
+  lastAdPoll: number;
+  lastAdAt: number;
+  idlePoll: number;
+  blocking: boolean;
   seenSegments: Set<string>;
   seenPlannedIds: Set<string>;
   creditedRanges: Array<[number, number]>;
@@ -112,6 +116,10 @@ export interface AdCreditLedger {
 
 export function createAdCreditLedger(): AdCreditLedger {
   return {
+    lastAdPoll: -1,
+    lastAdAt: 0,
+    idlePoll: -1,
+    blocking: false,
     seenSegments: new Set(),
     seenPlannedIds: new Set(),
     creditedRanges: [],
@@ -130,6 +138,7 @@ interface PendingUpgrade {
 }
 
 interface ArchiveState {
+  recordingId: string | undefined;
   first: number;
   base: number;
   newest: number;
@@ -166,12 +175,11 @@ export function recovery({
   onBlankUri,
   onActivity,
 }: RecoveryOptions) {
-  const timeline: { offset?: number; discontinuity?: number } = {};
+  const timeline: Parameters<typeof alignLive>[1] = {};
   let activeBackup: Pick<BackupResult, 'variant' | 'candidateId'> | undefined;
   let archiveState: ArchiveState | undefined;
-  let lastAd = 0;
   let cleanCount = 0;
-  let active = false;
+  let lastCleanPoll = -1;
   let latest: Poll;
   let blankTimeouts = 0;
   let changed = false;
@@ -218,8 +226,12 @@ export function recovery({
     activeBackup = undefined;
     archiveState = undefined;
     breakAdType = statedAdType = undefined;
-    if (active) onActivity?.({ id: channel, state: 'idle' });
-    active = false;
+    if (latest.id <= ledger.lastAdPoll || latest.id <= ledger.idlePoll) return;
+    ledger.idlePoll = latest.id;
+    if (ledger.blocking) {
+      ledger.blocking = false;
+      onActivity?.({ id: channel, state: 'idle' });
+    }
   }
 
   // Remember only what Twitch states, and only until live video returns.
@@ -322,7 +334,8 @@ export function recovery({
 
     if (source) {
       changed = true;
-      active = true;
+      if (latest.id <= ledger.idlePoll) return text;
+      ledger.blocking = true;
       const savedSec = credit ? consumeAdDurations(credit, source) : 0;
       onActivity?.({
         id: channel,
@@ -377,11 +390,17 @@ export function recovery({
 
   function acceptArchive(
     native: string,
-    { url, body, variant }: { url: string; body: string; variant?: Variant },
+    {
+      url,
+      body,
+      variant,
+      recordingId,
+    }: { url: string; body: string; variant?: Variant; recordingId?: string },
     credit?: AdCreditContext,
   ): string | undefined {
     if (body.includes('#EXT-X-ENDLIST')) return;
     const nextSeq = Math.max(lastSeq ?? lastSequence(native) ?? 0, archiveState?.newest ?? 0) + 1;
+    if (recordingId !== archiveState?.recordingId) archiveState = undefined;
     const cached = archiveState?.cached;
     const windowed =
       cached?.url === url && cached.body === body
@@ -399,6 +418,7 @@ export function recovery({
       slowPlaylist = false;
     }
     archiveState = {
+      recordingId,
       playing: true,
       first: windowed.first,
       base: windowed.base,
@@ -507,12 +527,25 @@ export function recovery({
     const now = Date.now();
     remainingSec = detection.remainingSec;
 
+    // A break can start and end on different renditions. Only consecutive clean
+    // polls on one rendition after the channel's latest ad can end it.
+    const trailing =
+      detection.kind === 'ssai' &&
+      detection.trailingLiveOnly &&
+      ((!activeBackup && !archiveState?.playing) || detection.liveSegments >= 3);
+    if (trailing || (detection.kind !== 'ssai' && !detection.stitched && !detection.activeMarker)) {
+      if (lastCleanPoll < ledger.lastAdPoll) cleanCount = 0;
+      lastCleanPoll = current.id;
+    } else if (current.id > ledger.lastAdPoll) {
+      ledger.lastAdPoll = current.id;
+      ledger.lastAdAt = now;
+    }
+
     if (detection.kind !== 'ssai') {
       const native = alignLive(body, timeline, changed, lastSeq);
       const cleaned =
         detection.kind === 'marked_live' ? stripAdMarkers(native, detection.stitched) : native;
       if (detection.stitched || detection.activeMarker) {
-        lastAd = now;
         cleanCount = 0;
         updateAdType(detection, detection.stitched ? 'ssai' : 'csai');
         pool.prewarm();
@@ -526,15 +559,12 @@ export function recovery({
       }
       seenLive = true;
       statedAdType = undefined;
-      if (++cleanCount >= 3 && now - lastAd >= 6000) clearBreakState();
+      if (++cleanCount >= 3 && now - ledger.lastAdAt >= 6000) clearBreakState();
       return recordOutput(cleaned);
     }
 
     // TWITCH-LIVE-SEQUENCE identifies the first live segment after leading ads.
-    if (
-      detection.trailingLiveOnly &&
-      ((!activeBackup && !archiveState?.playing) || detection.liveSegments >= 3)
-    ) {
+    if (trailing) {
       seenLive = true;
       statedAdType = undefined;
       const trimmed = blankAdSegments(body, playlistUrl, onBlankUri, detection);
@@ -546,9 +576,14 @@ export function recovery({
     const isZeroBasedAd = /^#EXT-X-MEDIA-SEQUENCE:0(?:\r?$)/m.test(body);
     const canSeed = !breakAdType && !isZeroBasedAd && detection.firstRollType !== 'preroll';
     updateAdType(detection, seenLive ? 'midroll' : 'ssai');
+    // The native window seeds media numbering, but its ad boundaries only
+    // belong on the output timeline if we actually serve the blank fallback.
+    const nativeTimeline = { ...timeline };
     const native =
-      timeline.offset !== undefined || canSeed ? alignLive(body, timeline, changed) : body;
-    lastAd = now;
+      timeline.offset !== undefined || canSeed
+        ? alignLive(body, nativeTimeline, changed, lastSeq)
+        : body;
+    if (nativeTimeline.offset !== undefined) timeline.offset = nativeTimeline.offset;
     cleanCount = 0;
 
     const controller = new AbortController();
@@ -741,6 +776,7 @@ export function recovery({
     }
 
     if (current !== latest) return latest.result!;
+    Object.assign(timeline, nativeTimeline);
     blankTimeouts = deadline.aborted ? blankTimeouts + 1 : 0;
     return recordOutput(
       blankAdSegments(native, playlistUrl, onBlankUri, detection),

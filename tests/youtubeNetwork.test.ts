@@ -17,7 +17,12 @@ async function fixture(t: TestContext) {
   const profiles: unknown[] = [];
   const network = { body: RAW as BodyInit, redirected: false, finalUrl: '' };
   let deliver: (event: object) => void;
-  class RealmResponse extends Response {}
+  class RealmResponse extends Response {
+    override clone(): Response {
+      // Node returns a base Response, whereas browser clones stay in their original realm.
+      return Object.setPrototypeOf(super.clone(), RealmResponse.prototype);
+    }
+  }
   class RealmXhr extends MockXhr {}
   const realm = {
     Event,
@@ -184,7 +189,8 @@ test('YouTube ignores malformed settings while paused and deduplicates interleav
   t.mock.method(performance, 'now', () => 100);
   configure(PAUSED);
   message('unrelated');
-  message({ youtubeAdblockerSettings: ACTIVE }, 'https://example.org');
+  message({ youtubeAdblockerSettings: { ...ACTIVE, revision: 2 } }, 'https://example.org');
+  assert.equal(await (await realm.fetch(AD)).text(), RAW);
   for (const invalid of [
     null,
     [],
@@ -293,6 +299,26 @@ test('YouTube mixed player and feed responses respect creator and video policy a
   assert.deepEqual(activities, [{ id: 'youtube', source: 'banners', state: 'blocking' }]);
 });
 
+test('YouTube watch clones retain network metadata, feed filtering and profile reporting', async (t) => {
+  const { realm, network, profiles } = await fixture(t);
+  const videoDetails = { videoId: 'abcDEF12345', author: 'Fixture' };
+  const contents = [{ videoRenderer: {} }];
+  network.body = JSON.stringify([
+    { playerResponse: { videoDetails, adSlots: [{}] } },
+    { contents: [{ adSlotRenderer: {} }, ...contents] },
+  ]);
+  network.redirected = true;
+  const response = await realm.fetch(WATCH);
+  const clone = response.clone();
+  for (const copy of [clone.clone(), clone, response]) {
+    assert.equal(copy.url, WATCH);
+    assert.equal(copy.redirected, true);
+    assert.deepEqual(await copy.json(), [{ playerResponse: { videoDetails } }, { contents }]);
+    assert.deepEqual(profiles.splice(0), [{ id: videoDetails.videoId, displayName: 'Fixture' }]);
+    assert.throws(() => copy.clone(), TypeError);
+  }
+});
+
 test('YouTube rechecks pause at fetch completion, JSON decode, each watch object and XHR completion', async (t) => {
   const { realm, configure, network, activities, xhr } = await fixture(t);
   const pending = realm.fetch(PLAYER);
@@ -384,6 +410,8 @@ test('YouTube blocked XHR events stop on reopen or abort, including from a handl
   xhr.abort();
   assert.equal(xhr.readyState, 0);
   assert.equal(xhr.status, 0);
+  await Promise.resolve();
+  assert.deepEqual(events, []);
   xhr.open('GET', AD);
   xhr.send();
   xhr.open('GET', PLAYER);

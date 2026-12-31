@@ -177,7 +177,9 @@ function readStartSeconds(playerResponse: unknown): number {
   const start = asRecord(config?.playbackStartConfig)?.startSeconds;
   if (typeof start === 'number' && Number.isFinite(start) && start >= 0) return start;
   const param = new URLSearchParams(location.search).get('t');
-  const parsed = param ? Number.parseInt(param, 10) : 0;
+  const parts = param?.match(/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s?)?$/i);
+  if (!parts) return 0;
+  const parsed = Number(parts[1] ?? 0) * 3600 + Number(parts[2] ?? 0) * 60 + Number(parts[3] ?? 0);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
@@ -528,7 +530,7 @@ function inspectPlayer(state: ShieldState, ctx: YouTubeHookContext): boolean {
   const video = player?.querySelector<HTMLVideoElement>('video.html5-main-video, video') ?? null;
   if (video !== state.video) state.lastSsapCheckAt = Number.NEGATIVE_INFINITY;
   state.video = video;
-  const checkEnforcement = config.banners && state.enforcementSearchDue;
+  const checkEnforcement = (config.video || config.banners) && state.enforcementSearchDue;
   if (!config.video || !player) {
     restoreErrors(state);
     state.activeAd = undefined;
@@ -549,11 +551,16 @@ function inspectPlayer(state: ShieldState, ctx: YouTubeHookContext): boolean {
     ctx.setRecoveryMode(undefined);
     return false;
   }
-  if (checkEnforcement) dismissEnforcement(state);
-  if (!player || !config.video) return false;
   const videoId = readPlayerVideoId(response);
-  if (!videoId && ctx.hasAllowedCreators()) return hasAdClass(player);
-  if (ctx.allowsAds(response)) {
+  const allowed = ctx.allowsAds(response);
+  const pendingCreator = !videoId && ctx.hasAllowedCreators();
+  if (checkEnforcement) {
+    if (allowed || pendingCreator) state.enforcementSearchDue = false;
+    else dismissEnforcement(state);
+  }
+  if (!player || !config.video) return false;
+  if (pendingCreator) return hasAdClass(player);
+  if (allowed) {
     restoreErrors(state);
     state.activeAd = undefined;
     state.reportedAdKey = undefined;
@@ -639,7 +646,7 @@ export function startYouTubePlayerShield(ctx: YouTubeHookContext): {
   };
 
   const scheduleEnforcementSearch = (): void => {
-    if (!state.enforcementSearchDue || !ctx.getConfig().banners) return;
+    if (!state.enforcementSearchDue || isIdle()) return;
     schedule(state.lastEnforcementSearchAt + ENFORCEMENT_SEARCH_INTERVAL_MS);
   };
 

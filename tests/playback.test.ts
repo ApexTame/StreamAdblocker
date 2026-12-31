@@ -41,8 +41,8 @@ const bridge = {
 
 const vodToken = { data: { videoPlaybackAccessToken: { value: 'vodtok', signature: 'vodsig' } } };
 
-function recordings(available: boolean) {
-  const edges = available ? [{ node: { id: '999', status: 'RECORDING' } }] : [];
+function recordings(available: boolean, id = '999') {
+  const edges = available ? [{ node: { id, status: 'RECORDING' } }] : [];
   return { data: { user: { videos: { edges } } } };
 }
 
@@ -73,6 +73,8 @@ function fixture(firstMaster = playlist('backup1')) {
   const backupRequests: string[] = [];
   const nativeSegments: string[] = [];
   const state = {
+    master: playlist('native'),
+    recording: '999',
     native: windowAt(10) as string | Promise<string>,
     token: tokenResponse,
     backupBody: (name: string, signal?: AbortSignal | null): string | Promise<string> => {
@@ -105,7 +107,7 @@ function fixture(firstMaster = playlist('backup1')) {
         const body = JSON.parse(String(init?.body ?? '{}'));
         if (body.query?.includes('videos(')) {
           state.archiveRequests++;
-          return Response.json(recordings(state.archiveAvailable));
+          return Response.json(recordings(state.archiveAvailable, state.recording));
         }
         return state.token(body.variables);
       }
@@ -114,9 +116,9 @@ function fixture(firstMaster = playlist('backup1')) {
         const sig = url.searchParams.get('sig') ?? '';
         if (sig === 'sig-site-android') return new Response(firstMaster);
         if (sig === 'sig-embed-web') return new Response(playlist('backup2'));
-        return new Response(playlist('native'));
+        return new Response(state.master);
       }
-      if (url.href.startsWith(media)) return new Response(await state.native);
+      if (url.href.startsWith(cdn + 'native')) return new Response(await state.native);
       if (url.href.startsWith(cdn + 'archive')) return new Response(state.archiveBody);
       if (url.href.startsWith(cdn + 'backup')) {
         const name = url.pathname.split('/').at(-1)!.split('.')[0]!;
@@ -147,6 +149,80 @@ function fixture(firstMaster = playlist('backup1')) {
     poll: async () => (await fetch(media)).text(),
   };
 }
+
+for (const change of ['quality', 'master'] as const) {
+  test('a ' + change + ' switch during a break still ends it once', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
+    const { fetch, state, events, poll } = fixture();
+    const second = cdn + 'native720.m3u8';
+    state.master +=
+      '\n' + playlist('native720').replace('#EXTM3U\n', '').replace('1920x1080', '1280x720');
+    await fetch(master);
+    for (let i = 0; i < 3; i++) await fetch(second);
+    state.native = ad(11);
+    await poll();
+    if (change === 'master') await fetch(master);
+    else t.mock.timers.tick(6_000);
+    const next = change === 'master' ? media : second;
+    const idleAt = change === 'master' ? 16 : 15;
+    state.native = windowAt(12);
+    await fetch(next);
+    assert.equal(events.at(-1)?.state, 'blocking');
+    for (let n = 14; n <= 17; n++) {
+      t.mock.timers.tick(2_000);
+      state.native = windowAt(n);
+      await fetch(next);
+      assert.equal(events.at(-1)?.state, n < idleAt ? 'blocking' : 'idle');
+    }
+    assert.deepEqual(
+      events.map((e) => e.state),
+      ['blocking', 'idle'],
+    );
+    state.native = ad(18);
+    state.backupBody = () => windowAt(18);
+    await fetch(next);
+    assert.equal(events.at(-1)?.state, 'blocking');
+  });
+}
+
+test('a late response from a previous rendition cannot reopen an ended break', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
+  const { fetch, state, events, poll } = fixture();
+  state.master +=
+    '\n' + playlist('native720').replace('#EXTM3U\n', '').replace('1920x1080', '1280x720');
+  await fetch(master);
+  state.native = ad(11);
+  await poll();
+  const pending = gate();
+  state.native = pending.wait.then(() => ad(12));
+  const late = poll();
+  for (let n = 13; n <= 15; n++) {
+    t.mock.timers.tick(2_000);
+    state.native = windowAt(n);
+    await fetch(cdn + 'native720.m3u8');
+  }
+  assert.equal(events.at(-1)?.state, 'idle');
+  pending.open();
+  await late;
+  assert.deepEqual(
+    events.map((event) => event.state),
+    ['blocking', 'idle'],
+  );
+});
+
+test('a polled rendition stays in the catalog across preview masters', async () => {
+  const { fetch, state, poll } = fixture();
+  await fetch(master);
+  for (let n = 0; n < 32; n++) {
+    await poll();
+    state.master = Array.from({ length: 5 }, (_, i) => playlist('preview' + n + '-' + i)).join(
+      '\n',
+    );
+    await fetch(master.replace('demo.', 'preview.'));
+  }
+  state.native = ad(11);
+  assert.equal(await poll(), windowAt(11));
+});
 
 test('three ads, a clean gap, and a dirty backup all stay clean and return to idle', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
@@ -494,6 +570,28 @@ test('falls back to live recording archive when every live backup has ads', asyn
   state.native = ad(27);
   await poll();
   assert.equal(events.at(-1)?.source, 'blank');
+});
+
+test('a restarted recording replaces the ended archive and starts a fresh cursor', async () => {
+  const { fetch, state, events, poll } = fixture();
+  state.archiveAvailable = true;
+  state.native = ad(11);
+  state.backupBody = () => ad(11);
+  await fetch(master);
+  assert.match(await poll(), /2\.ts/);
+  assert.equal(events.at(-1)?.source, 'archive');
+  state.archiveBody += '\n#EXT-X-ENDLIST';
+  state.native = ad(14);
+  await poll();
+  assert.equal(events.at(-1)?.source, 'blank');
+  state.recording = '1000';
+  state.native = ad(15);
+  state.archiveBody = '#EXTM3U\n#EXTINF:10,\nnew.ts';
+  const next = await poll();
+  assert.equal(state.archiveRequests, 2);
+  assert.equal(events.at(-1)?.source, 'archive');
+  assert.match(next, /#EXT-X-MEDIA-SEQUENCE:15\n/);
+  assert.match(next, /new\.ts/);
 });
 
 test('an ended recording cannot serve as a live archive', async () => {
@@ -3296,10 +3394,13 @@ test('keeps 4s-segment HD backups active past 4.5s, aligns discontinuity-sequenc
   assert.deepEqual(backupRequests, ['backup1']);
 
   t.mock.timers.tick(2_000);
+  const retries = t.mock.method(state, 'token');
   state.backupBody = (name) => (name === 'backup1' ? ad(101) : makeLongWindow(102));
   backupRequests.length = 0;
   assert.equal(await poll(), makeLongWindow(102));
   assert.deepEqual(backupRequests, ['backup1', 'backup2']);
+
+  assert.equal(retries.mock.callCount(), 0);
 
   // IVS must not see the native discontinuity jump when it returns from the backup.
   t.mock.timers.tick(7_000);

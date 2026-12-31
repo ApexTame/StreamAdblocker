@@ -1145,9 +1145,16 @@ try {
     const controlXhr = await globalThis.readXhr('/xhr-control', '', xhr);
     const iframe = document.createElement('iframe');
     document.body.appendChild(iframe);
-    const iframePlayerText = await (
-      await iframe.contentWindow.fetch('https://www.youtube.com/youtubei/v1/player?key=demo')
-    ).text();
+    const iframePlayer = await iframe.contentWindow.fetch(
+      'https://www.youtube.com/youtubei/v1/player?key=demo',
+    );
+    const iframeClone = iframePlayer.clone().clone();
+    const iframePlayerText = await iframePlayer.text();
+    const iframeCloneInfo = {
+      local: iframeClone instanceof iframe.contentWindow.Response,
+      url: iframeClone.url,
+      data: await iframeClone.json(),
+    };
     const renamedText = await (
       await fetch('https://www.youtube.com/youtubei/v1/dynamic_test?key=demo')
     ).text();
@@ -1216,6 +1223,7 @@ try {
       adXhr,
       controlXhr,
       iframePlayerText,
+      iframeCloneInfo,
       renamedText,
       alteredBait,
       iframePageAdText,
@@ -1250,6 +1258,11 @@ try {
   assert.deepEqual(youtubeChecks.adXhr, blockedAd);
   assert.deepEqual(youtubeChecks.controlXhr, { status: 200, text: 'native-control' });
   assert.deepEqual(JSON.parse(youtubeChecks.iframePlayerText), expectedPlayer);
+  assert.deepEqual(youtubeChecks.iframeCloneInfo, {
+    local: true,
+    url: 'https://www.youtube.com/youtubei/v1/player?key=demo',
+    data: expectedPlayer,
+  });
   assert.equal('adPlacements' in JSON.parse(youtubeChecks.renamedText), false);
   assert.deepEqual(youtubeChecks.alteredBait, []);
   assert.equal(youtubeChecks.iframePageAdText, '');
@@ -2270,7 +2283,10 @@ try {
         },
       },
     });
-    player.getStatsForNerds = () => ({ debug_info: fixture.debug });
+    player.getStatsForNerds = () => {
+      trace.lastSample = fixture.debug;
+      return { debug_info: fixture.debug };
+    };
     player.getPlayerResponse = () => {
       trace.inspections++;
       return { videoDetails: { videoId: 'dQw4w9WgXcQ', lengthSeconds: '30' } };
@@ -2304,11 +2320,17 @@ try {
   await evaluate(recovery, () => {
     globalThis.fixture.duration = 30;
   });
-  assert.deepEqual((await traceAfter(1400)).seeks, adSeeks);
+  const contentLength = await traceAfter(1400);
+  assert.deepEqual(contentLength.seeks, adSeeks);
+  assert.equal(contentLength.lastSample, 'SSAP, AD');
   await evaluate(recovery, () => {
     globalThis.fixture.debug = 'SSAP, CONTENT';
+    globalThis.fixture.duration = 15;
   });
-  assert.deepEqual((await traceAfter(900)).seeks, adSeeks);
+  const afterAd = await traceAfter(900);
+  assert.equal(afterAd.lastSample, 'SSAP, CONTENT');
+  assert.equal(afterAd.clicks, contentLength.clicks);
+  assert.deepEqual(afterAd.seeks, adSeeks);
 
   // A paused video can still have a positive playback position behind a real captcha.
   await evaluate(recovery, () => {

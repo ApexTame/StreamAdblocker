@@ -450,6 +450,59 @@ test('clearing many allowed tabs preserves pending restores for active tabs', as
   assert.equal(await send(defaults), true);
 });
 
+test('every responsive tab recovers its own badge after re-enable, even if a peer closes', async (t) => {
+  const tabs = Array.from({ length: 101 }, (_, index) => ({
+    id: 500 + index,
+    url: 'https://www.twitch.tv/fixture',
+  }));
+  const counts = new Map<number, string>();
+  t.mock.method(chrome.tabs, 'query', async () => tabs);
+  t.mock.method(
+    chrome.action,
+    'setBadgeText',
+    async ({ tabId, text }: { tabId: number; text: string }) => {
+      counts.set(tabId, text);
+    },
+  );
+  t.mock.method(chrome.tabs, 'sendMessage', async (id: number) => {
+    if (id === 600) throw new Error('tab closed');
+    return { channel: 'fixture', blocked: (id % 9) + 1 };
+  });
+  const power = { type: 'blocking', platform: 'twitch', on: false };
+  assert.equal(await send(power), true);
+  assert.deepEqual([...counts.values()], Array(tabs.length).fill(''));
+  assert.equal(await send({ ...power, on: true }), true);
+  await settle();
+  for (const { id } of tabs) {
+    assert.equal(counts.get(id), id === 600 ? '' : String((id % 9) + 1), `tab ${id}`);
+  }
+});
+
+test('Twitch display-only mode keeps video badges clear across reports and status reads', async (t) => {
+  const defaults = await readSettings();
+  const current = { id: 27, url: 'https://www.twitch.tv/fixture' };
+  t.mock.method(chrome.tabs, 'get', async () => current);
+  t.mock.method(chrome.tabs, 'query', async () => [current]);
+  t.mock.method(chrome.tabs, 'sendMessage', async () => ({ channel: 'fixture', blocked: 5 }));
+  const report = () =>
+    receive({ type: 'badge', blocked: 5 }, { ...sender, tab: current }, () => {});
+  report();
+  await settle();
+  assert.equal(badges.at(-1), '5');
+  assert.equal(await send({ ...defaults, stream: false, display: true }), true);
+  await settle();
+  assert.equal(badges.at(-1), '');
+  report();
+  await settle();
+  assert.equal(badges.at(-1), '');
+  const status = (await send({ type: 'status', tabId: current.id })) as TabStatus;
+  assert.equal(status.state, 'off');
+  assert.equal(badges.at(-1), '');
+  assert.equal(await send(defaults), true);
+  await settle();
+  assert.equal(badges.at(-1), '5');
+});
+
 test('disabling invalidates late counters and keeps a newer report for the queued re-enable', async (t) => {
   const defaults = await readSettings();
   const current = { ...tab, id: 25 };
@@ -615,6 +668,7 @@ test('only the popup can set power for a known site or all sites', async (t) => 
   ]) {
     assert.equal(await send({ ...power, ...invalid }), false);
   }
+  await settle();
   assert.equal(reply.mock.callCount(), 0);
   assert.equal(writes.mock.callCount(), 0);
 });
@@ -774,24 +828,23 @@ test('a pause retries a failed storage repair before resuming small writes', asy
 });
 
 test('late counters cannot replace a newer badge in the privacy-domain tab cache', async () => {
-  let finish!: (value: object) => void;
+  const pending: ((value: object) => void)[] = [];
   const requests: unknown[] = [];
   readCounters = (message) => {
     requests.push(message);
-    return new Promise((resolve) => (finish = resolve));
+    return new Promise((resolve) => pending.push(resolve));
   };
   const stale = send({ type: 'status', tabId: tab.id });
   await settle();
   receive({ type: 'badge', blocked: 7, state: 'ready' }, sender, () => {});
-  finish({ channel: 'abcdef', blocked: 2, displayName: 'Fixture' });
+  pending.shift()!({ channel: 'abcdef', blocked: 2, displayName: 'Fixture' });
   await stale;
+  assert.equal(badges.at(-1), '7');
   const settings = await readSettings();
   const paused = { ...settings.pausedUntil, youtube: UNTIL_RESUMED };
   assert.equal(await send({ ...settings, pausedUntil: paused }), true);
   await settle();
   assert.equal(badges.at(-1), '');
-  finish({ channel: 'abcdef', blocked: 7 });
-  await settle();
   assert.equal(await send(settings), true);
   await settle();
   assert.equal(badges.at(-1), '7');
@@ -799,7 +852,11 @@ test('late counters cannot replace a newer badge in the privacy-domain tab cache
     { type: 'counters', badgeOnly: true },
     { type: 'counters', badgeOnly: true },
   ]);
-  finish({ channel: 'abcdef', blocked: 7 });
+  pending[1]!({ channel: 'abcdef', blocked: 8 });
+  await settle();
+  pending[0]!({ channel: 'abcdef', blocked: 3 });
+  await settle();
+  assert.equal(badges.at(-1), '8');
 });
 
 test('a failed banner stylesheet retries on re-enable and a successful one is reused', async (t) => {
@@ -944,9 +1001,11 @@ test('tab status keeps only a valid saved time', async () => {
   for (const [savedSec, expected] of [
     [28.4, 28.4],
     [-5, undefined],
+    ['28.4', undefined],
+    [1827.5678, 1827.568],
   ] as const) {
     readCounters = async () => ({ channel: 'abcdef', state: 'ready', blocked: 1, savedSec });
-    const current = (await send({ type: 'status', tabId: tab.id })) as { savedSec?: number };
+    const current = (await send({ type: 'status', tabId: tab.id, quick: true })) as TabStatus;
     assert.equal(current.savedSec, expected);
   }
 });

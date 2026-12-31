@@ -51,11 +51,10 @@ function resolveProtectionState(
   settings: Settings,
   channel: string | undefined,
   blocking: boolean,
-  includeDisplay: boolean,
   subscribed = false,
 ): ProtectionState {
   const handler = PLATFORM_REGISTRY[platform];
-  if (!handler.isActive(settings, includeDisplay)) return 'off';
+  if (!handler.isActive(settings, false)) return 'off';
   if (subscribed && platform === 'twitch') return 'subscribed';
   if (handler.isWhitelisted(settings, channel)) return 'whitelisted';
   if (parsePausedUntil(settings.pausedUntil[platform])) return 'paused';
@@ -359,17 +358,18 @@ async function syncBadgesForSettings(settings: Settings, handlers: readonly Plat
 
     const clears: Promise<void>[] = [];
     for (const [handler, tabs] of groups) {
-      const active = handler.isActive(settings);
-      for (const tab of tabs) {
-        if (tab.id === undefined) continue;
-        const channel = channelFromUrl(handler.id, tab.url ?? '');
+      const active = handler.isActive(settings, false);
+      for (const { id: tabId, url } of tabs) {
+        if (tabId === undefined) continue;
+        const channel = channelFromUrl(handler.id, url ?? '');
         if (!active || handler.isWhitelisted(settings, channel)) {
-          // Invalidate older reads without filling the generation cache and evicting pending restores.
-          tabBadgeGen.delete(tab.id);
-          clears.push(updateTabBadge(tab.id, 0));
+          tabBadgeGen.delete(tabId);
+          clears.push(updateTabBadge(tabId, 0));
         } else {
           // Frozen tabs may never answer, so saving settings must not wait for them.
-          void restoreTabBadge(tab.id, handler, settings, channel);
+          void withBadgeRead(tabId, (gen) =>
+            restoreTabBadge(tabId, handler, settings, channel, gen),
+          );
         }
       }
     }
@@ -441,10 +441,15 @@ const fetchYouTubeFallbackProfile = createProfileLookup((videoId, signal) =>
   fetchYouTubeOembedProfile(fetch, videoId, signal),
 );
 
-function bumpBadgeGen(tabId: number): number {
-  lastBadgeGen += 1;
-  setBounded(tabBadgeGen, tabId, lastBadgeGen, 64);
-  return lastBadgeGen;
+// Only pending reads need generations. A restore can span more tabs than the count cache holds.
+async function withBadgeRead<T>(tabId: number, read: (gen: number) => Promise<T>): Promise<T> {
+  const gen = ++lastBadgeGen;
+  tabBadgeGen.set(tabId, gen);
+  try {
+    return await read(gen);
+  } finally {
+    if (tabBadgeGen.get(tabId) === gen) tabBadgeGen.delete(tabId);
+  }
 }
 
 async function readTabCounters(
@@ -469,24 +474,31 @@ async function restoreTabBadge(
   handler: PlatformHandler,
   settings: Settings,
   channel: string | undefined,
+  gen: number,
 ): Promise<void> {
-  const gen = bumpBadgeGen(tabId);
-  const showLastCount = async (subscribed: boolean) => {
-    const last = lastTabCounts.get(tabId);
-    if (!last || last.channel !== channel) return updateTabBadge(tabId, 0);
-    const key = allowListKey(handler.id, channel, last.creatorId);
-    const state = resolveProtectionState(handler.id, settings, key, false, false, subscribed);
-    return updateTabBadge(tabId, last.blocked, state);
+  const showCount = (blocked: number, creatorId: unknown, subscribed = false) => {
+    const key = allowListKey(handler.id, channel, creatorId);
+    const state = resolveProtectionState(handler.id, settings, key, false, subscribed);
+    return updateTabBadge(tabId, blocked, state);
   };
 
   // A busy tab can take seconds to answer, so show its last known count until it does.
-  if (lastTabCounts.has(tabId)) await showLastCount(false);
+  const last = lastTabCounts.get(tabId);
+  if (last) {
+    if (last.channel === channel) await showCount(last.blocked, last.creatorId);
+    else await updateTabBadge(tabId, 0);
+  }
   const current = await readTabCounters(tabId, channel, gen, { badgeOnly: true });
-  if (tabBadgeGen.get(tabId) === gen) await showLastCount(current?.subscribed === true);
+  if (tabBadgeGen.get(tabId) === gen) {
+    await showCount(
+      sanitizeCount(current?.blocked),
+      current?.creatorId,
+      current?.subscribed === true,
+    );
+  }
 }
 
-async function tabStatus(tabId: number, quick: boolean): Promise<TabStatus> {
-  const gen = bumpBadgeGen(tabId);
+async function tabStatus(tabId: number, quick: boolean, gen: number): Promise<TabStatus> {
   const [settings, tab] = await Promise.all([getSettingsCached(), api.tabs.get(tabId)]);
   const url = tab.url ?? '';
   const platform = platformFromUrl(url) ?? 'twitch';
@@ -500,7 +512,6 @@ async function tabStatus(tabId: number, quick: boolean): Promise<TabStatus> {
     settings,
     allowListKey(platform, channel, current?.creatorId),
     current?.state === 'blocking',
-    false,
     current?.subscribed === true,
   );
   const blocked = sanitizeCount(current?.blocked);
@@ -604,28 +615,25 @@ api.runtime.onMessage.addListener((message, sender, reply) => {
     const platform = platformFromUrl(url);
     if (!platform) return;
     const channel = channelFromUrl(platform, url);
-    const gen = bumpBadgeGen(tabId);
     rememberTabCount(tabId, channel, message);
     if (!subscribed) addTotalBlocked(platform, delta, savedSec);
     if (blocked === 0) {
+      tabBadgeGen.delete(tabId);
       void updateTabBadge(tabId, 0);
       return;
     }
-    void getSettingsCached().then(
-      (settings) => {
-        if (tabBadgeGen.get(tabId) !== gen) return;
-        const effectiveState = resolveProtectionState(
-          platform,
-          settings,
-          allowListKey(platform, channel, message.creatorId),
-          blocking,
-          true,
-          subscribed,
-        );
-        return updateTabBadge(tabId, blocked, effectiveState);
-      },
-      () => {},
-    );
+    void withBadgeRead(tabId, async (gen) => {
+      const settings = await getSettingsCached().catch(() => undefined);
+      if (!settings || tabBadgeGen.get(tabId) !== gen) return;
+      const effectiveState = resolveProtectionState(
+        platform,
+        settings,
+        allowListKey(platform, channel, message.creatorId),
+        blocking,
+        subscribed,
+      );
+      return updateTabBadge(tabId, blocked, effectiveState);
+    });
     return;
   }
 
@@ -641,7 +649,10 @@ api.runtime.onMessage.addListener((message, sender, reply) => {
     typeof message.tabId === 'number' &&
     Number.isInteger(message.tabId)
   ) {
-    tabStatus(message.tabId, message.quick === true).then(reply, () => reply(null));
+    const id = message.tabId;
+    withBadgeRead(id, (gen) => tabStatus(id, message.quick === true, gen)).then(reply, () =>
+      reply(null),
+    );
     return true;
   }
 

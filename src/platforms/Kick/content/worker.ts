@@ -34,7 +34,9 @@ interface ChannelCheck {
 type KickWorkerScope = typeof globalThis & {
   __TA_KICK_INIT__?: KickWorkerInit;
   importScripts?: (...urls: string[]) => void;
-  postMessage: (message: KickWorkerReport) => void;
+  postMessage: (
+    message: KickWorkerReport | { name: typeof KICK_WORKER_PROTOCOL; entryFailed: true },
+  ) => void;
 };
 
 const scope = globalThis as KickWorkerScope;
@@ -283,6 +285,7 @@ if (initConfig) {
       }
     })
     .catch((error: unknown) => {
+      if (!state.ready) scope.postMessage({ name: KICK_WORKER_PROTOCOL, entryFailed: true });
       pendingMessages
         .splice(0)
         .forEach((message) => message.ports?.forEach((port) => port.close()));

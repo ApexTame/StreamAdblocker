@@ -366,18 +366,27 @@ test('Kick retries a temporarily unavailable thumbnail master rediscovered in th
   const root = 'https://stream.kick.com/recording/media/';
   const master = root + 'hls/master.m3u8';
   const vod = 'https://web.kick.com/recording.m3u8';
-  const calls: string[] = [];
-  const signal = new AbortController().signal;
-  const resolve = createVodAdSource(async (input, init) => {
-    assert.equal(init?.signal, signal);
-    calls.push(String(input));
-    if (input === vod) return new Response('#EXTM3U\n#EXTINF:12,\n' + root + 'hls/0.ts');
-    return calls.length === 1 ? new Response(null, { status: 503 }) : new Response(cleanMaster);
-  });
   const playback = { thumbnail: root + 'thumbnails/cover.jpg', vod };
-  const result = await resolve('demo', { video_id: 'vid' }, playback, 'vid', signal);
-  assert.equal(result?.address, master);
-  assert.deepEqual(calls, [master, vod, master]);
+  for (const failure of ['http', 'network', 'encoding', 'abort']) {
+    const calls: Array<[string, AbortSignal | null | undefined]> = [];
+    const controller = new AbortController();
+    const resolve = createVodAdSource(async (input, init) => {
+      calls.push([String(input), init?.signal]);
+      if (input === vod) return new Response('#EXTM3U\n#EXTINF:12,\n' + root + 'hls/0.ts');
+      if (calls.length > 1) return new Response(cleanMaster);
+      if (failure === 'http') return new Response(null, { status: 503 });
+      if (failure === 'encoding') return new Response(new Uint8Array([0xff]));
+      if (failure === 'abort') controller.abort();
+      throw new TypeError('Fetch failed');
+    });
+    const result = await resolve('demo', { video_id: 'vid' }, playback, 'vid', controller.signal);
+    assert.equal(result?.address, failure === 'abort' ? undefined : master);
+    assert.deepEqual(
+      calls.map(([url]) => url),
+      failure === 'abort' ? [master] : [master, vod, master],
+    );
+    for (const [, signal] of calls) assert.equal(signal, controller.signal);
+  }
 });
 
 test('Kick VOD follows trusted playlist redirects and caches only unsigned masters', async () => {
@@ -424,24 +433,16 @@ test('Kick VOD follows trusted playlist redirects and caches only unsigned maste
 test('VOD ad counts skip the rest of a long recording but keep its leading and later ads', async (t) => {
   const manifestUrl = 'https://web.kick.com/api/v1/stream/manifest.m3u8?init=tok';
   const ad = (name: string) => `../../../../segment/abc123/production-kick-vod/sess-1/0/${name}`;
-  const video = (name: string) => `https://stream.kick.com/0ad6/ivs/v1/999/media/hls/${name}.ts`;
+  const video = (name: string) => `https://stream.kick.com/0ad6/ivs/v1/999/media/hls/${name}.m4s`;
   const hours = Array.from({ length: 2_000 }, (_, index) => video(String(index)));
 
-  let parsedUrls = 0;
-  const NativeURL = globalThis.URL;
-  t.after(() => (globalThis.URL = NativeURL));
-  globalThis.URL = class extends NativeURL {
-    constructor(url: string | URL, base?: string | URL) {
-      super(url, base);
-      parsedUrls += 1;
-    }
-  };
+  const parse = t.mock.method(globalThis, 'URL');
 
   const inspect = async (segments: string[]) => {
     const body = ['#EXTM3U', ...segments.flatMap((segment) => ['#EXTINF:4.0,', segment])];
     const variantUrl =
       'https://d26yk4zpyhjeeq.cloudfront.net/v1/manifest/abc123/production-kick-vod/sess-1/0.m3u8';
-    parsedUrls = 0;
+    parse.mock.resetCalls();
     const ads = await inspectVodAdSegments(
       manifestUrl,
       async (input) =>
@@ -461,14 +462,14 @@ test('VOD ad counts skip the rest of a long recording but keep its leading and l
     ['b', true],
   ];
   assert.deepEqual(await inspect([...leading, ...hours]), prerolls);
-  assert.ok(parsedUrls < 20, `${parsedUrls} addresses parsed`);
-  assert.deepEqual(await inspect([...leading, ...hours, ad('c'), ...hours]), [
+  assert.ok(parse.mock.callCount() < 20);
+  assert.deepEqual(await inspect([...leading, ...hours, ad('c'), ...hours, ad('d')]), [
     ...prerolls,
     ['c', false],
   ]);
-  assert.ok(parsedUrls < 20, `${parsedUrls} addresses parsed`);
+  assert.ok(parse.mock.callCount() < 20);
   assert.deepEqual(await inspect(hours), []);
-  assert.ok(parsedUrls < 20, `${parsedUrls} addresses parsed`);
+  assert.ok(parse.mock.callCount() < 20);
 
   // An unknown host after the video is no ad, so an ad behind it still has to be found.
   const unknown = 'https://cdn.example/0.ts';

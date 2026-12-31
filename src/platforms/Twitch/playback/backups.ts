@@ -116,7 +116,7 @@ export interface BackupPool {
     target: Variant,
     signal?: AbortSignal | null,
     retainUntil?: AbortSignal,
-  ): Promise<{ url: string; body: string; variant?: Variant } | undefined>;
+  ): Promise<{ url: string; body: string; variant?: Variant; recordingId?: string } | undefined>;
 }
 
 export interface BackupPoolOptions {
@@ -227,7 +227,10 @@ export function createBackupPool({
 }: BackupPoolOptions): BackupPool {
   let masterUrl = initialMaster;
   let pinned: string | undefined;
-  let archiveCache: { variants: Variant[]; fetchedAt: number } | { missUntil: number } | undefined;
+  let archiveCache:
+    | { variants: Variant[]; fetchedAt: number; recordingId: string }
+    | { missUntil: number }
+    | undefined;
   let inflightArchive: MasterLoad | undefined;
   let archiveRetry: { id: string; until: number } | undefined;
 
@@ -499,7 +502,7 @@ export function createBackupPool({
       const parsed = parseMediaVariants(body, url);
       if (!parsed.length) return;
 
-      archiveCache = { variants: parsed, fetchedAt: Date.now() };
+      archiveCache = { variants: parsed, fetchedAt: Date.now(), recordingId: vodId };
       return parsed;
     });
     inflightArchive = load;
@@ -674,14 +677,19 @@ export function createBackupPool({
       if (!match) return;
 
       const body = await untilAborted(fetchText(match.url, signal), signal);
-      if (signal?.aborted) return;
-      if (!body?.startsWith('#EXTM3U')) {
-        if (archiveCache && 'variants' in archiveCache && archiveCache.variants === list)
-          archiveCache = undefined;
+      if (
+        signal?.aborted ||
+        !archiveCache ||
+        !('variants' in archiveCache) ||
+        archiveCache.variants !== list
+      )
+        return;
+      if (!body?.startsWith('#EXTM3U') || body.includes('#EXT-X-ENDLIST')) {
+        archiveCache = undefined;
         return;
       }
 
-      return { url: match.url, body, variant: match };
+      return { url: match.url, body, variant: match, recordingId: archiveCache.recordingId };
     },
   };
 }

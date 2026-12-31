@@ -132,11 +132,15 @@ for (const site of ['youtube', 'peacock'] as const) {
     const single = t.mock.method(document, 'querySelector');
     const image = { src: avatar };
     const tags = t.mock.fn((tag: string) => {
-      if (tag === 'link') return [];
+      if (tag === 'link') {
+        return location.pathname === '/@another'
+          ? [{ matches: () => true, closest: () => null, getAttribute: () => 'Previous' }]
+          : [];
+      }
       return {
         item: (i: number) =>
           tag === 'yt-decorated-avatar-view-model' && i === 0
-            ? { querySelectorAll: () => [image] }
+            ? { closest: () => null, querySelectorAll: () => [image] }
             : null,
       };
     });
@@ -145,7 +149,20 @@ for (const site of ['youtube', 'peacock'] as const) {
       if (!youtube) return [image];
       // Missing owners must not cause a full-document descendant search.
       assert.match(selector, /^#[\w-]+$/);
-      return { item: () => null };
+      return {
+        item(index: number) {
+          if (location.pathname !== '/@second' || selector !== '#owner' || index > 1) return null;
+          return {
+            closest: (query: string) => (index === 0 && query === '[hidden]' ? {} : null),
+            querySelectorAll: () => [
+              {
+                textContent: index === 0 ? 'Previous' : 'Second',
+                src: avatar + index,
+              },
+            ],
+          };
+        },
+      };
     });
     const badge = await read({ badgeOnly: true });
     assert.equal(tags.mock.callCount(), 0);
@@ -176,6 +193,11 @@ for (const site of ['youtube', 'peacock'] as const) {
     assert.equal(next.blocked, 0);
     assert.equal(next.creatorId, undefined);
     if (youtube) {
+      location.href = 'https://www.youtube.com/@second';
+      assert.partialDeepStrictEqual(await read(), { displayName: 'Second', avatar: avatar + '1' });
+      location.href = 'https://www.youtube.com/@another';
+      title.mock.mockImplementation(() => 'Another - YouTube');
+      assert.equal((await read()).displayName, 'Another');
       assert.deepEqual(messages.filter((message) => message.type === 'channelRequests').slice(-2), [
         { type: 'channelRequests', allowed: true },
         { type: 'channelRequests', allowed: false },

@@ -276,7 +276,9 @@ export function createVodAdSource(request: typeof fetch) {
       deriveMasterFromUrl(playback.thumbnail, '/media/thumbnails/') ??
       deriveMasterFromUrl(playback.dvr, '/media/hls/');
     if (directCandidate) {
-      const address = await validateAndCache(directCandidate, cacheKey, signal);
+      const address = await validateAndCache(directCandidate, cacheKey, signal).catch(
+        () => undefined,
+      );
       if (address) return { address };
     }
 

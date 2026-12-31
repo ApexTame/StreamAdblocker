@@ -81,6 +81,47 @@ test('sequence numbers stay continuous across a break, a gap and a second ad', a
   assert.equal(state.lookups, 1);
 });
 
+test('overlapping live segments keep their discontinuity when the ad boundary slides out', async () => {
+  const { poll, state } = setup();
+  function window(first: number, live: number, disc: number, segments: string[]) {
+    return [
+      '#EXTM3U',
+      '#EXT-X-MEDIA-SEQUENCE:' + first,
+      '#EXT-X-DISCONTINUITY-SEQUENCE:' + disc,
+      '#EXT-X-TWITCH-LIVE-SEQUENCE:' + live,
+      ...segments.flatMap((name) => [
+        ...(name.startsWith('*') ? ['#EXT-X-DISCONTINUITY'] : []),
+        '#EXTINF:2,' + (name.includes('ad') ? 'Amazon|ad' : 'live'),
+        cdn + name.replace('*', '') + '.ts',
+      ]),
+    ].join('\n');
+  }
+  const history = new Map<string, number>();
+  async function check(body: string) {
+    const result = await poll(body);
+    let index = Number(/DISCONTINUITY-SEQUENCE:(\d+)/.exec(result)?.[1] ?? 0);
+    for (const line of result.split('\n')) {
+      if (line === '#EXT-X-DISCONTINUITY') index++;
+      if (!line.startsWith(cdn)) continue;
+      assert.equal(index, history.get(line) ?? index, line);
+      history.set(line, index);
+    }
+  }
+  await check(window(100, 100, 0, ['100', '101', '102']));
+  state.read = async () => window(7, 103, 0, ['103', '104', '105']);
+  await check(window(103, 106, 0, ['*ad1', 'ad2', 'ad3']));
+  state.read = async () => window(9, 105, 0, ['105', '106', '107']);
+  await check(window(104, 106, 1, ['ad2', 'ad3', '*106']));
+  await check(window(105, 106, 1, ['ad3', '*106', '107', '108']));
+  await check(window(106, 106, 1, ['*106', '107', '108', '109']));
+  await check(window(107, 107, 2, ['107', '108', '109', '*110']));
+  await check(window(109, 109, 2, ['109', '*110', '111']));
+  await check(window(110, 110, 2, ['*110', '111', '112']));
+  await check(window(111, 111, 3, ['111', '112', '113']));
+  assert.equal(history.get(cdn + '107.ts'), 0);
+  assert.equal(history.get(cdn + '111.ts'), 1);
+});
+
 test('a stalled backup triggers a fresh lookup instead of replaying a frozen window', async (t) => {
   const time = t.mock.method(Date, 'now', () => 1000);
   const { state, poll } = setup();
@@ -638,13 +679,13 @@ test('navigation, pause and catch-up discover already playing videos without a p
   page.URL += '2';
   const next = { ...preview };
   videos.push(next);
-  t.mock.timers.tick(1_500);
+  t.mock.timers.tick(2_000);
   assert.equal(next.currentTime, 11.55);
 
   preview.paused = next.paused = true;
   const resumed = { ...next, paused: false, currentTime: 10.1 };
   videos.push(resumed);
-  t.mock.timers.tick(1_500);
+  t.mock.timers.tick(2_000);
   assert.equal(resumed.currentTime, 11.55);
 
   catchUp = true;

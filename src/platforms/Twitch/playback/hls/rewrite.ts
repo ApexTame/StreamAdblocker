@@ -30,7 +30,7 @@ function resolveUriAttributes(line: string, base: string): string {
 // Keep both sequence timelines continuous across native <-> backup transitions.
 export function alignLive(
   body: string,
-  timeline: { offset?: number; discontinuity?: number },
+  timeline: { offset?: number; discontinuity?: number; boundaries?: number[] },
   switching: boolean,
   previousEnd?: number,
 ): string {
@@ -54,21 +54,48 @@ export function alignLive(
   }
 
   let output = body;
+  let first = Number(media[1]);
 
   if (switching && timeline.offset !== nativeOffset) {
     const sequence = Number(live[1]) + timeline.offset;
     if (Number.isSafeInteger(sequence) && sequence >= 0) {
+      first = sequence;
       output = output.replace(media[0], `#EXT-X-MEDIA-SEQUENCE:${sequence}`);
     }
   }
 
-  if (
-    switching &&
-    timeline.discontinuity !== undefined &&
-    timeline.discontinuity !== currentDisc &&
-    !output.includes('#EXT-X-DISCONTINUITY\n') &&
-    !output.includes('#EXT-X-DISCONTINUITY\r\n')
-  ) {
+  // The native playlist may put an ad boundary on a segment already served
+  // by a backup. Keep the boundaries the player actually saw until they slide out.
+  const prior = timeline.boundaries ?? [];
+  if (switching) {
+    for (const at of prior) if (at < first) timeline.discontinuity++;
+  }
+  if (prior.length || /^#EXT-X-DISCONTINUITY\r?$/m.test(output)) {
+    const boundaries: number[] = [];
+    let sequence = first;
+    let marked = false;
+    const lines: string[] = [];
+    for (const line of output.split('\n')) {
+      const overlap = switching && previousEnd !== undefined && sequence <= previousEnd;
+      if (line.trimEnd() === '#EXT-X-DISCONTINUITY') {
+        if (overlap && !prior.includes(sequence)) continue;
+        marked = true;
+      } else if (line.startsWith('#EXTINF:')) {
+        if (overlap && !marked && prior.includes(sequence)) {
+          lines.push('#EXT-X-DISCONTINUITY');
+          marked = true;
+        }
+        if (marked) boundaries.push(sequence);
+        marked = false;
+        sequence++;
+      }
+      lines.push(line);
+    }
+    timeline.boundaries = boundaries;
+    output = lines.join('\n');
+  }
+
+  if (switching && timeline.discontinuity !== undefined && timeline.discontinuity !== currentDisc) {
     if (discMatch) {
       output =
         timeline.discontinuity === 0

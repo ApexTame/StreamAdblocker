@@ -1,8 +1,10 @@
 export const TWITCH_BASE_URL = 'https://www.twitch.tv/';
 
 const RESERVED_PATHS = new Set([
+  'collections',
   'directory',
   'downloads',
+  'drops',
   'friends',
   'inventory',
   'jobs',
@@ -16,6 +18,7 @@ const RESERVED_PATHS = new Set([
   'settings',
   'store',
   'subscriptions',
+  'team',
   'turbo',
   'videos',
   'wallet',

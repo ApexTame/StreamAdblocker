@@ -154,6 +154,7 @@ function* ownerElements<T extends Element>(selectors: OwnerSelector[]): Generato
     for (let i = 0; ; i++) {
       const root = roots.item(i);
       if (!root) break;
+      if (root.closest('[hidden]')) continue;
       yield* root.querySelectorAll<T>(descendant);
     }
   }
@@ -168,11 +169,15 @@ function readYouTubeDisplayName(id: string): string | undefined {
     if (text && text.length <= 100) return text;
   }
 
-  for (const link of document.getElementsByTagName('link')) {
-    if (!link.matches('span[itemprop="author"] link[itemprop="name"]')) continue;
-    const microdata = link.getAttribute('content')?.trim();
-    if (microdata && microdata.length <= 100) return microdata;
-    break;
+  // YouTube leaves the previous video's author metadata outside the hidden watch page.
+  if (location.pathname === '/watch' || location.pathname === '/watch/') {
+    for (const link of document.getElementsByTagName('link')) {
+      if (!link.matches('span[itemprop="author"] link[itemprop="name"]')) continue;
+      if (link.closest('[hidden]')) continue;
+      const microdata = link.getAttribute('content')?.trim();
+      if (microdata && microdata.length <= 100) return microdata;
+      break;
+    }
   }
 
   return cleanYouTubeTabTitle(document.title);

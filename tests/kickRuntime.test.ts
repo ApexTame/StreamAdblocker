@@ -282,8 +282,67 @@ async function startPage(t: TestContext, request: typeof fetch, send: (message: 
   });
   await import('../src/platforms/Kick/content/page.ts?' + encodeURIComponent(t.name));
   const player = new window.Worker(entry);
-  return page;
+  return Object.assign(page, { player });
 }
+
+test('failed IVS imports release the page worker without forwarding the failure signal', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  installGlobals(t, {
+    importScripts() {
+      throw new Error('IVS import failed');
+    },
+  });
+  const { reports } = await startWorker(t, async () => new Response());
+  await setImmediate();
+  assert.deepEqual(reports, [{ name: KICK_WORKER_PROTOCOL, entryFailed: true }]);
+  assert.throws(() => t.mock.timers.tick(1), /IVS import failed/u);
+  const send = t.mock.fn();
+  const page = await startPage(t, fetch, send);
+  const forward = t.mock.fn();
+  page.player.addEventListener('message', forward);
+  page.player.dispatchEvent(new MessageEvent('message', { data: reports[0]! }));
+  postFromPage(page, { kickAdblockerSettings: { live: true, vod: true } });
+  assert.equal(forward.mock.callCount(), 0);
+  assert.equal(send.mock.callCount(), 0);
+});
+
+test('changing only the Kick notification keeps the same filled banner suppressed and counted once', async (t) => {
+  const page = await startPage(t, fetch, () => {});
+  const frames: FrameRequestCallback[] = [];
+  installGlobals(t, {
+    Element: class {},
+    requestAnimationFrame: (callback: FrameRequestCallback) => frames.push(callback),
+  });
+  const props = { children: { props: { adUnitPath: '/banner', slotId: 'slot' } } };
+  const boundary = {
+    props,
+    render: () => 'banner',
+    forceUpdate() {
+      this.render();
+    },
+  };
+  const fiber = { type: class {}, memoizedProps: props, stateNode: boundary };
+  Object.assign(page.document, { getElementById: () => null, __reactContainer$test: fiber });
+  const filled = { getSlotElementId: () => 'slot', getResponseInformation: () => ({}) };
+  Object.assign(page, { googletag: { pubads: () => ({ getSlots: () => [filled] }) } });
+  const reports = t.mock.method(page, 'postMessage');
+  const save = (indicator: boolean) =>
+    postFromPage(page, { kickAdblockerSettings: { live: true, banners: true, indicator } });
+  save(false);
+  for (const frame of frames.splice(0)) frame(0);
+  for (const indicator of [true, false]) {
+    save(indicator);
+    assert.equal(boundary.render(), null);
+    for (const frame of frames.splice(0)) frame(0);
+    await Promise.resolve();
+    assert.deepEqual(
+      reports.mock.calls.map((call) => call.arguments),
+      [[{ kickAdblockerAdBlocked: { kind: 'banners', channel: 'demo' } }, location.origin]],
+    );
+  }
+  postFromPage(page, { kickAdblockerSettings: { paused: true } });
+  assert.equal(boundary.render(), 'banner');
+});
 
 test('an existing IVS worker reuses verification while fetching its own query and playlist', async (t) => {
   const address = master + '?session=one';
@@ -432,6 +491,11 @@ test('a paused IVS worker resumes and respects later allow-list changes with 101
   assert.equal(await read(vodMedia), preRoll);
   save();
   assert.doesNotMatch(await read(vodMedia), /doubleclick/u);
+  page.player.dispatchEvent(new Event('error'));
+  postFromPage(page, { kickAdblockerSettings: { paused: true } });
+  assert.equal(await read(vodMedia), preRoll);
+  save();
+  assert.doesNotMatch(await read(vodMedia), /doubleclick/u);
   whitelist[100] = 'demo';
   save();
   assert.equal(await read(vodMedia), preRoll);
@@ -517,11 +581,17 @@ test('Kick extracts profiles and skips route and policy reads outside playback',
     onProfile: (profile) => profiles.push(profile.channel),
   });
 
-  for (const url of [channelApi, channelApi + '/messages', 'https://example.org/playback/event']) {
+  for (const url of [
+    channelApi,
+    channelApi.replace('demo', '%E0'),
+    channelApi.replace('demo', 'n%65xt'),
+    channelApi + '/messages',
+    'https://example.org/playback/event',
+  ]) {
     assert.equal(await page.fetch(url), response);
   }
   await setImmediate();
-  assert.deepEqual(profiles, ['demo']);
+  assert.deepEqual(profiles, ['demo', 'next']);
   assert.equal(pathname.mock.callCount(), 0);
 });
 
@@ -616,6 +686,15 @@ test('Kick VOD interceptor and native ad player report known ad durations withou
   // Native ad player teardown reports remaining seconds from active manager and caps outliers.
   const nativeReports: Array<[string, string, string | undefined, number | undefined]> = [];
   let destroyed = 0;
+  const manager = (remaining: number) => ({
+    current: {
+      destroy: () => {
+        destroyed++;
+      },
+      getRemainingTime: () => remaining,
+      setVolume() {},
+    },
+  });
   const fiber = {
     type: (props: { enabled: boolean }) => props.enabled,
     memoizedProps: {
@@ -625,16 +704,8 @@ test('Kick VOD interceptor and native ad player report known ad durations withou
       controlLabels: {},
     },
     memoizedState: {
-      memoizedState: {
-        current: {
-          destroy: () => {
-            destroyed++;
-          },
-          getRemainingTime: () => 22.5,
-          setVolume() {},
-        },
-      },
-      next: null,
+      memoizedState: manager(22.5),
+      next: { memoizedState: manager(900), next: null },
     },
     stateNode: null,
     child: null,
@@ -672,8 +743,8 @@ test('Kick VOD interceptor and native ad player report known ad durations withou
   );
   for (const callback of rafQueue.splice(0)) callback(0);
   blocker.dispose();
-  assert.equal(destroyed, 1);
-  assert.deepEqual(nativeReports, [['live', 'demo', 'preroll', 22.5]]);
+  assert.equal(destroyed, 2);
+  assert.deepEqual(nativeReports, [['live', 'demo', 'preroll', 622.5]]);
 });
 
 test('Kick skips only the current chat message list and rescans its siblings after navigation', (t) => {

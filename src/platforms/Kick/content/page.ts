@@ -63,13 +63,12 @@ function readCachedPreferences(): KickPreferences {
   }
 }
 
-function preferencesEqual(left: KickPreferences, right: KickPreferences): boolean {
+function blockingPreferencesEqual(left: KickPreferences, right: KickPreferences): boolean {
   return (
     left.live === right.live &&
     left.vod === right.vod &&
     left.endStream === right.endStream &&
     left.banners === right.banners &&
-    left.indicator === right.indicator &&
     left.whitelist.length === right.whitelist.length &&
     left.whitelist.every((channel, index) => channel === right.whitelist[index])
   );
@@ -214,7 +213,6 @@ class KickPlayerWorker extends NativeWorker {
     this.lastConfiguration = JSON.stringify(initial);
     workers.add(this);
     this.addEventListener('message', this.handleMessage);
-    this.addEventListener('error', this.release, { once: true });
   }
 
   synchronize(): void {
@@ -234,10 +232,12 @@ class KickPlayerWorker extends NativeWorker {
   }
 
   private readonly handleMessage = (event: MessageEvent<unknown>): void => {
-    const message = event.data as { name?: string } | null;
+    const message = asRecord(event.data);
     if (!message || message.name !== KICK_WORKER_PROTOCOL) return;
     event.stopImmediatePropagation();
 
+    // A worker can keep playing after an uncaught error. Only a failed import ends startup.
+    if (message.entryFailed === true) return this.release();
     if (!this.active || !isValidWorkerReport(message)) return;
     if (!policy(message.channel)[message.kind]) return;
     // Live #EXT-X-GAP skips segments without replacing live video, and VOD mid-rolls may never be
@@ -256,7 +256,6 @@ class KickPlayerWorker extends NativeWorker {
     this.active = false;
     workers.delete(this);
     this.removeEventListener('message', this.handleMessage);
-    this.removeEventListener('error', this.release);
   };
 
   override terminate(): void {
@@ -368,7 +367,7 @@ window.addEventListener('message', (event) => {
   // Other tabs read the same cache, so it never holds a pause.
   savePageCache(CACHE_KEY, saved);
   const next = incoming.paused === true ? DISABLED_KICK_PREFERENCES : saved;
-  const changed = !preferencesEqual(next, preferences);
+  const changed = !blockingPreferencesEqual(next, preferences);
   preferences = next;
   notification.setEnabled(next.indicator && (next.live || next.vod));
 

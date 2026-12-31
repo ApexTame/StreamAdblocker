@@ -82,7 +82,12 @@ function raceWithAbort(
 function kickChannelEndpointSlug(url: URL): string | undefined {
   if (!/^(?:www\.)?kick\.com$/u.test(url.hostname)) return undefined;
   const match = /^\/api\/v[12]\/channels\/([^/]+)\/?$/u.exec(url.pathname);
-  return match?.[1] ? normalizeKickChannelSlug(decodeURIComponent(match[1])) : undefined;
+  if (!match?.[1]) return undefined;
+  try {
+    return normalizeKickChannelSlug(decodeURIComponent(match[1]));
+  } catch {
+    return undefined;
+  }
 }
 
 export function installKickPlaybackInterceptor(

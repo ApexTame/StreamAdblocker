@@ -161,6 +161,19 @@ test('Peacock rechecks policy and title after fetch and before the first XHR rea
   assert.deepEqual(events, []);
 });
 
+test('Peacock keeps the same playout across query and hash navigation', async (t) => {
+  const { page, ctx, location, events, xhr } = fixture(t);
+  installPeacockNetworkHook(ctx);
+  const pending = page.fetch(PLAYOUT);
+  location.search = '?from=home';
+  assert.deepEqual(JSON.parse(await (await pending).text()).adInstructions, CLEAN);
+  xhr.open('POST', PLAYOUT);
+  xhr.send();
+  location.hash = '#player';
+  assert.deepEqual(JSON.parse(xhr.responseText).adInstructions, CLEAN);
+  assert.deepEqual(events, [{ source: 'vod' }, { source: 'vod' }]);
+});
+
 test('Peacock rewritten fetch and clone retain metadata and drop stale representation headers', async (t) => {
   const { page, ctx, events } = fixture(t);
   const stale = [

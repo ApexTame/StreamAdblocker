@@ -207,6 +207,37 @@ test('a nested enforcement after an urgent mutation is found and a new dialog is
   assert.equal(enforcement.remove.mock.callCount(), 2);
 });
 
+for (const [video, banners, allowed, captcha, dismissed] of [
+  [true, false, false, false, true],
+  [false, true, false, false, true],
+  [true, true, false, false, true],
+  [false, false, false, false, false],
+  [true, false, true, false, false],
+  [true, false, false, true, false],
+] as const) {
+  test(`enforcement on a settled player (video=${video}, banners=${banners}, allowed=${allowed}, captcha=${captcha})`, (t) => {
+    const { ctx, state, document, insert, start, tick } = setup(t);
+    const dialog = {
+      localName: 'ytd-enforcement-message-view-model',
+      closest: () => null,
+      remove: t.mock.fn(),
+    };
+    state.config = { video, banners };
+    ctx.allowsAds = () => allowed;
+    ctx.hasAllowedCreators = () => allowed;
+    state.video.paused = true;
+    start();
+    state.error = state.captcha = captcha;
+    t.mock.method(document, 'querySelector', (selector: string) =>
+      selector === dialog.localName ? dialog : null,
+    );
+    insert({ localName: 'section', firstElementChild: dialog });
+    tick(1200);
+    assert.equal(dialog.remove.mock.callCount(), Number(dismissed));
+    assert.equal(state.video.play.mock.callCount(), Number(dismissed));
+  });
+}
+
 test('feed cards stay local across checks and repeated moves share one search budget', (t) => {
   const { document, insert, move, start, tick, flexy, state } = setup(t);
   let mounted = false;
@@ -395,6 +426,34 @@ function refusedResponse(captcha = false) {
     },
   };
 }
+
+test('recovery reads compound URL times and prefers the player start when supplied', (t) => {
+  const { state, start, attachApi, loads, tick, update } = setup(t);
+  const location = new URL('https://www.youtube.com/watch');
+  installGlobals(t, { location });
+  state.video.paused = true;
+  attachApi();
+  start();
+  for (const [time, expected, useConfig] of [
+    ['1h2m3s', 3723, false],
+    ['4m', 240, false],
+    ['90s', 90, false],
+    ['90', 90, false],
+    ['bad', 0, false],
+    ['1h2m3s', 12, true],
+  ] as const) {
+    location.search = '?t=' + time;
+    const response = refusedResponse();
+    state.response = {
+      ...response,
+      videoDetails: { videoId: time },
+      playerConfig: useConfig ? response.playerConfig : undefined,
+    };
+    update();
+    tick(1600);
+    assert.deepEqual(loads.splice(0), [[time, expected, 'noAds']]);
+  }
+});
 
 test('a late reload method still gets both recovery attempts and the requested start time', (t) => {
   const { state, start, attachApi, loads, events, tick } = setup(t, refusedResponse());

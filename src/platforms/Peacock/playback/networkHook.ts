@@ -92,7 +92,7 @@ function activeKind(ctx: PeacockHookContext): PeacockPlayoutKind | undefined {
 function intercept(ctx: PeacockHookContext, url: string): Rewrite | AdResponse | undefined {
   const config = ctx.getConfig();
   if (!config.vod && !config.live) return;
-  const href = globalThis.location?.href;
+  const pathname = globalThis.location?.pathname;
   const ad = classifyPeacockAdUrl(url);
   if (ad) {
     const source = activeKind(ctx);
@@ -105,7 +105,7 @@ function intercept(ctx: PeacockHookContext, url: string): Rewrite | AdResponse |
   const kind = classifyPeacockPlayoutUrl(url);
   if (kind && config[kind]) {
     return (raw, responseType) => {
-      if (globalThis.location?.href !== href || !ctx.getConfig()[kind]) return;
+      if (globalThis.location?.pathname !== pathname || !ctx.getConfig()[kind]) return;
       const result = rewritePeacockPlayout(decodePayload(raw, responseType));
       if (!result) return;
       ctx.onBlocked({ source: kind });

@@ -31,10 +31,21 @@ function replaceResponseBody(realm: Window, response: Response, body: BodyInit):
     status: response.status,
     statusText: response.statusText,
   });
-  for (const key of ['url', 'type', 'redirected'] as const) {
-    Object.defineProperty(rebuilt, key, { value: response[key] });
+  // Native clone copies the internal response, not the metadata restored on the wrapper.
+  const { url, type, redirected } = response;
+  function preserveMetadata(copy: Response): Response {
+    const clone = proxyApply(copy.clone, (target, thisArg, args) => {
+      const result = Reflect.apply(target, thisArg, args);
+      return thisArg === copy ? preserveMetadata(result) : result;
+    });
+    return Object.defineProperties(copy, {
+      url: { value: url },
+      type: { value: type },
+      redirected: { value: redirected },
+      clone: { value: clone },
+    });
   }
-  return rebuilt;
+  return preserveMetadata(rebuilt);
 }
 
 function streamRewrittenBody(
