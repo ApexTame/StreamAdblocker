@@ -898,6 +898,37 @@ try {
     laterReading = await readSeconds();
   }
   assert.ok(laterReading < firstReading, `countdown stayed at ${laterReading}`);
+  // The details fold away and leave the ring and the time, until another quality opens them again.
+  const status = badge.getByRole('status');
+  const widthOf = async (locator) => (await locator.boundingBox())?.width ?? 0;
+  assert.equal(await badge.locator('.ta-badge-ring').isVisible(), true);
+  assert.equal(await badge.locator('.ta-badge-mark').isVisible(), false);
+  const openWidth = await widthOf(status);
+  await badge.locator('[data-settled]').waitFor();
+  await expectEventually(() => widthOf(badge.locator('.ta-badge-details')), 0);
+  assert.ok((await widthOf(status)) < openWidth / 2);
+  assert.equal(await badge.locator('time').isVisible(), true);
+  // Pointing at it opens the details, while clicks still reach the player underneath.
+  const spot = await status.boundingBox();
+  const [x, y] = [spot.x + spot.width / 2, spot.y + spot.height / 2];
+  await page.mouse.move(x, y);
+  await expectEventually(async () => Math.round(await widthOf(status)), Math.round(openWidth));
+  assert.equal(
+    await evaluate(
+      page,
+      ([left, top]) => document.elementFromPoint(left, top)?.matches('[data-ta-ad-overlay]'),
+      [x, y],
+    ),
+    false,
+  );
+  await page.mouse.move(x, y + 100);
+  await badge.locator('[data-settled]').waitFor();
+  await evaluate(page, () => {
+    for (const video of document.querySelectorAll('video')) {
+      Object.defineProperty(video, 'videoHeight', { configurable: true, value: 480 });
+    }
+  });
+  await badge.locator('.ta-badge:not([data-settled])').getByText('480p', { exact: true }).waitFor();
   await waitForBadge(twitchTabId, '1');
 
   // Disabling Twitch Video + Display removes Twitch scripts & DNR rules cleanly while keeping Kick and Peacock active.

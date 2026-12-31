@@ -1,5 +1,6 @@
 @use './theme';
 
+// As wide as the player, so the badge can tell how much room it has.
 :host {
   all: initial;
   position: absolute;
@@ -8,8 +9,10 @@
   z-index: 2147483647;
   top: 10px;
   right: 10px;
-  width: max-content;
-  max-width: calc(100% - 20px);
+  left: 10px;
+  display: flex;
+  justify-content: flex-end;
+  container-type: inline-size;
 }
 
 @keyframes ta-arrive {
@@ -24,53 +27,151 @@
   display: inline-flex;
   box-sizing: border-box;
   max-width: 100%;
+  height: 28px;
   align-items: center;
-  gap: 6px;
-  padding: 4px 8px;
-  border: 1px solid rgba(255, 255, 255, 0.11);
-  border-radius: 6px;
-  background: rgba(8, 8, 10, 0.84);
-  backdrop-filter: blur(8px);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
-  font: 600 11px/1.2 #{theme.$font-sans};
-  letter-spacing: -0.01em;
-  color: #f4f4f5;
+  gap: 7px;
+  padding: 0 10px 0 7px;
+  border-radius: 14px;
+  background: rgba(11, 14, 21, 0.88);
+  backdrop-filter: blur(10px);
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.1),
+    0 2px 10px rgba(0, 0, 0, 0.35);
+  font: 600 12px/1.25 #{theme.$font-sans};
+  color: #f3f5fa;
   white-space: nowrap;
   -webkit-font-smoothing: antialiased;
 
-  .ta-badge-ads {
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .ta-badge-fallback {
-    color: #ffd38a;
-  }
-
-  .ta-badge-fallback:empty,
-  .ta-badge-quality:empty {
-    display: none;
-  }
-
-  .ta-badge-quality {
-    font-weight: 500;
-    font-variant-numeric: tabular-nums;
-    color: #c9c9d0;
-  }
-
-  time {
-    font-family: theme.$font-mono;
-    font-weight: 500;
-    font-variant-numeric: tabular-nums;
-    color: #9a9aa3;
-  }
-
   @media (prefers-reduced-transparency: reduce) {
-    background: #050506;
+    background: #0b0e15;
     backdrop-filter: none;
   }
 
   @media (prefers-reduced-motion: no-preference) {
     animation: ta-arrive 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
   }
+
+  svg {
+    display: block;
+    width: 16px;
+    height: 16px;
+  }
+
+  time {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.ta-badge-mark,
+.ta-badge-ring {
+  flex: none;
+}
+
+.ta-badge[data-timed] .ta-badge-mark,
+.ta-badge:not([data-timed]) .ta-badge-ring {
+  display: none;
+}
+
+// Moves once a second with the time, because a smooth ring would repaint over the video all break.
+.ta-badge-ring circle {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.2);
+  stroke-width: 2.5;
+
+  & + circle {
+    stroke: #6f9bff;
+    stroke-dasharray: 1;
+    // Firefox ignores a calc() without a unit here.
+    stroke-dashoffset: calc(1px - 1px * var(--left, 1));
+    transform: rotate(-90deg);
+    transform-origin: center;
+  }
+}
+
+.ta-badge-details {
+  display: grid;
+  grid-template-columns: 1fr;
+  min-width: 0;
+
+  @media (prefers-reduced-motion: no-preference) {
+    transition:
+      grid-template-columns 320ms cubic-bezier(0.2, 0.8, 0.2, 1),
+      margin 320ms cubic-bezier(0.2, 0.8, 0.2, 1),
+      opacity 200ms;
+  }
+
+  > span {
+    display: flex;
+    min-width: 0;
+    align-items: center;
+    gap: 9px;
+    overflow: hidden;
+  }
+
+  // Stays readable for screen readers. The margin takes back the gap next to it.
+  .ta-badge[data-settled] & {
+    grid-template-columns: 0fr;
+    margin-right: -7px;
+    opacity: 0;
+  }
+}
+
+.ta-badge-ads {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+
+  // What is playing matters more than the type of ad when both don't fit.
+  @container (max-width: 300px) {
+    &:has(+ .ta-badge-fallback:not(:empty)) {
+      display: none;
+    }
+  }
+}
+
+.ta-badge-fallback {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  font-weight: 500;
+  color: #dbe1ec;
+
+  &::before {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #5fd38d;
+    content: '';
+  }
+
+  // Runs behind the chat.
+  [data-source='archive'] & {
+    color: #ffd38a;
+
+    &::before {
+      background: #ffb84a;
+    }
+  }
+
+  // Shows no picture at all.
+  [data-source='blank'] & {
+    color: #ffabb3;
+
+    &::before {
+      background: #ff6a78;
+    }
+  }
+}
+
+.ta-badge-quality {
+  flex: none;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: #b3bccd;
+}
+
+.ta-badge-fallback:empty,
+.ta-badge-quality:empty {
+  display: none;
 }

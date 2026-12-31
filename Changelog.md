@@ -2,6 +2,7 @@
 
 - Improved: You can use the popup before the channel name and picture finish loading.
 - Improved: Pausing, resuming, and changing settings are faster with long lists of allowed channels.
+- Improved: The notification on Twitch and Kick players shrinks to the time after a few seconds, and opens again when you point at it or when the source or quality changes.
 - Improved: Long Kick recordings start playing sooner.
 - Improved: Less background work while scrolling YouTube, watching busy Kick chats, playing Peacock videos, or keeping several tabs open.
 - Fixed: Twitch recovers more reliably after a connection drops during an ad break and returns to live HD sooner.

@@ -23,6 +23,9 @@ const PLAYER_CONTAINER_SELECTOR = [
   '[data-testid*="player"]',
 ].join(', ');
 
+// How long the details stay open before only the time is left.
+const DETAILS_MS = 4_000;
+
 let styles: CSSStyleSheet | undefined;
 
 function setText(element: Element | null, text: string): void {
@@ -40,14 +43,39 @@ function mountOverlay(player: HTMLElement) {
   shadow.adoptedStyleSheets = [styles];
   // Only the local, build-time React template is inserted here.
   shadow.innerHTML = PLAYER_HTML;
+  const badge = shadow.querySelector<HTMLElement>('.ta-badge');
   const ads = shadow.querySelector('.ta-badge-ads');
   const fallback = shadow.querySelector('.ta-badge-fallback');
   const quality = shadow.querySelector('.ta-badge-quality');
   const time = shadow.querySelector('time');
+  let playing: string | undefined;
+  let settlesAt = 0;
+  let hovered = false;
+  const settle = () =>
+    badge?.toggleAttribute('data-settled', !hovered && performance.now() >= settlesAt);
+  const setHovered = (value: boolean) => {
+    if (hovered === value) return;
+    hovered = value;
+    settle();
+  };
+  // The badge lets every click through to the player, so it never gets a hover of its own.
+  const onPointerMove = ({ clientX, clientY }: PointerEvent) => {
+    const rect = badge?.getBoundingClientRect();
+    setHovered(
+      rect !== undefined &&
+        clientX >= rect.left &&
+        clientX <= rect.right &&
+        clientY >= rect.top &&
+        clientY <= rect.bottom,
+    );
+  };
+  const onPointerLeave = () => setHovered(false);
   const repositioned = getComputedStyle(player).position === 'static';
   const previousPosition = player.style.position;
   if (repositioned) player.style.position = 'relative';
   player.append(host);
+  player.addEventListener('pointermove', onPointerMove, { capture: true, passive: true });
+  player.addEventListener('pointerleave', onPointerLeave);
 
   return {
     attached: (target?: HTMLElement) => target === player && host.parentElement === player,
@@ -56,12 +84,29 @@ function mountOverlay(player: HTMLElement) {
       const end = live.endsAt;
       const now = performance.now();
       const seconds = end === undefined ? (now - start) / 1000 : Math.ceil((end - now) / 1000);
+      const source = fallbackLabel(live.source);
+      const resolution = resolveLiveBlocking(live, player).resolution ?? '';
+      // A switch to another source or quality opens the details again.
+      if (playing !== source + resolution) {
+        playing = source + resolution;
+        settlesAt = now + DETAILS_MS;
+      }
       setText(ads, describeBlockedAds(live));
-      setText(fallback, fallbackLabel(live.source));
-      setText(quality, resolveLiveBlocking(live, player).resolution ?? '');
+      setText(fallback, source);
+      setText(quality, resolution);
       setText(time, formatTime(seconds));
+      settle();
+      if (!badge) return;
+      badge.dataset.source = live.source ?? '';
+      badge.toggleAttribute('data-timed', end !== undefined);
+      if (end !== undefined) {
+        const left = Math.min(1, Math.max(0, (end - now) / Math.max(1, end - start)));
+        badge.style.setProperty('--left', String(left));
+      }
     },
     remove() {
+      player.removeEventListener('pointermove', onPointerMove, { capture: true });
+      player.removeEventListener('pointerleave', onPointerLeave);
       host.remove();
       if (repositioned) player.style.position = previousPosition;
     },

@@ -48,7 +48,7 @@ async function bundleScripts(mark: string): Promise<Record<string, string>> {
     bundleIife('src/platforms/Kick/content/worker.ts'),
   ]);
   const player = {
-    PLAYER_HTML: JSON.stringify(renderToStaticMarkup(createElement(PlayerNotification))),
+    PLAYER_HTML: JSON.stringify(renderToStaticMarkup(createElement(PlayerNotification, { mark }))),
     PLAYER_CSS: JSON.stringify(compileScss('player-notification.scss')),
   };
   const card = {
