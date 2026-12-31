@@ -24,7 +24,7 @@ for (const site of ['twitch', 'youtube'] as const) {
     if (twitch) await import('../src/platforms/Twitch/content/bridge.ts');
     else await import('../src/platforms/YouTube/content/bridge.ts');
     await setImmediate();
-    const controls = twitch ? { stream: true, indicator: false } : { video: true, banners: true };
+    const controls = twitch ? { indicator: false } : { video: true, banners: true };
     function expectSettings(revision: number, paused: boolean, update: object) {
       assert.equal(send.mock.callCount(), revision);
       assert.deepEqual(send.mock.calls.at(-1)?.arguments[0], {
@@ -73,8 +73,8 @@ test('controls require the last received list and an unbroken sequence of update
   mockBridge(t, 'https://www.twitch.tv/demo');
   const send = t.mock.method(window, 'postMessage');
   const request = { twitchAdblockerGetSettings: true };
-  const { read } = createPageSettingsReader(request, isChannelName, 'stream', 'indicator');
-  const flags = { stream: true, indicator: false, paused: false };
+  const { read } = createPageSettingsReader(request, isChannelName, 'indicator');
+  const flags = { indicator: false, paused: false };
   const full = { ...flags, revision: 3, whitelist: ['demo'] };
   const pause = { ...flags, revision: 4, paused: true, reuseWhitelist: 3 };
   assert.equal(read(undefined), undefined);
@@ -108,7 +108,7 @@ test('controls require the last received list and an unbroken sequence of update
     { revision: 10, whitelist: ['bad entry'] },
     { revision: 10, whitelist: new Array(1) },
     { revision: 10, whitelist: [], reuseWhitelist: 9 },
-    { revision: 10, reuseWhitelist: 9, stream: 'false' },
+    { revision: 10, reuseWhitelist: 9, indicator: 'false' },
     { revision: 10, reuseWhitelist: '9' },
     { revision: Infinity, whitelist: [] },
   ]) {

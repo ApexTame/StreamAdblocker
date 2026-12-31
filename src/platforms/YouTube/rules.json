@@ -11,8 +11,7 @@
         "googleadservices.com",
         "adservice.google.com",
         "imasdk.googleapis.com"
-      ],
-      "excludedResourceTypes": ["main_frame"]
+      ]
     }
   },
   {
@@ -20,8 +19,7 @@
     "action": { "type": "block" },
     "condition": {
       "initiatorDomains": ["youtube.com", "youtube-nocookie.com"],
-      "urlFilter": "||youtube.com/pagead/",
-      "excludedResourceTypes": ["main_frame"]
+      "urlFilter": "||youtube.com/pagead/"
     }
   },
   {
@@ -29,8 +27,7 @@
     "action": { "type": "block" },
     "condition": {
       "initiatorDomains": ["youtube.com", "youtube-nocookie.com"],
-      "urlFilter": "||youtube.com/api/stats/ads",
-      "excludedResourceTypes": ["main_frame"]
+      "urlFilter": "||youtube.com/api/stats/ads"
     }
   },
   {
@@ -38,8 +35,7 @@
     "action": { "type": "block" },
     "condition": {
       "initiatorDomains": ["youtube.com", "youtube-nocookie.com"],
-      "urlFilter": "||youtube.com/ptracking",
-      "excludedResourceTypes": ["main_frame"]
+      "urlFilter": "||youtube.com/ptracking"
     }
   }
 ]

@@ -8,7 +8,7 @@ import {
   watchNavigation,
 } from '../../../shared/bridge.ts';
 import { asRecord } from '../../../shared/record.ts';
-import { isActivity, sanitizeSavedSec } from '../../../shared/types.ts';
+import { isActivity } from '../../../shared/types.ts';
 import { kickChannelFromUrl, normalizeKickChannelSlug, resolveKickAvatarUrl } from '../channel.ts';
 
 const tracker = createTabTracker(
@@ -84,10 +84,7 @@ window.addEventListener('message', (event) => {
   const adEvent = asRecord(event.data.kickAdblockerAdBlocked);
   if (adEvent && (adEvent.kind === 'endStream' || adEvent.kind === 'banners')) {
     if (adEvent.channel !== (tracker.sync() ?? '')) return;
-    tracker.count(
-      adEvent.kind,
-      adEvent.kind === 'endStream' ? sanitizeSavedSec(adEvent.savedSec) : 0,
-    );
+    tracker.count(adEvent.kind, adEvent.kind === 'endStream' ? adEvent.savedSec : 0);
     return;
   }
 
@@ -180,7 +177,6 @@ serveStatus(
     if (badgeOnly) return tracker.current();
     return {
       ...tracker.current(),
-      adPlaying: false,
       ...readKickChannelProfile(channel),
     };
   },

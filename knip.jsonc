@@ -1,20 +1,9 @@
 {
   "$schema": "https://unpkg.com/knip@6/schema.json",
   "entry": [
-    "manifest.ts",
     "src/background/background.ts",
-    "src/platforms/Twitch/content/bridge.ts",
-    "src/platforms/Twitch/content/page.ts",
-    "src/platforms/Twitch/content/worker.ts",
-    "src/platforms/Kick/content/bridge.ts",
-    "src/platforms/Kick/content/page.ts",
-    "src/platforms/Kick/content/worker.ts",
-    "src/platforms/Peacock/content/bridge.ts",
-    "src/platforms/Peacock/content/page.ts",
-    "src/platforms/YouTube/content/bridge.ts",
-    "src/platforms/YouTube/content/page.ts",
-    "src/ui/popup/main.tsx",
-    "tests/*.test.ts",
+    "src/platforms/{Twitch,Kick,Peacock,YouTube}/content/{bridge,page}.ts",
+    "src/platforms/{Twitch,Kick}/content/worker.ts",
   ],
   "project": ["*.ts", "scripts/**/*.ts", "src/**/*.{ts,tsx}", "tests/**/*.{ts,mjs}"],
 }

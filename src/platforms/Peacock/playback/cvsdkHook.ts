@@ -88,6 +88,14 @@ function wrapMethod(
   }
 }
 
+function patchResult(result: unknown, patch: (value: unknown) => void): unknown {
+  function apply(value: unknown) {
+    patch(value);
+    return value;
+  }
+  return isRecord(result) && typeof result.then === 'function' ? result.then(apply) : apply(result);
+}
+
 export function patchPeacockCvsdk(cvsdk: unknown, ctx: PeacockHookContext): void {
   if (!isRecord(cvsdk)) return;
   const sdk = cvsdk.CoreVideoSdk;
@@ -95,7 +103,7 @@ export function patchPeacockCvsdk(cvsdk: unknown, ctx: PeacockHookContext): void
 
   patchPropositionExtensions(sdk.propositionExtensions, ctx);
   const proto = Object.getPrototypeOf(sdk) as AnyRecord | null;
-  if (proto && isRecord(proto)) {
+  if (isRecord(proto)) {
     wrapMethod(proto, 'registerPropositionExtensions', (original, thisArg, args) => {
       patchPropositionExtensions(args[0], ctx);
       return original.apply(thisArg, args);
@@ -104,15 +112,9 @@ export function patchPeacockCvsdk(cvsdk: unknown, ctx: PeacockHookContext): void
 
   wrapMethod(sdk, 'initialise', (original, thisArg, args) => {
     patchInitOptions(args[0], ctx);
-    const result = original.apply(thisArg, args);
-    if (result && typeof (result as Promise<unknown>).then === 'function') {
-      return (result as Promise<unknown>).then((value) => {
-        patchPropositionExtensions(sdk.propositionExtensions, ctx);
-        return value;
-      });
-    }
-    patchPropositionExtensions(sdk.propositionExtensions, ctx);
-    return result;
+    return patchResult(original.apply(thisArg, args), () =>
+      patchPropositionExtensions(sdk.propositionExtensions, ctx),
+    );
   });
 
   wrapMethod(sdk, 'reInitialise', (original, thisArg, args) => {
@@ -142,11 +144,8 @@ export function patchPeacockCvsdk(cvsdk: unknown, ctx: PeacockHookContext): void
 export function installPeacockCvsdkHook(ctx: PeacockHookContext): void {
   const win = window as unknown as AnyRecord;
 
-  if (win.CVSDK) {
-    patchPeacockCvsdk(win.CVSDK, ctx);
-  }
-
   let currentCvsdk: unknown = win.CVSDK;
+  patchPeacockCvsdk(currentCvsdk, ctx);
   try {
     Object.defineProperty(win, 'CVSDK', {
       configurable: true,
@@ -165,15 +164,7 @@ export function installPeacockCvsdkHook(ctx: PeacockHookContext): void {
     if (typeof loader !== 'function') return loader;
     if ((loader as unknown as AnyRecord)[HOOKED_MARK] === true) return loader;
     const wrapped = function (this: unknown, ...args: unknown[]) {
-      const result = (loader as (...a: unknown[]) => unknown).apply(this, args);
-      if (result && typeof (result as Promise<unknown>).then === 'function') {
-        return (result as Promise<unknown>).then((mod) => {
-          patchPeacockCvsdk(mod, ctx);
-          return mod;
-        });
-      }
-      patchPeacockCvsdk(result, ctx);
-      return result;
+      return patchResult(loader.apply(this, args), (value) => patchPeacockCvsdk(value, ctx));
     };
     (wrapped as unknown as AnyRecord)[HOOKED_MARK] = true;
     return wrapped;

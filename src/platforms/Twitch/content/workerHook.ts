@@ -140,11 +140,6 @@ export function installWorkerHook({
   URL.createObjectURL = (value) => {
     const url = nativeCreateUrl(value);
     if (value instanceof Blob && (!value.type || /javascript|ecmascript/i.test(value.type))) {
-      const staleEviction = pendingSourceEvictions.get(url);
-      if (staleEviction !== undefined) {
-        window.clearTimeout(staleEviction);
-        pendingSourceEvictions.delete(url);
-      }
       setBounded(blobSources, url, value, 40);
     }
     return url;
@@ -240,10 +235,7 @@ export function installWorkerHook({
         anonymous: data.anonymous,
         signal: request.signal,
       })
-        .then((result) => {
-          if (request.signal.aborted || result === undefined) return respond();
-          respond({ status: 200, body: JSON.stringify(result) });
-        })
+        .then((result) => respond(request.signal.aborted ? undefined : result))
         .catch(() => respond())
         .finally(() => {
           pending.delete(request);
@@ -282,13 +274,7 @@ export function installWorkerHook({
         }
       }
 
-      const decision = classifyWorkerTarget(
-        rawUrl,
-        options,
-        sourceText,
-        location.href,
-        nestedSourceText,
-      );
+      const decision = classifyWorkerTarget(rawUrl, sourceText, location.href, nestedSourceText);
 
       if (decision.action === 'ignore') {
         return Reflect.construct(WorkerCtor, args, target);

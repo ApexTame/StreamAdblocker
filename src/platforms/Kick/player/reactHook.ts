@@ -1,32 +1,30 @@
-import { NOTIFICATION_ATTR } from '../../../shared/playerNotification.ts';
-
 interface ReactHook {
   memoizedState: unknown;
   next: ReactHook | null;
 }
 
-export interface ReactFiber<Props extends object = Record<string, unknown>> {
+export interface ReactFiber {
   child: ReactFiber | null;
-  memoizedProps: Props | null;
+  memoizedProps: Record<string, unknown> | null;
   memoizedState: ReactHook | null;
   type: unknown;
   stateNode?: unknown;
   sibling: ReactFiber | null;
-  alternate: ReactFiber<Props> | null;
+  alternate: ReactFiber | null;
 }
 
-type Render<Props> = (this: unknown, props: Props) => unknown;
+type Render = (this: unknown, props: Record<string, unknown>) => unknown;
 
 interface Match<Data> {
   key: string;
   data: Data;
 }
 
-interface WatchOptions<Props extends object, Data> {
+interface WatchOptions<Data> {
   document: Document;
   /** Sees function and class components and `<video>` elements only. */
-  identify: (fiber: ReactFiber<Props>) => Match<Data> | null;
-  hook: (fiber: ReactFiber<Props>, data: Data) => () => void;
+  identify: (fiber: ReactFiber) => Match<Data> | null;
+  hook: (fiber: ReactFiber, data: Data) => () => void;
 }
 
 interface Subscriber {
@@ -63,7 +61,6 @@ function getReactRoot(doc: Document): ReactFiber | null {
   const candidates: Node[] = [doc, doc.documentElement];
   if (doc.body) candidates.push(doc.body, ...doc.body.children);
   for (const node of candidates) {
-    if (node instanceof Element && node.hasAttribute(NOTIFICATION_ATTR)) continue;
     for (const key of Object.keys(node)) {
       if (!key.startsWith('__reactContainer$')) continue;
       const root = readContainerFiber(node, key);
@@ -113,8 +110,6 @@ function createDocumentWatcher(doc: Document) {
     timer = 0;
     minorScanPending = false;
     lastScanAt = performance.now();
-    const active = [...subscribers];
-    if (!active.length) return;
 
     const root = getReactRoot(doc);
     if (root) {
@@ -126,22 +121,17 @@ function createDocumentWatcher(doc: Document) {
         if (messages && fiber.stateNode === messages) continue;
         // More than half of a page is other elements and wrappers, which no watcher looks for.
         if (typeof fiber.type === 'function' || fiber.type === 'video') {
-          for (const sub of active) {
-            if (subscribers.has(sub)) sub.visit(fiber);
-          }
+          for (const sub of subscribers) sub.visit(fiber);
         }
         for (let child = fiber.child; child; child = child.sibling) stack.push(child);
       }
     }
 
-    for (const sub of active) {
-      if (subscribers.has(sub)) sub.commit();
-    }
+    for (const sub of subscribers) sub.commit();
     lastScanMs = performance.now() - lastScanAt;
   };
 
   const schedule = (interval: number, minor = false) => {
-    if (!subscribers.size) return;
     if (minorScanPending && !minor) cancel();
     if (frame || timer) return;
     minorScanPending = minor;
@@ -185,11 +175,11 @@ function createDocumentWatcher(doc: Document) {
   };
 }
 
-export function watchReactComponents<Props extends object, Data>({
+export function watchReactComponents<Data>({
   document: doc,
   identify,
   hook,
-}: WatchOptions<Props, Data>): () => void {
+}: WatchOptions<Data>): () => void {
   let mounted = new Map<ReactFiber, { key: string; unhook: () => void }>();
   let next = new Map<ReactFiber, { key: string; unhook: () => void }>();
 
@@ -210,7 +200,7 @@ export function watchReactComponents<Props extends object, Data>({
   const unsubscribe = watcher.subscribe({
     visit(fiber) {
       try {
-        const match = identify(fiber as ReactFiber<Props>);
+        const match = identify(fiber);
         if (!match) return;
         const prevKey = mounted.has(fiber) ? fiber : fiber.alternate;
         const previous = prevKey ? mounted.get(prevKey) : undefined;
@@ -221,7 +211,7 @@ export function watchReactComponents<Props extends object, Data>({
           if (previous) safeUnhook(previous);
           next.set(fiber, {
             key: match.key,
-            unhook: hook(fiber as ReactFiber<Props>, match.data),
+            unhook: hook(fiber, match.data),
           });
         }
       } catch {
@@ -245,12 +235,12 @@ export function watchReactComponents<Props extends object, Data>({
   };
 }
 
-export function patchReactRenderer<Props extends object>(
-  fiber: ReactFiber<Props>,
-  wrap: (original: Render<Props>) => Render<Props>,
+export function patchReactRenderer(
+  fiber: ReactFiber,
+  wrap: (original: Render) => Render,
 ): () => void {
   if (typeof fiber.type !== 'function') return () => undefined;
-  const original = fiber.type as Render<Props>;
+  const original = fiber.type as Render;
   const alternate = fiber.alternate;
   const wrapped = wrap(original);
   fiber.type = wrapped;

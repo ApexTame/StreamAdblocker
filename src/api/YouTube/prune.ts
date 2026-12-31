@@ -2,40 +2,40 @@ import { addBounded } from '../../shared/bounded.ts';
 import { asRecord } from '../../shared/record.ts';
 import { MAX_AD_DURATION_SEC } from '../../shared/types.ts';
 import { classifyYouTubeRequest, isYouTubeFeedApiUrl } from './endpoints.ts';
-import {
-  compilePruneRules,
-  type ObjectPruneResult as PruneResult,
-  pruneCompiledRules,
-} from './objectPrune.ts';
 
 // Never prune adBreakHeartbeatParams or auxiliaryUi's bkaEnforcementMessageViewModel. YouTube
 // compares responses with a signed copy, and a missing enforcement message makes it replace the
 // video with an error, which playlists then skip after 5 seconds.
 const PLAYER_AD_KEYS = ['adPlacements', 'playerAds', 'adSlots'];
-const PLAYER_PRUNE_RULES = compilePruneRules([
-  { paths: PLAYER_AD_KEYS },
-  ...['playerResponse', 'endpoint.watchEndpoint.unserializedPrefetchData.playerResponse'].map(
-    (prefix) => ({
-      anyRequiredPaths: [prefix],
-      paths: PLAYER_AD_KEYS.map((key) => `${prefix}.${key}`),
-    }),
-  ),
-]);
 
-const SHORTS_PRUNE_RULES = compilePruneRules([
-  {
-    anyRequiredPaths: ['entries', 'reelWatchSequenceResponse.entries'],
-    paths: [
-      'entries.[-].command.reelWatchEndpoint.adClientParams.isAd',
-      'reelWatchSequenceResponse.entries.[-].command.reelWatchEndpoint.adClientParams.isAd',
-    ],
-    matchValue: (value) => value === true,
-  },
-  {
-    anyRequiredPaths: ['entries', 'reelWatchSequenceResponse.entries'],
-    paths: ['entries.[-].adSlotRenderer', 'reelWatchSequenceResponse.entries.[-].adSlotRenderer'],
-  },
-]);
+function prunePlayerAds(response: Record<string, unknown> | undefined): number {
+  if (!response) return 0;
+  let removed = 0;
+  for (const key of PLAYER_AD_KEYS) {
+    const value = response[key];
+    if (value === undefined) continue;
+    if (Array.isArray(value)) removed += value.length;
+    else if (value !== null && value !== false) removed++;
+    delete response[key];
+  }
+  return removed;
+}
+
+function pruneShorts(entries: unknown): number {
+  if (!Array.isArray(entries)) return 0;
+  let write = 0;
+  for (let read = 0; read < entries.length; read++) {
+    const entry = asRecord(entries[read]);
+    const endpoint = asRecord(asRecord(entry?.command)?.reelWatchEndpoint);
+    if (asRecord(endpoint?.adClientParams)?.isAd === true || entry?.adSlotRenderer !== undefined)
+      continue;
+    if (write !== read) entries[write] = entries[read];
+    write++;
+  }
+  const removed = entries.length - write;
+  if (removed) entries.length = write;
+  return removed;
+}
 
 const FEED_AD_KEYS = new Set([
   'adSlotRenderer',
@@ -168,9 +168,8 @@ function pruneFeedNode(node: object, depth: number, inFeed: boolean): number {
 }
 
 // Feeds hold tens of thousands of objects, so this walks them once without allocating.
-export function pruneYouTubeFeedPayload(payload: unknown): PruneResult {
-  const prunedCount = payload && typeof payload === 'object' ? pruneFeedNode(payload, 0, false) : 0;
-  return { changed: prunedCount > 0, prunedCount };
+export function pruneYouTubeFeedPayload(payload: unknown): number {
+  return payload && typeof payload === 'object' ? pruneFeedNode(payload, 0, false) : 0;
 }
 
 function hasFeedMarker(value: unknown): boolean {
@@ -185,9 +184,8 @@ function hasFeedMarker(value: unknown): boolean {
 // Prunes feed ads from JSON text the page parses itself, which is how YouTube reads its feeds.
 // Player ad keys must survive here: YouTube parses bait player responses and treats any
 // missing key as proof of an ad blocker. Real ones are cleaned when they are fetched.
-export function pruneYouTubeParsedText(payload: unknown, options: RewriteOptions): PruneResult {
-  if (!options.banners || !hasFeedMarker(payload)) return { changed: false, prunedCount: 0 };
-  return pruneYouTubeFeedPayload(payload);
+export function pruneYouTubeParsedText(payload: unknown, options: RewriteOptions): number {
+  return options.banners && hasFeedMarker(payload) ? pruneYouTubeFeedPayload(payload) : 0;
 }
 
 function parsePositiveSeconds(value: unknown, scale = 1): number | undefined {
@@ -219,7 +217,6 @@ function claimAdDuration(
   if (seconds === undefined) return 0;
   // Cap skippable ads at their mandatory wait before the skip button appears.
   const effective = skipOffsetSec !== undefined ? Math.min(seconds, skipOffsetSec) : seconds;
-  if (!(effective > 0)) return 0;
 
   const knownIds = ids.filter((id): id is string => Boolean(id));
   const keys =
@@ -237,27 +234,16 @@ function claimAdDuration(
   return effective;
 }
 
-function extractAdDurationFromPlayerResponse(
-  value: unknown,
-  state: AdDurationState,
-  skipOffsetSec: number | undefined,
-  fallbackId?: string,
-): number {
-  let parsed: unknown = value;
+function playerDetails(value: unknown): Record<string, unknown> | undefined {
   if (typeof value === 'string') {
-    if (!value.includes('lengthSeconds')) return 0;
+    if (!value.includes('lengthSeconds')) return;
     try {
-      parsed = nativeJsonParse(value);
+      value = nativeJsonParse(value);
     } catch {
-      return 0;
+      return;
     }
   }
-  const details = asRecord(asRecord(parsed)?.videoDetails);
-  if (!details) return 0;
-  return claimAdDuration(state, parsePositiveSeconds(details.lengthSeconds), skipOffsetSec, [
-    stringProp(details, 'videoId'),
-    fallbackId,
-  ]);
+  return asRecord(asRecord(value)?.videoDetails);
 }
 
 function collectAdDurations(
@@ -287,46 +273,23 @@ function collectAdDurations(
     contextId;
   const skipOffsetSec = parsePositiveSeconds(rec.skipOffsetMilliseconds, 1 / 1_000);
 
-  let total = 0;
-  let creditedHere = false;
-  const credit = (seconds: number | undefined, id?: string): boolean => {
-    const added = claimAdDuration(state, seconds, skipOffsetSec, [id, nodeId]);
-    if (added <= 0) return false;
-    total += added;
-    creditedHere = true;
-    return true;
+  let creditedHere = 0;
+  const credit = (seconds: number | undefined, id?: string): void => {
+    creditedHere = claimAdDuration(state, seconds, skipOffsetSec, [id, nodeId]);
+  };
+  const creditPlayer = (value: unknown): void => {
+    const details = playerDetails(value);
+    if (details)
+      credit(parsePositiveSeconds(details.lengthSeconds), stringProp(details, 'videoId'));
   };
 
-  if ('playerResponse' in rec) {
-    const sec = extractAdDurationFromPlayerResponse(
-      rec.playerResponse,
-      state,
-      skipOffsetSec,
-      nodeId,
-    );
-    if (sec > 0) {
-      total += sec;
-      creditedHere = true;
-    }
-  }
-  if (!creditedHere && 'videoDetails' in rec) {
-    const details = asRecord(rec.videoDetails);
-    if (details) {
-      credit(parsePositiveSeconds(details.lengthSeconds), stringProp(details, 'videoId'));
-    }
-  }
+  if ('playerResponse' in rec) creditPlayer(rec.playerResponse);
+  if (!creditedHere && 'videoDetails' in rec) creditPlayer(rec);
   if (!creditedHere && typeof rec.playerVars === 'string') {
     const raw = rec.playerVars;
     if (raw.includes('player_response') || raw.includes('length_seconds')) {
       const params = new URLSearchParams(raw);
-      const nested = params.get('player_response');
-      if (nested) {
-        const sec = extractAdDurationFromPlayerResponse(nested, state, skipOffsetSec, nodeId);
-        if (sec > 0) {
-          total += sec;
-          creditedHere = true;
-        }
-      }
+      creditPlayer(params.get('player_response'));
       if (!creditedHere) {
         const id = params.get('video_id') ?? params.get('ad_id') ?? undefined;
         credit(parsePositiveSeconds(params.get('length_seconds')), id);
@@ -341,6 +304,7 @@ function collectAdDurations(
     credit(explicit);
   }
 
+  let total = creditedHere;
   for (const key in rec) {
     if (key === 'playerResponse' || key === 'videoDetails') continue;
     const value = rec[key];
@@ -376,7 +340,7 @@ function pruneVideo(
   options: RewriteOptions,
   player = true,
   shorts = true,
-): PruneResult & { savedSec: number } {
+): { changed: boolean; prunedCount: number; savedSec: number } {
   let prunedCount = 0;
   let savedSec = 0;
   let changed = false;
@@ -385,15 +349,22 @@ function pruneVideo(
     const record = asRecord(entry);
     if (!record || options.allowsAds?.(record)) continue;
     if (player) {
-      for (const response of [record, asRecord(record.playerResponse)]) {
+      const playerResponse = asRecord(record.playerResponse);
+      for (const response of [record, playerResponse]) {
         if (!response) continue;
         savedSec += extractPlayerAdDurationSec(response, options);
         if (keepRefusedVideo(response)) changed = true;
         if (removeForcedMute(response, options.adFreeVideos)) changed = true;
       }
-      prunedCount += pruneCompiledRules(record, PLAYER_PRUNE_RULES).prunedCount;
+      const watch = asRecord(asRecord(record.endpoint)?.watchEndpoint);
+      const prefetch = asRecord(watch?.unserializedPrefetchData);
+      prunedCount += prunePlayerAds(record) + prunePlayerAds(playerResponse);
+      prunedCount += prunePlayerAds(asRecord(prefetch?.playerResponse));
     }
-    if (shorts) prunedCount += pruneCompiledRules(record, SHORTS_PRUNE_RULES).prunedCount;
+    if (shorts) {
+      prunedCount += pruneShorts(record.entries);
+      prunedCount += pruneShorts(asRecord(record.reelWatchSequenceResponse)?.entries);
+    }
   }
   return { changed: changed || prunedCount > 0, prunedCount, savedSec };
 }
@@ -402,7 +373,6 @@ export function pruneYouTubeDynamicObject(
   payload: unknown,
   options: RewriteOptions,
   url?: string,
-  base?: string,
 ): DynamicPruneOutcome {
   if (!payload || typeof payload !== 'object' || (!options.video && !options.banners)) {
     return { prunedCount: 0 };
@@ -411,8 +381,8 @@ export function pruneYouTubeDynamicObject(
   const video = options.video ? pruneVideo(payload, options) : { prunedCount: 0, savedSec: 0 };
   let feedPruned = 0;
 
-  if (options.banners && ((url && isYouTubeFeedApiUrl(url, base)) || hasFeedMarker(payload))) {
-    feedPruned = pruneYouTubeFeedPayload(payload).prunedCount;
+  if (options.banners && ((url && isYouTubeFeedApiUrl(url)) || hasFeedMarker(payload))) {
+    feedPruned = pruneYouTubeFeedPayload(payload);
   }
 
   const total = video.prunedCount + feedPruned;

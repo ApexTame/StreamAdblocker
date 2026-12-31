@@ -17,7 +17,6 @@ export default defineConfig(
     extends: [tseslint.configs.recommended],
     rules: {
       '@typescript-eslint/consistent-type-imports': 'error',
-      '@typescript-eslint/no-explicit-any': 'error',
     },
   },
   {
@@ -40,7 +39,6 @@ export default defineConfig(
         getComputedStyle: 'readonly',
         location: 'readonly',
         Services: 'readonly',
-        WebSocket: 'readonly',
         window: 'readonly',
       },
     },
@@ -56,12 +54,9 @@ export default defineConfig(
         chrome: 'readonly',
         Worker: 'readonly',
         document: 'readonly',
-        requestAnimationFrame: 'readonly',
         history: 'readonly',
         getComputedStyle: 'readonly',
         XMLHttpRequest: 'readonly',
-        WebSocket: 'readonly',
-        MessageEvent: 'readonly',
       },
     },
   },

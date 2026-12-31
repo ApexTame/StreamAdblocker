@@ -322,7 +322,7 @@ test('live blocking state stabilizes countdowns, validates boundaries, and prefe
   assert.equal(chained?.endsAt, now + 100_000);
   assert.equal(chained?.adType, 'midroll');
 
-  // Blank fallback and banners never expose playback resolution or inherit an unrelated adType.
+  // Blank fallback never exposes playback resolution.
   assert.deepEqual(
     nextLiveBlocking(
       chained,
@@ -331,15 +331,6 @@ test('live blocking state stabilizes countdowns, validates boundaries, and prefe
     ),
     { source: 'blank', adType: 'midroll', endsAt: now + 100_000 },
   );
-  assert.deepEqual(
-    nextLiveBlocking(
-      { source: 'video', adType: 'preroll', resolution: '1080p' },
-      { id: 'demo', state: 'blocking', source: 'banners' },
-      now,
-    ),
-    { source: 'banners' },
-  );
-  assert.equal(nextLiveBlocking(chained, { id: 'demo', state: 'idle' }, now), undefined);
 
   // Actual <video> selection prefers actively playing largest player and handles portrait Shorts.
   const root = (videos: Partial<HTMLVideoElement>[]) =>

@@ -1,6 +1,6 @@
 import { isYouTubeCreatorId } from '../../platforms/YouTube/channel.ts';
 import type { PlatformId } from '../../shared/platforms.ts';
-import type { Settings } from '../../shared/settings.ts';
+import type { AllowListIndex, Settings } from '../../shared/settings.ts';
 import type { AdKind } from '../../shared/types.ts';
 import type { IconName } from '../elements/Icon.tsx';
 
@@ -186,10 +186,16 @@ export function setPlatformEnabled(settings: Settings, id: PlatformId, on: boole
 }
 
 /** Whether anything on the platform is being blocked. */
-export function isPlatformBlocking(settings: Settings, id: PlatformId): boolean {
+export function isPlatformBlocking(
+  settings: Settings,
+  id: PlatformId,
+  includeStyles = true,
+): boolean {
   return (
     settings.platforms[id] &&
-    platformOptions(settings, id).some((option) => option.checked && !option.notice)
+    platformOptions(settings, id).some(
+      ({ checked, notice, stylesOnly }) => checked && !notice && (includeStyles || !stylesOnly),
+    )
   );
 }
 
@@ -204,7 +210,7 @@ export function allowList(settings: Settings, id: PlatformId): string[] | undefi
 export function allowListKey(
   id: PlatformId,
   channel: string | undefined,
-  creatorId: string | undefined,
+  creatorId: unknown,
 ): string | undefined {
   if (!channel || id === 'peacock') return undefined;
   if (id === 'youtube') return isYouTubeCreatorId(creatorId) ? creatorId : undefined;
@@ -215,8 +221,11 @@ export function isChannelAllowed(
   settings: Settings,
   id: PlatformId,
   channel: string | undefined,
+  index?: AllowListIndex,
 ): boolean {
-  return channel !== undefined && (allowList(settings, id)?.includes(channel) ?? false);
+  const list = allowList(settings, id);
+  if (!channel || !list?.length) return false;
+  return index?.get(list)?.has(channel) ?? list.includes(channel);
 }
 
 export function setChannelAllowed(

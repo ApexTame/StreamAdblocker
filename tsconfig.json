@@ -2,7 +2,6 @@
   "compilerOptions": {
     "target": "ES2022",
     "jsx": "react-jsx",
-    "resolveJsonModule": true,
     "module": "NodeNext",
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "types": ["node", "chrome"],
@@ -13,17 +12,8 @@
     "erasableSyntaxOnly": true,
     "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": true,
-    "forceConsistentCasingInFileNames": true,
     "noEmit": true,
     "skipLibCheck": true
   },
-  "include": [
-    "manifest.ts",
-    "vite.config.ts",
-    "vite.utils.ts",
-    "scripts/**/*.ts",
-    "src/**/*.ts",
-    "src/**/*.tsx",
-    "tests/**/*.ts"
-  ]
+  "include": ["*.ts", "scripts", "src", "tests"]
 }

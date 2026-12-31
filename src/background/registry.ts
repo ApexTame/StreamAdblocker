@@ -2,6 +2,7 @@ import { isTrustedKickAvatarUrl } from '../platforms/Kick/channel.ts';
 import { isTrustedPeacockAvatarUrl } from '../platforms/Peacock/channel.ts';
 import { isTrustedAvatarUrl as isTrustedTwitchAvatarUrl } from '../platforms/Twitch/channel.ts';
 import { isTrustedYouTubeAvatarUrl } from '../platforms/YouTube/channel.ts';
+import { isPlatformBlocking } from '../ui/popup/options.ts';
 import type { PlatformId } from '../shared/platforms.ts';
 import { usesBannerStyles, type AllowListIndex, type Settings } from '../shared/settings.ts';
 
@@ -15,18 +16,11 @@ export interface PlatformHandler {
   matches: string[];
   maxNameLength: number;
   isTrustedAvatar: (url: string) => boolean;
-  isActive: (settings: Settings, includeDisplay?: boolean) => boolean;
-  isWhitelisted: (settings: Settings, channel?: string) => boolean;
 }
 
 // Only the background keeps the sets used to deduplicate lists. Edits replace the list,
 // so a pending badge read or a rolled-back save still sees its own membership.
 export const badgeLists: AllowListIndex = new WeakMap();
-
-function isAllowed(list: readonly string[], key?: string): boolean {
-  if (!key || !list.length) return false;
-  return badgeLists.get(list)?.has(key) ?? list.includes(key);
-}
 
 export const PLATFORM_REGISTRY: Record<PlatformId, PlatformHandler> = {
   twitch: {
@@ -34,40 +28,24 @@ export const PLATFORM_REGISTRY: Record<PlatformId, PlatformHandler> = {
     matches: ['https://*.twitch.tv/*'],
     maxNameLength: 50,
     isTrustedAvatar: isTrustedTwitchAvatarUrl,
-    isActive: (settings, includeDisplay = true) =>
-      settings.platforms.twitch &&
-      (includeDisplay ? settings.stream || settings.display : settings.stream),
-    isWhitelisted: (settings, channel) => isAllowed(settings.whitelist, channel),
   },
   kick: {
     id: 'kick',
     matches: ['https://*.kick.com/*'],
     maxNameLength: 100,
     isTrustedAvatar: isTrustedKickAvatarUrl,
-    isActive(settings) {
-      if (!settings.platforms.kick) return false;
-      const { live, vod, endStream, banners } = settings.kick;
-      return live || vod || endStream || banners;
-    },
-    isWhitelisted: (settings, channel) => isAllowed(settings.kick.whitelist, channel),
   },
   peacock: {
     id: 'peacock',
     matches: ['https://*.peacocktv.com/*'],
     maxNameLength: 100,
     isTrustedAvatar: isTrustedPeacockAvatarUrl,
-    isActive: (settings) =>
-      settings.platforms.peacock && (settings.peacock.vod || settings.peacock.live),
-    isWhitelisted: () => false,
   },
   youtube: {
     id: 'youtube',
     matches: ['https://*.youtube.com/*', 'https://*.youtube-nocookie.com/*'],
     maxNameLength: 100,
     isTrustedAvatar: isTrustedYouTubeAvatarUrl,
-    isActive: (settings) =>
-      settings.platforms.youtube && (settings.youtube.video || settings.youtube.banners),
-    isWhitelisted: (settings, creatorId) => isAllowed(settings.youtube.whitelist, creatorId),
   },
 };
 
@@ -79,7 +57,7 @@ export function platformScripts(handler: PlatformHandler, settings: Settings): S
   const scripts: ScriptEntry[] = [
     {
       // The Twitch bridge must also be able to pause display-only filtering.
-      enabled: handler.isActive(settings),
+      enabled: isPlatformBlocking(settings, id),
       definition: {
         ...base,
         id: id === 'twitch' ? 'bridge' : id + '-bridge',
@@ -87,7 +65,7 @@ export function platformScripts(handler: PlatformHandler, settings: Settings): S
       },
     },
     {
-      enabled: handler.isActive(settings, false),
+      enabled: isPlatformBlocking(settings, id, false),
       definition: {
         ...base,
         id: id === 'twitch' ? 'stream' : id + '-page',

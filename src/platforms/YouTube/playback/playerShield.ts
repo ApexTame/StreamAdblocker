@@ -196,13 +196,8 @@ function isAntiAdblockErrorOverlay(errorEl: Element): boolean {
 
 // YouTube keeps an empty [hidden] #error-screen in the page during normal playback. Checking
 // that first avoids getComputedStyle, which forces a full style recalculation.
-function isElementVisible(el: HTMLElement | null): boolean {
-  return (
-    el !== null &&
-    !el.hidden &&
-    el.style.display !== 'none' &&
-    getComputedStyle(el).display !== 'none'
-  );
+function isElementVisible(el: HTMLElement): boolean {
+  return !el.hidden && el.style.display !== 'none' && getComputedStyle(el).display !== 'none';
 }
 
 function checkSsapAd(
@@ -413,12 +408,12 @@ function recoverUnplayableResponse(
     state.recoveryAttempt = 0;
     state.reloadWaitUntil = 0;
     state.stallStartedAt = 0;
-    ctx.setRecoveryMode(undefined);
+    ctx.recoveryMode = undefined;
   }
 
   if (video && !video.paused && video.currentTime > 0.5) {
     state.stallStartedAt = 0;
-    ctx.setRecoveryMode(undefined);
+    ctx.recoveryMode = undefined;
     return false;
   }
 
@@ -432,7 +427,7 @@ function recoverUnplayableResponse(
     state.stallStartedAt = 0;
   }
   const stallTrigger =
-    state.recoveryAttempt === 0 && videoId === ctx.getInitialAdVideoId()
+    state.recoveryAttempt === 0 && videoId === ctx.initialAdVideoId
       ? INITIAL_AD_STALL_TRIGGER_MS
       : STALL_TRIGGER_MS;
   const stallExpired = stalled && now - state.stallStartedAt >= stallTrigger;
@@ -443,22 +438,21 @@ function recoverUnplayableResponse(
   // Keep the mode while a reload is pending, because its request goes out a moment later.
   if (now - state.lastReloadAt < RELOAD_COOLDOWN_MS) return true;
   if (!attemptsLeft) {
-    ctx.setRecoveryMode(undefined);
+    ctx.recoveryMode = undefined;
     return false;
   }
 
   if (typeof player.loadVideoById !== 'function') {
     // The player API can attach after the error screen. Bound polling while it initializes.
     if (!state.reloadWaitUntil) state.reloadWaitUntil = now + RELOAD_COOLDOWN_MS;
-    ctx.setRecoveryMode(undefined);
+    ctx.recoveryMode = undefined;
     return now < state.reloadWaitUntil;
   }
 
   state.reloadWaitUntil = 0;
-  const nextMode = RECOVERY_MODES[state.recoveryAttempt++];
   state.lastReloadAt = now;
   state.stallStartedAt = 0;
-  ctx.setRecoveryMode(nextMode);
+  ctx.recoveryMode = RECOVERY_MODES[state.recoveryAttempt++];
   try {
     player.loadVideoById(videoId, readStartSeconds(response));
     ctx.onBlocked({ source: 'video' });
@@ -503,23 +497,19 @@ function skipActiveAd(
       } catch {
         // Ignore player seek errors if the internal API is mid-transition.
       }
-    } else if (adEnd !== undefined && video.currentTime < adEnd - 0.1) {
-      const skipped = adEnd - Math.max(0, video.currentTime);
-      video.currentTime = adEnd;
-      savedSec = skipped;
+    } else if (adEnd !== undefined) {
+      const current = video.currentTime;
+      if (current < adEnd - 0.1) {
+        video.currentTime = adEnd;
+        savedSec = adEnd - Math.max(0, current);
+      }
     }
   }
 
   player.querySelector<HTMLElement>(SKIP_BUTTON_SELECTOR)?.click();
   return {
     adKey: adInstanceKey(video, ssapAd, adEnd),
-    savedSec:
-      savedSec !== undefined &&
-      Number.isFinite(savedSec) &&
-      savedSec > 0 &&
-      savedSec <= MAX_AD_DURATION_SEC
-        ? savedSec
-        : undefined,
+    savedSec: savedSec !== undefined && savedSec <= MAX_AD_DURATION_SEC ? savedSec : undefined,
   };
 }
 
@@ -548,7 +538,7 @@ function inspectPlayer(state: ShieldState, ctx: YouTubeHookContext): boolean {
     state.enforcementSearchDue = false;
     state.activeAd = undefined;
     state.reportedAdKey = undefined;
-    ctx.setRecoveryMode(undefined);
+    ctx.recoveryMode = undefined;
     return false;
   }
   const videoId = readPlayerVideoId(response);
@@ -564,7 +554,7 @@ function inspectPlayer(state: ShieldState, ctx: YouTubeHookContext): boolean {
     restoreErrors(state);
     state.activeAd = undefined;
     state.reportedAdKey = undefined;
-    ctx.setRecoveryMode(undefined);
+    ctx.recoveryMode = undefined;
     // The creator is only known once the video has loaded, so load it again with its ads.
     if (videoId && typeof player.loadVideoById === 'function' && ctx.adFreeVideos.delete(videoId)) {
       try {
@@ -702,29 +692,20 @@ export function startYouTubePlayerShield(ctx: YouTubeHookContext): {
     runSoon();
   };
 
-  const attach = (): void => {
-    observer.observe(document.documentElement ?? document, { subtree: true, childList: true });
-    document.addEventListener('yt-navigate-finish', onNavigate);
-    // Stitched (SSAP) ads start without any page change, so playback itself drives that check.
-    document.addEventListener('timeupdate', onTimeUpdate, true);
-    run();
-  };
-
-  if (document.documentElement) {
-    attach();
-  } else {
-    document.addEventListener('DOMContentLoaded', attach, { once: true });
-  }
+  observer.observe(document.documentElement ?? document, { subtree: true, childList: true });
+  document.addEventListener('yt-navigate-finish', onNavigate);
+  // Stitched (SSAP) ads start without any page change, so playback itself drives that check.
+  document.addEventListener('timeupdate', onTimeUpdate, true);
+  run();
 
   const stop = (): void => {
     stopped = true;
     observer.disconnect();
-    document.removeEventListener('DOMContentLoaded', attach);
     document.removeEventListener('yt-navigate-finish', onNavigate);
     document.removeEventListener('timeupdate', onTimeUpdate, true);
     clearScheduled();
     restoreErrors(state);
-    ctx.setRecoveryMode(undefined);
+    ctx.recoveryMode = undefined;
   };
   return { refresh: runSoon, stop };
 }

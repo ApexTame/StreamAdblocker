@@ -29,7 +29,6 @@ interface BadgeReport {
   delta: number;
   savedSec?: number;
   state: 'ready' | 'blocking' | 'subscribed';
-  subscribed?: boolean;
   creatorId?: string | undefined;
 }
 
@@ -95,8 +94,8 @@ export function createTabTracker(
   current: () => TabStats;
   sync: () => string | undefined;
   report: () => void;
-  count: (kind?: AdKind, savedSec?: number) => void;
-  addSavedTime: (savedSec: number) => void;
+  count: (kind?: AdKind, savedSec?: unknown) => void;
+  addSavedTime: (savedSec: unknown) => void;
   record: (activity: Activity) => void;
 } {
   const fresh = (channel?: string): TabStats => ({
@@ -116,7 +115,7 @@ export function createTabTracker(
     report(stats, 0, 0);
   }
 
-  function count(kind?: AdKind, savedSec = 0): void {
+  function count(kind?: AdKind, savedSec?: unknown): void {
     const added = sanitizeSavedSec(savedSec);
     stats.blocked += 1;
     if (added > 0) stats.savedSec = sanitizeDuration(stats.savedSec + added);
@@ -124,7 +123,7 @@ export function createTabTracker(
     report(stats, 1, added);
   }
 
-  function addSavedTime(savedSec: number): void {
+  function addSavedTime(savedSec: unknown): void {
     const added = sanitizeSavedSec(savedSec);
     if (added <= 0) return;
     stats.savedSec = sanitizeDuration(stats.savedSec + added);
@@ -151,10 +150,7 @@ export function createTabTracker(
         return;
       }
       stats.state = 'blocking';
-      count(
-        isAdKind(activity.source) ? activity.source : undefined,
-        sanitizeSavedSec(activity.savedSec),
-      );
+      count(isAdKind(activity.source) ? activity.source : undefined, activity.savedSec);
       window.clearTimeout(idleTimer);
       idleTimer = window.setTimeout(settle, BLOCKING_IDLE_MS);
     },

@@ -119,13 +119,10 @@ function rewriteTokenOperation(
   op: unknown,
   isWhitelisted: (channel: string) => boolean,
 ): string | undefined {
-  if (!op || typeof op !== 'object') return;
-
-  const entry = op as { operationName?: unknown; variables?: Record<string, unknown> };
-  const operationName = String(entry.operationName ?? '');
-  const vars = entry.variables;
-
-  if (!operationName.startsWith('PlaybackAccessToken') || !vars) return;
+  if (!isRecord(op) || !isRecord(op.variables)) return;
+  if (typeof op.operationName !== 'string' || !op.operationName.startsWith('PlaybackAccessToken'))
+    return;
+  const vars = op.variables;
   if (vars.isLive !== true || vars.isVod === true) return;
 
   const login = typeof vars.login === 'string' ? vars.login.toLowerCase() : '';
@@ -134,10 +131,7 @@ function rewriteTokenOperation(
   const playerType = typeof vars.playerType === 'string' ? vars.playerType : '';
   if (!playerType || playerType === 'picture-by-picture') return;
 
-  if (playerType !== 'embed') {
-    vars.playerType = 'embed';
-  }
-
+  vars.playerType = 'embed';
   return login;
 }
 
@@ -260,23 +254,9 @@ function buildGqlHeaders(captured: GqlHeaders, anonymous?: boolean): GqlHeaders 
     'Content-Type': 'text/plain; charset=UTF-8',
   };
 
-  for (const [key, value] of Object.entries(captured)) {
-    if (!value) continue;
-
-    const lower = key.toLowerCase();
-    if (
-      anonymous &&
-      (lower === 'authorization' ||
-        lower.includes('device-id') ||
-        lower === 'client-session-id' ||
-        lower === 'client-integrity')
-    ) {
-      continue;
-    }
-
-    headers[key] = value;
-  }
-
+  if (!anonymous) return { ...headers, ...captured };
+  const version = captured['Client-Version'];
+  if (version) headers['Client-Version'] = version;
   return headers;
 }
 
@@ -288,16 +268,7 @@ export async function postGql(
 ): Promise<unknown> {
   const body = JSON.stringify(payload);
 
-  if (options.transport) {
-    const relayed = await options.transport(body, !!options.anonymous, options.signal);
-    if (!isRecord(relayed) || relayed.status !== 200 || typeof relayed.body !== 'string') return;
-
-    try {
-      return JSON.parse(relayed.body);
-    } catch {
-      return;
-    }
-  }
+  if (options.transport) return options.transport(body, !!options.anonymous, options.signal);
 
   const response = await request(GQL_URL, {
     method: 'POST',
@@ -316,18 +287,13 @@ export async function postGql(
 }
 
 function readToken(answer: unknown): AccessToken | undefined {
-  if (!answer || typeof answer !== 'object') return;
-
-  const root = answer as Record<string, unknown>;
-  const data = (root.data && typeof root.data === 'object' ? root.data : root) as Record<
-    string,
-    unknown
-  >;
-
-  const access = (data.streamPlaybackAccessToken ?? data.videoPlaybackAccessToken) as
-    { value?: unknown; signature?: unknown } | undefined;
-
-  if (typeof access?.value === 'string' && typeof access?.signature === 'string') {
+  if (!isRecord(answer) || !isRecord(answer.data)) return;
+  const access = answer.data.streamPlaybackAccessToken ?? answer.data.videoPlaybackAccessToken;
+  if (
+    isRecord(access) &&
+    typeof access.value === 'string' &&
+    typeof access.signature === 'string'
+  ) {
     return { token: access.value, signature: access.signature };
   }
 }

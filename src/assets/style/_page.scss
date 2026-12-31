@@ -1,4 +1,3 @@
-@use './theme';
 @use './ui';
 
 // Only for pages of the extension, because websites can stop a font from loading in a notice.
@@ -11,12 +10,6 @@
 body {
   margin: 0;
   background: var(--ta-bg);
-
-  &.ta-ui {
-    font-family:
-      Onest,
-      #{theme.$font-sans};
-  }
 }
 
 h1,

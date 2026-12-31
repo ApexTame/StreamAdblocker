@@ -51,11 +51,11 @@ function mountOverlay(player: HTMLElement) {
     attached: (target?: HTMLElement) => target === player && host.parentElement === player,
     connected: () => host.isConnected && player.isConnected,
     update({ start, live }: OverlayActivity) {
-      const end = live?.endsAt;
+      const end = live.endsAt;
       const now = performance.now();
       const seconds = end === undefined ? (now - start) / 1000 : Math.ceil((end - now) / 1000);
       setText(ads, describeBlockedAds(live));
-      setText(quality, resolveLiveBlocking(live, player)?.resolution ?? '');
+      setText(quality, resolveLiveBlocking(live, player).resolution ?? '');
       setText(time, formatTime(seconds));
     },
     remove() {
@@ -104,7 +104,7 @@ interface OverlayActivity {
   id: string;
   start: number;
   expires: number;
-  live: LiveBlocking | undefined;
+  live: LiveBlocking;
 }
 
 export function nextOverlayActivity(
@@ -117,7 +117,7 @@ export function nextOverlayActivity(
   const previous = current?.id === event.id && now < current.expires ? current : undefined;
   // Twitch's commercial notice can repeat a break the playlist describes better. Leave the expiry
   // alone too, so the notice takes over once the playlist stops reporting.
-  const source = previous?.live?.source;
+  const source = previous?.live.source;
   if (previous && event.source === 'embed' && source && source !== 'embed') return previous;
   return {
     id: event.id,

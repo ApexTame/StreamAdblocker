@@ -669,7 +669,9 @@ test('Kick VOD interceptor and native ad player report known ad durations withou
       '#EXTM3U',
       '#EXT-X-VERSION:3',
       '#EXTINF:5.0,',
-      `../../../../segment/abc123/production-kick-vod/sess-1/${rendition}/0`,
+      `../../../../segment/abc123/production-kick-vod/sess-1/${rendition}/0?part=1`,
+      '#EXTINF:5.0,',
+      `../../../../segment/abc123/production-kick-vod/sess-1/${rendition}/0?part=2`,
       '#EXTINF:12.0,',
       `https://stream.kick.com/0ad6/ivs/v1/999/2026/media/hls/${rendition}/0.ts`,
     ].join('\n');
@@ -680,7 +682,7 @@ test('Kick VOD interceptor and native ad player report known ad durations withou
   await vodWorker.read(baseVod + '0.m3u8');
   await vodWorker.read(baseVod + '1.m3u8');
   assert.equal(vodWorker.reports.length, 1);
-  assert.equal(vodWorker.reports[0]?.segments[0]?.preroll, true);
+  assert.equal(vodWorker.reports[0]?.savedSec, 10);
   assert.equal(vodWorker.reports[0]?.preroll, true);
 
   // Native ad player teardown reports remaining seconds from active manager and caps outliers.

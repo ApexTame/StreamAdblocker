@@ -23,7 +23,7 @@ export interface KickPreferences extends KickPolicy {
 export interface BlockedAdSegment {
   id: string;
   duration: number;
-  offset?: number;
+  offset: number;
   preroll?: boolean;
 }
 
@@ -40,7 +40,7 @@ export interface KickWorkerReport {
   name: string;
   kind: 'live' | 'vod';
   channel: string;
-  segments: BlockedAdSegment[];
+  savedSec: number;
   preroll?: boolean;
 }
 

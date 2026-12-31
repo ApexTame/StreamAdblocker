@@ -90,8 +90,8 @@ export function classifyYouTubeRequest(raw: string, base?: string): YouTubeReque
   return 'none';
 }
 
-export function isYouTubeFeedApiUrl(raw: string, base?: string): boolean {
-  const kind = classifyYouTubeRequest(raw, base);
+export function isYouTubeFeedApiUrl(raw: string): boolean {
+  const kind = classifyYouTubeRequest(raw);
   return kind === 'feed' || kind === 'watch';
 }
 

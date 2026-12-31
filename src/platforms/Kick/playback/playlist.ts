@@ -1,3 +1,4 @@
+import { advanceSequences } from '../../../shared/hls.ts';
 import { MAX_AD_DURATION_SEC } from '../../../shared/types.ts';
 import type { BlockedAdSegment } from './types.ts';
 
@@ -139,27 +140,7 @@ export function rewriteKickAds(
       (index) => (lines[index] ?? '').trim() === '#EXT-X-DISCONTINUITY',
     ).length;
 
-    const sequenceAdjustments: ReadonlyArray<readonly [string, number]> = [
-      ['#EXT-X-MEDIA-SEQUENCE', firstContentIndex],
-      ['#EXT-X-DISCONTINUITY-SEQUENCE', removedDiscontinuities],
-    ];
-
-    for (const [tag, delta] of sequenceAdjustments) {
-      if (!delta) continue;
-      const lineIndex = output.findIndex((line) => line.startsWith(`${tag}:`));
-      const existingLine = lineIndex === -1 ? undefined : output[lineIndex];
-      const previous = existingLine === undefined ? 0 : Number(existingLine.slice(tag.length + 1));
-      if (
-        !Number.isSafeInteger(previous) ||
-        previous < 0 ||
-        !Number.isSafeInteger(previous + delta)
-      ) {
-        return unchanged;
-      }
-      if (lineIndex === -1) output.splice(1, 0, `${tag}:${delta}`);
-      else output[lineIndex] = `${tag}:${previous + delta}`;
-    }
-
+    if (!advanceSequences(output, firstContentIndex, removedDiscontinuities)) return unchanged;
     return { playlist: output.join('\n'), segments: blockedSegments };
   }
 

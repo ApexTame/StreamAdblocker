@@ -22,9 +22,7 @@ export async function updateTabBadge(
   blocked: number,
   state: ProtectionState = 'ready',
 ): Promise<void> {
-  if (!api.action) return;
-  const shouldHide = (state !== 'ready' && state !== 'blocking') || blocked <= 0;
-  const text = shouldHide ? '' : formatBadgeCount(blocked);
+  const text = state === 'ready' || state === 'blocking' ? formatBadgeCount(blocked) : '';
   try {
     // Waiting for the colors would let a newer clear overtake this count.
     if (text) setBadgeColors();

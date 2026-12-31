@@ -159,7 +159,6 @@ test(
         twitchAdblockerSettings: {
           revision: ++settingsRevision,
           paused: false,
-          stream: true,
           ...(Object.hasOwn(patch, 'reuseWhitelist') ? {} : { whitelist: [] }),
           indicator: false,
           ...patch,
@@ -243,9 +242,6 @@ test(
     await checkAds(true);
     await sub(false);
     await checkAds(false);
-    await set({ stream: false });
-    await checkAds(true);
-    await set({});
 
     await set({ whitelist: ['preview'] });
     const reuseWhitelist = settingsRevision;
@@ -339,7 +335,6 @@ test(
     };
     const changes: Record<string, [change: () => unknown, back: () => unknown]> = {
       pause: [() => set({ paused: true }), () => set({})],
-      disable: [() => set({ stream: false }), () => set({})],
       whitelist: [() => set({ whitelist: ['demo'] }), () => set({})],
       'channel change': [() => visit('preview'), () => visit('demo')],
     };
@@ -386,7 +381,7 @@ test('incomplete Twitch profiles are retried after a cooldown and late blocking 
   assert.equal((await read()).savedSec, 8);
   assert.deepEqual(
     messages.filter((m) => m.type === 'badge' && (m.delta || m.savedSec)),
-    [{ type: 'badge', blocked: 1, delta: 1, savedSec: 2, state: 'blocking', subscribed: false }],
+    [{ type: 'badge', blocked: 1, delta: 1, savedSec: 2, state: 'blocking' }],
   );
   // Returning to idle flushes all buffered saved time in a single message.
   post({ twitchAdblockerActivity: { id: 'demo', state: 'idle', savedSec: 3 } });
@@ -396,8 +391,8 @@ test('incomplete Twitch profiles are retried after a cooldown and late blocking 
   assert.deepEqual(
     messages.filter((m) => m.type === 'badge' && (m.delta || m.savedSec)),
     [
-      { type: 'badge', blocked: 1, delta: 1, savedSec: 2, state: 'blocking', subscribed: false },
-      { type: 'badge', blocked: 1, delta: 0, savedSec: 9, state: 'ready', subscribed: false },
+      { type: 'badge', blocked: 1, delta: 1, savedSec: 2, state: 'blocking' },
+      { type: 'badge', blocked: 1, delta: 0, savedSec: 9, state: 'ready' },
     ],
   );
   assert.equal(requests, 1);
@@ -415,7 +410,7 @@ test('incomplete Twitch profiles are retried after a cooldown and late blocking 
 
 test('Hermes commercial observer ignores duplicate notices and returns credited time for late HLS handoff', (t) => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1_000 });
-  t.mock.method(performance, 'now', () => Date.now());
+  const clock = t.mock.method(performance, 'now', () => Date.now());
   const sockets: EventTarget[] = [];
   const urls: string[] = [];
   class FakeWebSocket extends EventTarget {
@@ -461,8 +456,9 @@ test('Hermes commercial observer ignores duplicate notices and returns credited 
     30,
   );
 
-  // Early handoff to HLS after 3s credits nothing and reports 0 already credited.
+  // The first pulse must credit zero even if the clock advances during setup.
   events.length = 0;
+  clock.mock.mockImplementationOnce(() => Date.now() - 1);
   sendCommercial(60);
   t.mock.timers.tick(3_000);
   assert.equal(clear(), 0);
@@ -510,25 +506,17 @@ describe('Twitch worker targeting and compatibility', () => {
     }
   });
 
-  it('targets Twitch player blobs while ignoring module and third-party workers', () => {
+  it('targets Twitch player blobs while ignoring third-party workers', () => {
     assert.equal(isTwitchPlayerWorkerSource(twitchBootstrap), true);
     assert.equal(isTwitchPlayerWorkerSource('self.onmessage = () => startWasmWorker();'), true);
-    assert.deepEqual(
-      classifyWorkerTarget('blob:https://www.twitch.tv/1', undefined, twitchBootstrap),
-      {
-        action: 'patch-blob',
-        sourceText: twitchBootstrap,
-      },
-    );
-
-    assert.deepEqual(
-      classifyWorkerTarget('blob:https://www.twitch.tv/2', { type: 'module' }, twitchBootstrap),
-      { action: 'ignore' },
-    );
+    assert.deepEqual(classifyWorkerTarget('blob:https://www.twitch.tv/1', twitchBootstrap), {
+      action: 'patch-blob',
+      sourceText: twitchBootstrap,
+    });
 
     const emoteWorker =
       'self.onmessage = ({ data }) => { postMessage({ decoded: data.emoteId }); };';
-    assert.deepEqual(classifyWorkerTarget('blob:https://www.twitch.tv/3', undefined, emoteWorker), {
+    assert.deepEqual(classifyWorkerTarget('blob:https://www.twitch.tv/3', emoteWorker), {
       action: 'ignore',
     });
 
@@ -545,15 +533,13 @@ describe('Twitch worker targeting and compatibility', () => {
       'importScripts("blob:https://www.twitch.tv/inner");',
     ].join('\n');
     const outer = 'blob:https://www.twitch.tv/outer';
-    const wrapped = (inner: string) =>
-      classifyWorkerTarget(outer, undefined, wrapper, undefined, inner);
+    const wrapped = (inner: string) => classifyWorkerTarget(outer, wrapper, undefined, inner);
     const alreadyOurs = `const g=Symbol.for("${WORKER_SENTINEL}");\n${twitchBootstrap}`;
 
     assert.deepEqual(wrapped(twitchBootstrap), { action: 'patch-blob', sourceText: wrapper });
     assert.deepEqual(wrapped(alreadyOurs), { action: 'ignore' });
-    assert.deepEqual(
-      classifyWorkerTarget('blob:https://www.twitch.tv/own', undefined, alreadyOurs),
-      { action: 'ignore' },
-    );
+    assert.deepEqual(classifyWorkerTarget('blob:https://www.twitch.tv/own', alreadyOurs), {
+      action: 'ignore',
+    });
   });
 });

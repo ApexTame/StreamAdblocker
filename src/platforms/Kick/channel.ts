@@ -1,13 +1,8 @@
 export const KICK_BASE_URL = 'https://kick.com';
 
-export type KickRoute =
-  | { kind: 'channel'; channelSlug: string }
-  | { kind: 'vod'; channelSlug: string; videoId: string }
-  | { kind: 'clip'; channelSlug: string; clipId: string }
-  | { kind: 'event'; channelSlug: string; eventId: string }
-  | { kind: 'popout'; channelSlug: string }
-  | { kind: 'dashboard'; channelSlug: '' }
-  | { kind: 'unknown'; channelSlug: '' };
+type KickRoute =
+  | { kind: 'channel' | 'event' | 'other'; channelSlug: string }
+  | { kind: 'vod'; channelSlug: string; videoId: string };
 
 const IGNORED_ROUTES = new Set([
   '',
@@ -21,7 +16,7 @@ const IGNORED_ROUTES = new Set([
   'subscriptions',
 ]);
 
-const UNKNOWN_ROUTE: KickRoute = { kind: 'unknown', channelSlug: '' };
+const UNKNOWN_ROUTE: KickRoute = { kind: 'other', channelSlug: '' };
 
 export function isKickUrl(value: string): boolean {
   return /^https:\/\/(?:[\w-]+\.)*kick\.com\//.test(value);
@@ -44,45 +39,26 @@ export function normalizeKickChannelSlug(value: string): string | undefined {
 }
 
 export function getKickRoute(pathname: string, search = '', hostname = 'kick.com'): KickRoute {
-  if (hostname === 'dashboard.kick.com') {
-    return { kind: 'dashboard', channelSlug: '' };
-  }
-
-  if (pathname === '/' || pathname === '') return UNKNOWN_ROUTE;
-
+  if (hostname === 'dashboard.kick.com') return UNKNOWN_ROUTE;
   const [first = '', second = '', third = ''] = pathname.split('/').filter(Boolean);
 
   if (first === 'popout' && second && third === 'chat') {
-    return { kind: 'popout', channelSlug: second };
+    return { kind: 'other', channelSlug: second };
   }
 
   if (first === 'events') {
     const channelSlug = search ? (new URLSearchParams(search).get('c')?.trim() ?? '') : '';
-    return second && channelSlug ? { kind: 'event', channelSlug, eventId: second } : UNKNOWN_ROUTE;
+    return second && channelSlug ? { kind: 'event', channelSlug } : UNKNOWN_ROUTE;
   }
 
-  if (first === 'clip' && second) {
-    return { kind: 'clip', channelSlug: '', clipId: second };
-  }
-
+  if (first === 'clip' && second) return UNKNOWN_ROUTE;
   if (first && second === 'videos' && third) {
     return { kind: 'vod', channelSlug: first, videoId: third };
   }
-
-  if (first && second === 'clips' && third) {
-    return { kind: 'clip', channelSlug: first, clipId: third };
+  if ((second === 'clips' && third) || (search && new URLSearchParams(search).get('clip'))) {
+    return { kind: 'other', channelSlug: first };
   }
-
-  const clipId = search ? new URLSearchParams(search).get('clip') : null;
-  if (first && clipId) {
-    return { kind: 'clip', channelSlug: first, clipId };
-  }
-
-  if (!IGNORED_ROUTES.has(first)) {
-    return { kind: 'channel', channelSlug: first };
-  }
-
-  return UNKNOWN_ROUTE;
+  return IGNORED_ROUTES.has(first) ? UNKNOWN_ROUTE : { kind: 'channel', channelSlug: first };
 }
 
 export function kickChannelFromUrl(value: string): string | undefined {

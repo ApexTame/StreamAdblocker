@@ -4,8 +4,7 @@
     "action": { "type": "block" },
     "condition": {
       "initiatorDomains": ["youtube.com", "youtube-nocookie.com"],
-      "urlFilter": "||youtube.com/get_midroll_info",
-      "excludedResourceTypes": ["main_frame"]
+      "urlFilter": "||youtube.com/get_midroll_info"
     }
   },
   {

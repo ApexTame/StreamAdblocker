@@ -3,11 +3,7 @@ import {
   isYouTubeChatOrLogUrl,
   type YouTubeRequestKind,
 } from '../../../api/YouTube/endpoints.ts';
-import {
-  pruneYouTubeDynamicObject,
-  rewriteYouTubeJsonText,
-  type RewriteOptions,
-} from '../../../api/YouTube/prune.ts';
+import { pruneYouTubeDynamicObject, rewriteYouTubeJsonText } from '../../../api/YouTube/prune.ts';
 import { createJsonObjectRewriter } from '../../../api/YouTube/watchStream.ts';
 import { dispatchXhrEvents, overrideXhr } from '../../../shared/xhr.ts';
 import { youtubeIdFromUrl } from '../channel.ts';
@@ -15,18 +11,18 @@ import {
   installYouTubeJsonParseHook,
   installYouTubePromiseGuard,
   proxyApply,
+  rewriteOptions,
 } from './initialDataHook.ts';
-import type { YouTubeHookContext, YouTubeRuntimeConfig } from './types.ts';
+import type { Realm, YouTubeHookContext, YouTubeRuntimeConfig } from './types.ts';
 
 const STRIP_RESPONSE_HEADERS = ['content-length', 'content-encoding', 'etag', 'content-range'];
-const hookedRealms = new WeakSet<Window>();
+const hookedRealms = new WeakSet<Realm>();
 
-function replaceResponseBody(realm: Window, response: Response, body: BodyInit): Response {
-  const realmGlobal = realm as unknown as typeof globalThis;
-  const headers = new realmGlobal.Headers(response.headers);
+function replaceResponseBody(realm: Realm, response: Response, body: BodyInit): Response {
+  const headers = new realm.Headers(response.headers);
   for (const name of STRIP_RESPONSE_HEADERS) headers.delete(name);
 
-  const rebuilt = new realmGlobal.Response(body, {
+  const rebuilt = new realm.Response(body, {
     headers,
     status: response.status,
     statusText: response.statusText,
@@ -49,14 +45,13 @@ function replaceResponseBody(realm: Window, response: Response, body: BodyInit):
 }
 
 function streamRewrittenBody(
-  realm: Window,
+  realm: Realm,
   body: ReadableStream<Uint8Array<ArrayBuffer>>,
   rewrite: (text: string) => string | undefined,
 ): ReadableStream<Uint8Array> {
-  const realmGlobal = realm as unknown as typeof globalThis;
   const rewriter = createJsonObjectRewriter(rewrite);
   return body.pipeThrough(
-    new realmGlobal.TransformStream<Uint8Array, Uint8Array>({
+    new realm.TransformStream<Uint8Array, Uint8Array>({
       transform(chunk, controller) {
         for (const part of rewriter.push(chunk)) controller.enqueue(part);
       },
@@ -111,30 +106,10 @@ function setResponse(
   }
 }
 
-function rewriteOptions(ctx: YouTubeHookContext): RewriteOptions {
-  return {
-    ...ctx.getConfig(),
-    allowsAds: ctx.allowsAds,
-    adFreeVideos: ctx.adFreeVideos,
-    activeVideoId: ctx.activeVideoId?.(),
-    creditedAdIds: ctx.creditedAdIds,
-  };
-}
-
 function cleanResponse(parsed: unknown, url: string, ctx: YouTubeHookContext): unknown {
   ctx.onProfile(parsed);
-  const { source, savedSec } = pruneYouTubeDynamicObject(
-    parsed,
-    rewriteOptions(ctx),
-    url,
-    location.href,
-  );
-  if (source) {
-    ctx.onBlocked({
-      source,
-      ...(savedSec ? { savedSec } : {}),
-    });
-  }
+  const { source, savedSec } = pruneYouTubeDynamicObject(parsed, rewriteOptions(ctx), url);
+  if (source) ctx.onBlocked({ source, savedSec });
   return parsed;
 }
 
@@ -157,32 +132,28 @@ function attachXhrRewrite(xhr: XMLHttpRequest, request: XhrRequest, ctx: YouTube
     if (!rewritten) return;
     const { text, prunedCount, savedSec } = rewritten;
     if (setResponse(xhr, request, text) && prunedCount > 0) {
-      ctx.onBlocked({
-        source: 'video',
-        ...(savedSec ? { savedSec } : {}),
-      });
+      ctx.onBlocked({ source: 'video', savedSec });
     }
   };
   xhr.addEventListener('readystatechange', onReady, true);
   request.cleanup = () => xhr.removeEventListener('readystatechange', onReady, { capture: true });
 }
 
-function installFetchHook(realm: Window, ctx: YouTubeHookContext): void {
-  const realmGlobal = realm as unknown as typeof globalThis;
+function installFetchHook(realm: Realm, ctx: YouTubeHookContext): void {
   const nativeFetch = realm.fetch;
   if (typeof nativeFetch !== 'function') return;
 
   realm.fetch = proxyApply(nativeFetch, async (target, thisArg, args) => {
     const [input] = args;
     const rawUrl =
-      input instanceof realmGlobal.Request || input instanceof Request ? input.url : String(input);
+      input instanceof realm.Request || input instanceof Request ? input.url : String(input);
     const config = ctx.getConfig();
     const base = location.href;
     const kind = config.video || config.banners ? classifyYouTubeRequest(rawUrl, base) : 'none';
 
     if (shouldBlockAd(kind, config) && !ctx.isVideoAllowed(youtubeIdFromUrl(base))) {
       ctx.onBlocked({ source: config.video ? 'video' : 'banners' });
-      return new realmGlobal.Response('', { status: 200 });
+      return new realm.Response('', { status: 200 });
     }
 
     const response = await Reflect.apply(target, thisArg ?? realm, args);
@@ -204,10 +175,7 @@ function installFetchHook(realm: Window, ctx: YouTubeHookContext): void {
       if (rewritten && rewritten.prunedCount > 0) {
         if (!reported) {
           reported = true;
-          ctx.onBlocked({
-            source: 'video',
-            ...(rewritten.savedSec ? { savedSec: rewritten.savedSec } : {}),
-          });
+          ctx.onBlocked({ source: 'video', savedSec: rewritten.savedSec });
         } else if (rewritten.savedSec) {
           ctx.onBlocked({ source: 'video', savedSec: rewritten.savedSec, timeOnly: true });
         }
@@ -234,14 +202,13 @@ function installFetchHook(realm: Window, ctx: YouTubeHookContext): void {
   });
 }
 
-function installResponseJsonHook(realm: Window, ctx: YouTubeHookContext): void {
-  const realmGlobal = realm as unknown as typeof globalThis;
-  const nativeResponseJson = realmGlobal.Response?.prototype?.json;
+function installResponseJsonHook(realm: Realm, ctx: YouTubeHookContext): void {
+  const nativeResponseJson = realm.Response?.prototype?.json;
   if (typeof nativeResponseJson !== 'function') return;
 
   // Hook Response.prototype.json so cached or newly-renamed YouTube endpoints are pruned
   // dynamically when parsed via response.json().
-  realmGlobal.Response.prototype.json = proxyApply(nativeResponseJson, (target, thisArg, args) => {
+  realm.Response.prototype.json = proxyApply(nativeResponseJson, (target, thisArg, args) => {
     const promise = Reflect.apply(target, thisArg, args);
     const responseUrl =
       thisArg && typeof thisArg === 'object' && 'url' in thisArg && typeof thisArg.url === 'string'
@@ -252,13 +219,12 @@ function installResponseJsonHook(realm: Window, ctx: YouTubeHookContext): void {
   });
 }
 
-function installXhrHook(realm: Window, ctx: YouTubeHookContext): void {
-  const realmGlobal = realm as unknown as typeof globalThis;
-  const xhrProto = realmGlobal.XMLHttpRequest?.prototype;
+function installXhrHook(realm: Realm, ctx: YouTubeHookContext): void {
+  const xhrProto = realm.XMLHttpRequest?.prototype;
   if (!xhrProto) return;
 
   const isXhr = (value: unknown): value is XMLHttpRequest =>
-    value instanceof realmGlobal.XMLHttpRequest || value instanceof XMLHttpRequest;
+    value instanceof realm.XMLHttpRequest || value instanceof XMLHttpRequest;
 
   xhrProto.open = proxyApply(xhrProto.open, (target, thisArg, args) => {
     if (isXhr(thisArg)) {
@@ -282,7 +248,7 @@ function installXhrHook(realm: Window, ctx: YouTubeHookContext): void {
       const config = ctx.getConfig();
       if (request.kind === 'ad' || request.kind === 'videoAd') {
         if (request.cleanup) {
-          throw new realmGlobal.DOMException('Request already sent', 'InvalidStateError');
+          throw new realm.DOMException('Request already sent', 'InvalidStateError');
         }
         if (
           shouldBlockAd(request.kind, config) &&
@@ -291,7 +257,7 @@ function installXhrHook(realm: Window, ctx: YouTubeHookContext): void {
         ) {
           ctx.onBlocked({ source: config.video ? 'video' : 'banners' });
           queueMicrotask(() =>
-            dispatchXhrEvents(thisArg, () => requests.get(thisArg) === request, realmGlobal),
+            dispatchXhrEvents(thisArg, () => requests.get(thisArg) === request, realm),
           );
           return;
         }
@@ -307,7 +273,7 @@ function installXhrHook(realm: Window, ctx: YouTubeHookContext): void {
   });
 }
 
-function installRealmNetworkHooks(realm: Window, ctx: YouTubeHookContext): void {
+function installRealmNetworkHooks(realm: Realm, ctx: YouTubeHookContext): void {
   installFetchHook(realm, ctx);
   installResponseJsonHook(realm, ctx);
   installXhrHook(realm, ctx);

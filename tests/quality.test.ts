@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildUsherUrl } from '../src/api/Twitch/gql.ts';
-import { closestVariant, variants, resolveMedia } from '../src/platforms/Twitch/playback/hls.ts';
+import { closestVariant, variants } from '../src/platforms/Twitch/playback/hls/manifest.ts';
+import { resolveMedia } from '../src/platforms/Twitch/playback/hls/rewrite.ts';
 
 const cdn = 'https://test.playlist.ttvnw.net/';
 const master = 'https://usher.ttvnw.net/channel/hls/demo.m3u8';

@@ -7,10 +7,11 @@ import {
   pruneYouTubeDynamicObject,
   pruneYouTubeFeedPayload,
   pruneYouTubeParsedText,
+  type RewriteOptions,
 } from '../../../api/YouTube/prune.ts';
 import { addBounded } from '../../../shared/bounded.ts';
 import { isYouTubePremiumUser } from './playerShield.ts';
-import type { YouTubeHookContext } from './types.ts';
+import type { Realm, YouTubeHookContext } from './types.ts';
 
 const nativeFnToString = Function.prototype.toString;
 const noop = (): undefined => undefined;
@@ -23,16 +24,12 @@ export function proxyApply<T extends (...args: never[]) => unknown>(
   return new Proxy(target, { apply: handler });
 }
 
-function trapWindowProperty(
-  realm: Window,
-  name: string,
-  transform: (value: unknown) => unknown,
-): void {
-  const scope = realm as unknown as Record<string, unknown>;
+function trapWindowProperty(name: string, transform: (value: unknown) => unknown): void {
+  const scope = window as unknown as Record<string, unknown>;
   let current: unknown = name in scope ? transform(scope[name]) : undefined;
 
   try {
-    Object.defineProperty(realm, name, {
+    Object.defineProperty(window, name, {
       configurable: true,
       enumerable: true,
       get() {
@@ -59,12 +56,11 @@ function isAbnormalityCallback(fn: unknown): boolean {
 
 // Neutralizes YouTube's async onAbnormalityDetected check (which swaps the visible player to
 // "Something went wrong. Please try again later." even while video audio continues playing).
-export function installYouTubePromiseGuard(realm: Window, ctx: YouTubeHookContext): void {
-  const realmGlobal = realm as unknown as typeof globalThis;
-  const nativeThen = realmGlobal.Promise?.prototype?.then;
+export function installYouTubePromiseGuard(realm: Realm, ctx: YouTubeHookContext): void {
+  const nativeThen = realm.Promise?.prototype?.then;
   if (typeof nativeThen !== 'function') return;
 
-  realmGlobal.Promise.prototype.then = proxyApply(nativeThen, (target, thisArg, args) => {
+  realm.Promise.prototype.then = proxyApply(nativeThen, (target, thisArg, args) => {
     if (ctx.getConfig().video) {
       if (isAbnormalityCallback(args[0])) args[0] = noop;
       if (isAbnormalityCallback(args[1])) args[1] = noop;
@@ -73,11 +69,10 @@ export function installYouTubePromiseGuard(realm: Window, ctx: YouTubeHookContex
   });
 }
 
-export function installYouTubeJsonParseHook(realm: Window, ctx: YouTubeHookContext): void {
-  const realmGlobal = realm as unknown as typeof globalThis;
-  const nativeParse = realmGlobal.JSON.parse;
+export function installYouTubeJsonParseHook(realm: Realm, ctx: YouTubeHookContext): void {
+  const nativeParse = realm.JSON.parse;
 
-  realmGlobal.JSON.parse = proxyApply(nativeParse, (target, thisArg, args) => {
+  realm.JSON.parse = proxyApply(nativeParse, (target, thisArg, args) => {
     const parsed = Reflect.apply(target, thisArg, args);
     const raw = args[0];
     // Skip scanning entire feeds for a player profile. A reviver can return arbitrary objects.
@@ -88,15 +83,15 @@ export function installYouTubeJsonParseHook(realm: Window, ctx: YouTubeHookConte
     ) {
       ctx.onProfile(parsed);
     }
-    if (pruneYouTubeParsedText(parsed, ctx.getConfig()).changed) {
+    if (pruneYouTubeParsedText(parsed, ctx.getConfig())) {
       ctx.onBlocked({ source: 'banners' });
     }
     return parsed;
   });
 
-  const nativeStringify = realmGlobal.JSON.stringify;
-  realmGlobal.JSON.stringify = proxyApply(nativeStringify, (target, thisArg, args) => {
-    if (ctx.getConfig().video && ctx.getRecoveryMode() !== 'plain') {
+  const nativeStringify = realm.JSON.stringify;
+  realm.JSON.stringify = proxyApply(nativeStringify, (target, thisArg, args) => {
+    if (ctx.getConfig().video && ctx.recoveryMode !== 'plain') {
       const videoId = readRequestedVideoId(args[0]);
       const tagged = ctx.isVideoAllowed(videoId) ? args[0] : withNoAdsRequest(args[0]);
       if (tagged !== args[0] && !isYouTubePremiumUser()) {
@@ -110,41 +105,39 @@ export function installYouTubeJsonParseHook(realm: Window, ctx: YouTubeHookConte
   });
 }
 
-export function installYouTubeInitialDataHook(
-  ctx: YouTubeHookContext,
-  realm: Window = window,
-): void {
+export function rewriteOptions(ctx: YouTubeHookContext): RewriteOptions {
+  return {
+    ...ctx.getConfig(),
+    allowsAds: ctx.allowsAds,
+    adFreeVideos: ctx.adFreeVideos,
+    activeVideoId: ctx.activeVideoId?.(),
+    creditedAdIds: ctx.creditedAdIds,
+  };
+}
+
+export function installYouTubeInitialDataHook(ctx: YouTubeHookContext): void {
   const clean = (value: unknown, player: boolean): unknown => {
     if (!value || typeof value !== 'object') return value;
     if (player) ctx.onProfile(value);
-    const { video, banners } = ctx.getConfig();
-    const { source, savedSec } = pruneYouTubeDynamicObject(value, {
-      video,
-      banners: false,
-      allowsAds: ctx.allowsAds,
-      adFreeVideos: ctx.adFreeVideos,
-      activeVideoId: ctx.activeVideoId?.(),
-      creditedAdIds: ctx.creditedAdIds,
-    });
+    const options = rewriteOptions(ctx);
+    const { source, savedSec } = pruneYouTubeDynamicObject(value, { ...options, banners: false });
     if (player && source) {
       const profile = extractYouTubePlayerProfile(value);
       if (profile) {
-        ctx.setInitialAdVideoId(profile.id);
+        ctx.initialAdVideoId = profile.id;
         addBounded(ctx.adFreeVideos, profile.id, 32);
       }
     }
-    if (source) ctx.onBlocked({ source, ...(savedSec ? { savedSec } : {}) });
-    if (banners) {
-      const feed = player
-        ? pruneYouTubeParsedText(value, { video, banners })
-        : pruneYouTubeFeedPayload(value);
-      if (feed.changed) ctx.onBlocked({ source: 'banners' });
+    if (source) ctx.onBlocked({ source, savedSec });
+    if (options.banners) {
+      const feed = player ? pruneYouTubeParsedText(value, options) : pruneYouTubeFeedPayload(value);
+      if (feed) ctx.onBlocked({ source: 'banners' });
     }
     return value;
   };
 
-  trapWindowProperty(realm, 'ytInitialPlayerResponse', (value) => clean(value, true));
-  trapWindowProperty(realm, 'ytInitialData', (value) => clean(value, false));
-  installYouTubePromiseGuard(realm, ctx);
-  installYouTubeJsonParseHook(realm, ctx);
+  trapWindowProperty('ytInitialPlayerResponse', (value) => clean(value, true));
+  trapWindowProperty('ytInitialData', (value) => clean(value, false));
+  installYouTubePromiseGuard(window, ctx);
+  installYouTubeJsonParseHook(window, ctx);
 }

@@ -392,12 +392,7 @@ await context.route('https://**/*', async (route) => {
       return tokenResponse(JSON.stringify({ channel: login, hide_ads: true }), 'sig-sub');
     }
     const headers = req.headers();
-    if (
-      operationName === 'PlaybackAccessToken' &&
-      login === 'demo' &&
-      playerType &&
-      !headers.authorization?.includes('backup-check')
-    ) {
+    if (operationName === 'PlaybackAccessToken' && login === 'demo' && playerType) {
       capturedPageTokenReq ??= {
         playerType,
         hasDeviceId: Boolean(headers['x-device-id'] || headers['device-id']),
@@ -517,7 +512,7 @@ try {
   await page.addInitScript(() => {
     globalThis.addEventListener('message', ({ data }) => {
       if (data?.twitchAdblockerSettings)
-        globalThis.streamEnabled = data.twitchAdblockerSettings.stream;
+        globalThis.streamEnabled = !data.twitchAdblockerSettings.paused;
     });
   });
   const waitForStream = (enabled) =>
@@ -1104,7 +1099,6 @@ try {
   await peacockPage.close();
   assert.equal((await readTimeSaved())?.peacock, 0);
 
-  await openOptions('Peacock');
   await checkPlatformToggle('peacock');
 
   // YouTube player JSON pruning, Shorts ad filtering, ytInitialPlayerResponse trap, cosmetic CSS, and badge.

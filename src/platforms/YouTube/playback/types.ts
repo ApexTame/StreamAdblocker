@@ -1,3 +1,5 @@
+export type Realm = Window & typeof globalThis;
+
 export interface YouTubeRuntimeConfig {
   video: boolean;
   banners: boolean;
@@ -5,7 +7,7 @@ export interface YouTubeRuntimeConfig {
 
 export interface YouTubeBlockEvent {
   source: 'video' | 'banners';
-  savedSec?: number;
+  savedSec?: number | undefined;
   timeOnly?: boolean;
 }
 
@@ -25,9 +27,7 @@ export interface YouTubeHookContext {
   creditedAdIds?: Set<string>;
   onBlocked: (event: YouTubeBlockEvent) => void;
   onProfile: (payload: unknown) => void;
-  getRecoveryMode: () => YouTubeRecoveryMode | undefined;
-  setRecoveryMode: (mode: YouTubeRecoveryMode | undefined) => void;
+  recoveryMode: YouTubeRecoveryMode | undefined;
   /** Video whose ads were removed from the page's inline player response. */
-  getInitialAdVideoId: () => string | undefined;
-  setInitialAdVideoId: (videoId: string) => void;
+  initialAdVideoId: string | undefined;
 }

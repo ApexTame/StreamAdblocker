@@ -8,7 +8,10 @@ import {
   type GqlHeaders,
   type GqlTransport,
 } from '../../../api/Twitch/gql.ts';
-import { closestVariant, isCleanBackup, resolveMedia, variants, type Variant } from './hls.ts';
+import { untilAborted } from '../../../shared/abort.ts';
+import { isCleanBackup } from './hls/ads.ts';
+import { closestVariant, variants, type Variant } from './hls/manifest.ts';
+import { resolveMedia } from './hls/rewrite.ts';
 
 export interface BackupCandidate {
   id: string;
@@ -151,19 +154,6 @@ function pickBestResult(results: BackupResult[], target: Variant) {
 
     return b.variant.height - a.variant.height || b.variant.fps - a.variant.fps;
   })[0];
-}
-
-export function untilAborted<T>(
-  task: Promise<T>,
-  signal?: AbortSignal | null,
-): Promise<T | undefined> {
-  if (!signal) return task;
-  return new Promise((resolve, reject) => {
-    const abort = () => resolve(undefined);
-    if (signal.aborted) abort();
-    else signal.addEventListener('abort', abort, { once: true });
-    task.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
-  });
 }
 
 async function raceCandidates(

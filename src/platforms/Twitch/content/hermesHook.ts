@@ -12,56 +12,30 @@ export function installHermesObserver({
   shouldTrack,
   onActivity,
 }: HermesObserverOptions): () => number {
-  let active:
-    | {
-        channel: string;
-        durationSec: number;
-        startedAt: number;
-        endsAt: number;
-        creditedSec: number;
-        heartbeat: number;
-        endTimer: number;
-      }
-    | undefined;
+  let active: { channel: string; endsAt: number; stop: () => number } | undefined;
 
-  function clear(emitIdle = false, creditElapsed = false): number {
-    if (!active) return 0;
-    const { channel, durationSec, startedAt, creditedSec, heartbeat, endTimer } = active;
-    window.clearInterval(heartbeat);
-    window.clearTimeout(endTimer);
+  function clear(): number {
+    const credited = active?.stop() ?? 0;
     active = undefined;
-    if (emitIdle) {
-      const elapsed = creditElapsed
-        ? Math.min(durationSec, Math.max(0, (performance.now() - startedAt) / 1_000))
-        : creditedSec;
-      const savedSec = Math.max(0, elapsed - creditedSec);
-      onActivity({
-        id: channel,
-        state: 'idle',
-        ...(savedSec > 0 ? { savedSec } : {}),
-      });
-      return creditedSec + savedSec;
-    }
-    return creditedSec;
+    return credited;
   }
 
   function start(channel: string, durationSec: number): void {
     const startedAt = performance.now();
     // Ignore duplicate commercial deliveries while a break is already active on this channel.
-    if (active && active.channel === channel && startedAt < active.endsAt) return;
+    if (active?.channel === channel && startedAt < active.endsAt) return;
     clear();
     const endsAt = startedAt + durationSec * 1_000;
-    const pulse = (credit: boolean) => {
-      if (getChannel() !== channel || !shouldTrack(channel)) {
-        clear(true, credit);
+    let creditedSec = 0;
+    const pulse = (now = performance.now(), ending = false) => {
+      const elapsed = Math.min(durationSec, Math.max(0, (now - startedAt) / 1_000));
+      const savedSec = Math.max(0, elapsed - creditedSec);
+      creditedSec += savedSec;
+      const credit = savedSec > 0 ? { savedSec } : {};
+      if (ending || getChannel() !== channel || !shouldTrack(channel)) {
+        clear();
+        onActivity({ id: channel, state: 'idle', ...credit });
         return;
-      }
-      const now = performance.now();
-      let savedSec = 0;
-      if (credit && active) {
-        const elapsed = Math.min(durationSec, Math.max(0, (now - startedAt) / 1_000));
-        savedSec = Math.max(0, elapsed - active.creditedSec);
-        if (savedSec > 0) active.creditedSec = elapsed;
       }
       onActivity({
         id: channel,
@@ -70,13 +44,21 @@ export function installHermesObserver({
         adType: 'commercial',
         quality: 'HD',
         remainingSec: Math.max(0, (endsAt - now) / 1_000),
-        ...(savedSec > 0 ? { savedSec } : {}),
+        ...credit,
       });
     };
-    const heartbeat = window.setInterval(() => pulse(true), 8_000);
-    const endTimer = window.setTimeout(() => clear(true, true), durationSec * 1_000);
-    active = { channel, durationSec, startedAt, endsAt, creditedSec: 0, heartbeat, endTimer };
-    pulse(false);
+    const heartbeat = window.setInterval(pulse, 8_000);
+    const endTimer = window.setTimeout(() => pulse(performance.now(), true), durationSec * 1_000);
+    active = {
+      channel,
+      endsAt,
+      stop() {
+        window.clearInterval(heartbeat);
+        window.clearTimeout(endTimer);
+        return creditedSec;
+      },
+    };
+    pulse(startedAt);
   }
 
   // Passively observe Twitch Hermes commercial notifications so ad breaks prevented

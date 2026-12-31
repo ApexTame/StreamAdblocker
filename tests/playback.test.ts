@@ -14,14 +14,12 @@ import { fetchTwitchChannelProfile, inspectGqlResponse } from '../src/api/Twitch
 import { createBackupPool } from '../src/platforms/Twitch/playback/backups.ts';
 import { blankSegmentResponse } from '../src/platforms/Twitch/playback/blank.ts';
 import {
-  archiveWindow,
   blankAdSegments,
   detectAds,
   isCleanBackup,
-  playlistKey,
-  resolveMedia,
-  streamFromUrl,
-} from '../src/platforms/Twitch/playback/hls.ts';
+} from '../src/platforms/Twitch/playback/hls/ads.ts';
+import { playlistKey, streamFromUrl } from '../src/platforms/Twitch/playback/hls/manifest.ts';
+import { archiveWindow, resolveMedia } from '../src/platforms/Twitch/playback/hls/rewrite.ts';
 import { filterPlaylists } from '../src/platforms/Twitch/playback/playback.ts';
 import { recovery } from '../src/platforms/Twitch/playback/recovery.ts';
 import { isActivity, type Activity } from '../src/shared/types.ts';
@@ -1245,11 +1243,7 @@ test('a token falls back to the full query unless Twitch is unavailable or limit
           data: { streamPlaybackAccessToken: { value: 'full', signature: 'sig' } },
         });
       };
-      // The page answers the worker with the parsed result.
-      const transport = async (body: string) => ({
-        status: 200,
-        body: JSON.stringify(await postGql(request, JSON.parse(body), {}, {})),
-      });
+      const transport = async (body: string) => postGql(request, JSON.parse(body), {}, {});
       const token = await fetchAccessToken(request, 'demo', hd, {}, relay ? { transport } : {});
       assert.deepEqual(token, expected);
       assert.equal(calls, expected ? 2 : 1);
@@ -1265,10 +1259,10 @@ test('only confirmed archive absence suppresses an immediate retry', async (t) =
     channel: 'demo',
     getHeaders: () => ({}),
     gqlTransport: async (body) => {
-      if (!body.includes('videos(')) return { status: 200, body: JSON.stringify(vodToken) };
+      if (!body.includes('videos(')) return vodToken;
       lookups++;
       if (lookups === 1) return;
-      return { status: 200, body: JSON.stringify(recordings(lookups > 2)) };
+      return recordings(lookups > 2);
     },
     request: async (input, init) => {
       if (new URL(String(input)).hostname === 'usher.ttvnw.net') {
@@ -1882,7 +1876,8 @@ test('a prepared load that hangs is dropped, but a slow one has time for every s
 function pictureByPictureFixture(heights: readonly (480 | 720 | 1080)[], extraHd = 0) {
   const events: Activity[] = [];
   const anonSessions = new Set<string>();
-  const sessionHeaders = {
+  const capturedHeaders = {
+    'Client-Version': '2',
     Authorization: 'OAuth user-session',
     'X-Device-Id': 'dev-123',
     'Device-ID': 'alias',
@@ -1929,7 +1924,7 @@ function pictureByPictureFixture(heights: readonly (480 | 720 | 1080)[], extraHd
         }
         if (body.variables.platform === 'ps4') {
           const headers = new Headers(init?.headers);
-          anonHeaderNames.push(Object.keys(sessionHeaders).filter((name) => headers.has(name)));
+          anonHeaderNames.push(Object.keys(capturedHeaders).filter((name) => headers.has(name)));
         }
         return state.token(body.variables);
       }
@@ -1980,7 +1975,7 @@ function pictureByPictureFixture(heights: readonly (480 | 720 | 1080)[], extraHd
       return new Response('not found', { status: 404 });
     },
     {
-      getGqlHeaders: () => ({ ...sessionHeaders }),
+      getGqlHeaders: () => ({ ...capturedHeaders }),
       candidates: [
         hd,
         { id: 'site@ps4:anon', playerType: 'site', platform: 'ps4', hd: true, anonymous: true },
@@ -2271,7 +2266,7 @@ test('retries a stale anonymous session before using picture-by-picture', async 
   assert.deepEqual(state.pbpRequests, []);
   assert.equal(events.at(-1)?.quality, 'HD');
   assert.equal(sessionCount(), 2);
-  assert.deepEqual(anonHeaderNames, [[], []]);
+  assert.deepEqual(anonHeaderNames, [['Client-Version'], ['Client-Version']]);
 });
 
 test('a 480p bridge finishes a slow HD load without reopening dirty sessions', async (t) => {
@@ -3105,7 +3100,7 @@ test('parseCommercialEvent extracts Hermes/PubSub ad break durations and ignores
       pubsub: JSON.stringify({ type: 'commercial', length: 180, scheduled: true }),
     },
   });
-  assert.deepEqual(parseCommercialEvent(hermes), { durationSec: 180, subscriptionId: 'sub-1' });
+  assert.deepEqual(parseCommercialEvent(hermes), { durationSec: 180 });
 
   const clamped = JSON.stringify({ type: 'commercial', length: 999 });
   assert.deepEqual(parseCommercialEvent(clamped), { durationSec: 300 });
@@ -3254,16 +3249,17 @@ test('blankAdSegments trims stale leading prerolls, strips EXT-X-START, and serv
     ],
   );
 
-  const tsBlank = blankSegmentResponse(
-    'https://cdn.cloudfront.hls.ttvnw.net/v1/segment/CuIC_extensionless_token',
-  );
+  const responses: Response[] = [];
+  const ads = '#EXTM3U\n#EXTINF:2,Amazon|ad1\nextensionless\n#EXTINF:2,Amazon|ad2\nad2.m4s';
+  blankAdSegments(ads, base, (_, format) => responses.push(blankSegmentResponse(format)));
+  const [tsBlank, mp4Blank] = responses;
+  assert.ok(tsBlank && mp4Blank);
   assert.equal(tsBlank.headers.get('content-type'), 'video/mp2t');
   const tsBytes = new Uint8Array(await tsBlank.arrayBuffer());
   assert.equal(tsBytes.length, 376);
   assert.equal(tsBytes[0], 0x47);
   assert.equal(tsBytes[188], 0x47);
 
-  const mp4Blank = blankSegmentResponse('https://cdn.cloudfront.hls.ttvnw.net/v1/segment/ad1.m4s');
   assert.equal(mp4Blank.headers.get('content-type'), 'video/mp4');
   const mp4 = Buffer.from(await mp4Blank.arrayBuffer());
   assert.equal(mp4.toString('ascii', 4, 8), 'ftyp');
@@ -3271,7 +3267,7 @@ test('blankAdSegments trims stale leading prerolls, strips EXT-X-START, and serv
   assert.equal(mp4.toString('ascii', nextBox + 4, nextBox + 8), 'moov');
   assert.ok(nextBox + mp4.readUInt32BE(nextBox) <= mp4.length);
 
-  const mappedFormats: Array<[string, string | undefined]> = [];
+  const mappedFormats: Array<[string, string]> = [];
   const mappedAd = [
     '#EXTM3U',
     '#EXT-X-VERSION:6',
@@ -3451,7 +3447,6 @@ test('Twitch recovery counts known SSAI segment and planned CSAI durations once 
   assert.equal(events.at(-1)?.source, 'backup');
   assert.equal(events.at(-1)?.savedSec, 2);
 
-  // Ending the break clears seen segments so a future break can credit again.
   for (let i = 0; i < 3; i++) {
     t.mock.timers.tick(3_000);
     state.native = windowAt(30 + i);

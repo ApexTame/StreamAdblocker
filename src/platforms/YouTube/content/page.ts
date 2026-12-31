@@ -1,9 +1,9 @@
 import { extractYouTubePlayerProfile } from '../../../api/YouTube/profile.ts';
 import { setBounded } from '../../../shared/bounded.ts';
-import { savePageCache } from '../../../shared/pageCache.ts';
+import { readPageCache, savePageCache } from '../../../shared/pageCache.ts';
 import { createPageSettingsReader } from '../../../shared/pageSettings.ts';
 import { readPauseHint } from '../../../shared/pause.ts';
-import { asRecord, isRecord } from '../../../shared/record.ts';
+import { isRecord } from '../../../shared/record.ts';
 import type { Activity } from '../../../shared/types.ts';
 import { isYouTubeCreatorId, youtubeIdFromUrl } from '../channel.ts';
 import { installYouTubeInitialDataHook } from '../playback/initialDataHook.ts';
@@ -12,7 +12,6 @@ import { startYouTubePlayerShield } from '../playback/playerShield.ts';
 import type {
   YouTubeBlockEvent,
   YouTubeHookContext,
-  YouTubeRecoveryMode,
   YouTubeRuntimeConfig,
 } from '../playback/types.ts';
 
@@ -23,25 +22,17 @@ const DEFAULT_CONFIG = { video: true, banners: true };
 const PAUSED_CONFIG = { video: false, banners: false };
 
 function readCachedConfig(): YouTubeRuntimeConfig {
-  try {
-    const raw = window.localStorage.getItem(CONFIG_CACHE_KEY);
-    if (!raw) return DEFAULT_CONFIG;
-    const parsed = asRecord(JSON.parse(raw));
-    return {
-      video: typeof parsed?.video === 'boolean' ? parsed.video : DEFAULT_CONFIG.video,
-      banners: typeof parsed?.banners === 'boolean' ? parsed.banners : DEFAULT_CONFIG.banners,
-    };
-  } catch {
-    return DEFAULT_CONFIG;
-  }
+  const parsed = readPageCache(CONFIG_CACHE_KEY);
+  return {
+    video: typeof parsed?.video === 'boolean' ? parsed.video : DEFAULT_CONFIG.video,
+    banners: typeof parsed?.banners === 'boolean' ? parsed.banners : DEFAULT_CONFIG.banners,
+  };
 }
 
 function installYouTubePage(): void {
   const state = {
     config: readCachedConfig(),
     paused: readPauseHint() > 0,
-    recoveryMode: undefined as YouTubeRecoveryMode | undefined,
-    initialAdVideoId: undefined as string | undefined,
     allowedCreators: new Set<string>(),
     settingsReceived: false,
     reportedId: '',
@@ -107,14 +98,8 @@ function installYouTubePage(): void {
       const profile = readProfile(payload);
       if (profile) window.postMessage({ youtubeAdblockerProfile: profile }, location.origin);
     },
-    getRecoveryMode: () => state.recoveryMode,
-    setRecoveryMode: (mode: YouTubeRecoveryMode | undefined) => {
-      state.recoveryMode = mode;
-    },
-    getInitialAdVideoId: () => state.initialAdVideoId,
-    setInitialAdVideoId: (videoId: string) => {
-      state.initialAdVideoId = videoId;
-    },
+    recoveryMode: undefined,
+    initialAdVideoId: undefined,
   };
 
   installYouTubeInitialDataHook(hookContext);
@@ -157,7 +142,7 @@ function installYouTubePage(): void {
     state.paused = next.paused;
     state.config = { video: next.video, banners: next.banners };
     const current = hookContext.getConfig();
-    if (!current.video) state.recoveryMode = undefined;
+    if (!current.video) hookContext.recoveryMode = undefined;
     if (previous.video !== current.video || previous.banners !== current.banners) shield?.refresh();
     savePageCache(CONFIG_CACHE_KEY, state.config);
   });

@@ -1,3 +1,4 @@
+import { advanceSequences } from '../../../../shared/hls.ts';
 import { MAX_AD_DURATION_SEC } from '../../../../shared/types.ts';
 import type { BlankFormat } from '../blank.ts';
 import { isMediaHost } from './manifest.ts';
@@ -110,7 +111,7 @@ export function createAdTagFilter(stitched = false) {
   };
 }
 
-export type BlankUriRegistrar = (uri: string, format?: BlankFormat) => void;
+export type BlankUriRegistrar = (uri: string, format: BlankFormat) => void;
 
 function inferSegmentFormat(uri: string, hasMap: boolean): BlankFormat {
   if (hasMap || /\.(?:m4s|mp4|cmf[av]?)(?:[?#]|$)/i.test(uri)) return 'mp4';
@@ -121,19 +122,19 @@ function registerMediaUri(
   raw: string | undefined,
   base: string,
   onBlankUri: BlankUriRegistrar,
-  format?: BlankFormat,
+  format: BlankFormat,
 ) {
   if (!raw || !URL.canParse(raw, base)) return;
   const resolved = new URL(raw, base);
   if (isMediaHost(resolved)) onBlankUri(resolved.href, format);
 }
 
-function isStitchedMarker(line: string): boolean {
+function isStitchedMarker(line: string, cls?: string): boolean {
   if (!line.startsWith('#EXT-X-DATERANGE:')) return false;
-
-  const cls = quotedAttr(line, 'CLASS');
-  const id = quotedAttr(line, 'ID');
-  return cls.startsWith('twitch-stitched') || id.startsWith('stitched-ad');
+  return (
+    (cls ?? quotedAttr(line, 'CLASS')).startsWith('twitch-stitched') ||
+    quotedAttr(line, 'ID').startsWith('stitched-ad')
+  );
 }
 
 function isAdDaterange(line: string): boolean {
@@ -142,13 +143,10 @@ function isAdDaterange(line: string): boolean {
   if (!line.startsWith('#EXT-X-DATERANGE:')) return false;
 
   const cls = quotedAttr(line, 'CLASS');
-  const id = quotedAttr(line, 'ID');
-
   return (
     cls === 'twitch-maf-ad' ||
-    cls.startsWith('twitch-stitched') ||
     cls.startsWith('twitch-ad') ||
-    id.startsWith('stitched-ad') ||
+    isStitchedMarker(line, cls) ||
     line.includes('X-TV-TWITCH-AD-') ||
     line.includes('SCTE35-OUT')
   );
@@ -165,7 +163,7 @@ function parseSegments(lines: string[]): ParsedSegment[] {
   let currentMapLine: string | undefined;
 
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!.trim();
+    const line = lines[i]!;
     if (!line) continue;
 
     if (line.startsWith('#EXT-X-MAP:')) {
@@ -251,7 +249,7 @@ function collectAdMetadata(lines: string[], segments: ParsedSegment[]) {
 
     const planned = numericAttr(line, 'PLANNED-DURATION');
     const type = ROLL_TYPE_PATTERN.exec(line)?.[1]?.toLowerCase() as RollType | undefined;
-    const isStitched = isStitchedMarker(line);
+    const isStitched = isStitchedMarker(line, cls);
     let breakEnd = Infinity;
     if (isStitched) {
       // Twitch repeats the whole pod length on each ad. Only the first anchors its end.
@@ -348,7 +346,7 @@ function collectPlannedAds(lines: string[]): PlannedAdMarker[] {
     const planned = numericAttr(line, 'PLANNED-DURATION');
     const duration =
       Number.isFinite(planned) && planned > 0 ? planned : numericAttr(line, 'DURATION');
-    if (!Number.isFinite(duration) || duration <= 0 || duration > MAX_AD_DURATION_SEC) continue;
+    if (!(duration > 0 && duration <= MAX_AD_DURATION_SEC)) continue;
     const startDate = quotedAttr(line, 'START-DATE');
     const start = Date.parse(startDate);
     const id = quotedAttr(line, 'ID') || startDate;
@@ -362,19 +360,21 @@ function collectPlannedAds(lines: string[]): PlannedAdMarker[] {
   return markers;
 }
 
+function noAds(liveSegments = 0): AdDetection {
+  return {
+    kind: 'none',
+    adSegments: [],
+    adMedia: [],
+    plannedAds: [],
+    liveSegments,
+    trailingLiveOnly: false,
+    stitched: false,
+    activeMarker: false,
+  };
+}
+
 export function detectAds(body: string): AdDetection {
-  if (!ANY_AD_HINT_RE.test(body)) {
-    return {
-      kind: 'none',
-      adSegments: [],
-      adMedia: [],
-      plannedAds: [],
-      liveSegments: 0,
-      trailingLiveOnly: false,
-      stitched: false,
-      activeMarker: false,
-    };
-  }
+  if (!ANY_AD_HINT_RE.test(body)) return noAds();
 
   const trimmed = body.split(/\r?\n/).map((line) => line.trim());
   const segments = parseSegments(trimmed);
@@ -388,11 +388,7 @@ export function detectAds(body: string): AdDetection {
     const uri = trimmed[seg.uriLine]!;
     if (TITLE_AD_PATTERN.test(seg.title) || isAdUri(uri) || isStitchedAd(seg, metadata)) {
       adSegments.push(i);
-      if (
-        Number.isFinite(seg.duration) &&
-        seg.duration > 0 &&
-        seg.duration <= MAX_AD_DURATION_SEC
-      ) {
+      if (seg.duration > 0 && seg.duration <= MAX_AD_DURATION_SEC) {
         adMedia.push({
           uri,
           duration: seg.duration,
@@ -426,16 +422,7 @@ export function detectAds(body: string): AdDetection {
       firstRollType: metadata.firstRollType,
     };
   }
-  return {
-    kind: 'none',
-    adSegments,
-    adMedia: [],
-    plannedAds: [],
-    liveSegments,
-    trailingLiveOnly: false,
-    stitched: false,
-    activeMarker: false,
-  };
+  return noAds(liveSegments);
 }
 
 export function isCleanBackup(body: string): boolean {
@@ -449,22 +436,6 @@ export function stripAdMarkers(body: string, stitched: boolean): string {
     .split(/\r?\n/)
     .filter((raw) => !isAdTag(raw.trim()))
     .join('\n');
-}
-
-function adjustSequenceHeader(output: string[], tag: string, delta: number): boolean {
-  if (!delta) return true;
-  const index = output.findIndex((line) => line.trim().startsWith(`${tag}:`));
-  const existing = index >= 0 ? output[index]!.trim() : undefined;
-  const previous = existing === undefined ? 0 : Number(existing.slice(tag.length + 1));
-  if (!Number.isSafeInteger(previous) || previous < 0 || !Number.isSafeInteger(previous + delta)) {
-    return false;
-  }
-  if (index >= 0) {
-    output[index] = `${tag}:${previous + delta}`;
-  } else {
-    output.splice(Math.min(1, output.length), 0, `${tag}:${delta}`);
-  }
-  return true;
 }
 
 // Register only media that needs a format-matched blank after trimming.
@@ -501,7 +472,6 @@ export function blankAdSegments(
 
     const output: string[] = [];
     const isAdTag = createAdTagFilter(detection.stitched);
-    let liveMapWritten = false;
 
     for (let i = 0; i < lines.length; i++) {
       if (removedLines.has(i)) continue;
@@ -511,19 +481,11 @@ export function blankAdSegments(
       if (isAdTag(line) || line.startsWith('#EXT-X-START:')) continue;
       if (line.startsWith('#EXT-X-MAP:') && i < firstLive.startLine) continue;
 
-      if (i === firstLive.startLine && firstLive.mapLine && !liveMapWritten) {
-        output.push(firstLive.mapLine);
-        liveMapWritten = true;
-      }
-
-      if (line.startsWith('#EXT-X-MAP:')) liveMapWritten = true;
+      if (i === firstLive.startLine && firstLive.mapLine) output.push(firstLive.mapLine);
       output.push(raw);
     }
 
-    if (
-      adjustSequenceHeader(output, '#EXT-X-MEDIA-SEQUENCE', firstLiveIndex) &&
-      adjustSequenceHeader(output, '#EXT-X-DISCONTINUITY-SEQUENCE', removedDiscontinuities)
-    ) {
+    if (advanceSequences(output, firstLiveIndex, removedDiscontinuities, true)) {
       return output.join('\n');
     }
   }

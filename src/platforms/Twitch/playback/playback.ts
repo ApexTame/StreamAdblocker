@@ -8,7 +8,13 @@ import {
   type GqlHeaders,
   type GqlTransport,
 } from '../../../api/Twitch/gql.ts';
-import { isPlaylistHost, playlistKey, streamFromUrl, variants, type Variant } from './hls.ts';
+import {
+  isPlaylistHost,
+  playlistKey,
+  streamFromUrl,
+  variants,
+  type Variant,
+} from './hls/manifest.ts';
 import { createAdCreditLedger, recovery, type AdCreditLedger } from './recovery.ts';
 
 function replaceBody(response: Response, text: string) {
@@ -257,7 +263,7 @@ export function filterPlaylists(
         if (blank) blanks.clear(blank.channel);
         return request(input, init);
       }
-      if (blank) return Promise.resolve(blankSegmentResponse(raw, blank.format));
+      if (blank) return Promise.resolve(blankSegmentResponse(blank.format));
       onAdBlocked?.('csai');
       return Promise.resolve(new Response('', { status: 200 }));
     }

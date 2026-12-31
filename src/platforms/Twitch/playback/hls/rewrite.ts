@@ -95,7 +95,7 @@ export function alignLive(
     output = lines.join('\n');
   }
 
-  if (switching && timeline.discontinuity !== undefined && timeline.discontinuity !== currentDisc) {
+  if (switching && timeline.discontinuity !== currentDisc) {
     if (discMatch) {
       output =
         timeline.discontinuity === 0
@@ -183,12 +183,7 @@ export function archiveWindow(
   nextNumber: number,
   windowSize = 2,
 ): { text: string; first: number; base: number; newest: number } | undefined {
-  if (
-    !body.startsWith('#EXTM3U') ||
-    body.includes('#EXT-X-STREAM-INF:') ||
-    body.includes('#EXT-X-GAP') ||
-    !isCleanBackup(body)
-  ) {
+  if (body.includes('#EXT-X-STREAM-INF:') || body.includes('#EXT-X-GAP') || !isCleanBackup(body)) {
     return;
   }
 
@@ -203,7 +198,7 @@ export function archiveWindow(
 
   for (const raw of body.split(/\r?\n/)) {
     const line = raw.trim();
-    if (!line || line === '#EXT-X-ENDLIST') continue;
+    if (!line) continue;
 
     if (!line.startsWith('#')) {
       if (!duration) return;

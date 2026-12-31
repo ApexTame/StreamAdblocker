@@ -3,7 +3,6 @@
 // Follows the browser, unless the user picked a theme in the popup.
 :host {
   all: initial;
-  display: block;
   position: fixed;
   pointer-events: none;
   user-select: none;

@@ -16,8 +16,7 @@
         "googletagservices.com",
         "imasdk.googleapis.com",
         "adservice.google.com"
-      ],
-      "excludedResourceTypes": ["main_frame"]
+      ]
     }
   },
   {

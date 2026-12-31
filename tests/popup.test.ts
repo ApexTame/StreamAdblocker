@@ -240,7 +240,8 @@ test('a save only concerns the pages of its own platform', () => {
       ...platformOptions(settings, id).map((option) => option.set(!option.checked)),
     ]) {
       for (const other of PLATFORMS) {
-        const same = settingsKey(next, other.id) === settingsKey(settings, other.id);
+        const same =
+          settingsKey(next, other.id, 'controls') === settingsKey(settings, other.id, 'controls');
         assert.equal(same, other.id !== id);
       }
     }

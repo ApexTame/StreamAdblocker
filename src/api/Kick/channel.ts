@@ -60,15 +60,12 @@ export function extractKickChannelProfile(
 
 export async function fetchKickChannel(
   slug: string,
-  signal?: AbortSignal,
-  cache?: RequestCache,
+  signal: AbortSignal,
+  cache: RequestCache = 'default',
   request: typeof fetch = fetch,
   origin = KICK_BASE_URL,
 ): Promise<KickChannelResponse> {
-  const init: RequestInit = { credentials: 'include' };
-  if (signal !== undefined) init.signal = signal;
-  if (cache !== undefined) init.cache = cache;
-
+  const init: RequestInit = { credentials: 'include', signal, cache };
   const baseOrigin = /^https:\/\/(?:www\.)?kick\.com$/u.test(origin) ? origin : KICK_BASE_URL;
   const response = await request(`${baseOrigin}/api/v2/channels/${encodeURIComponent(slug)}`, init);
   if (!response.ok) {

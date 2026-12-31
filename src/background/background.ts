@@ -2,6 +2,7 @@ import { extractKickChannelProfile, fetchKickChannel } from '../api/Kick/channel
 import { cleanYouTubeTabTitle, fetchYouTubeOembedProfile } from '../api/YouTube/profile.ts';
 import { api } from '../shared/api.ts';
 import { setBounded } from '../shared/bounded.ts';
+import type { ChannelProfile } from '../shared/channelProfiles.ts';
 import { parsePausedUntil } from '../shared/pause.ts';
 import type { PlatformId } from '../shared/platforms.ts';
 import { isRecord } from '../shared/record.ts';
@@ -28,6 +29,8 @@ import { channelFromUrl, platformFromUrl } from '../platforms/urls.ts';
 import { isYouTubeCreatorId } from '../platforms/YouTube/channel.ts';
 import {
   allowList,
+  allowListKey,
+  isChannelAllowed,
   isPlatformBlocking,
   platformOptions,
   setChannelAllowed,
@@ -53,22 +56,11 @@ function resolveProtectionState(
   blocking: boolean,
   subscribed = false,
 ): ProtectionState {
-  const handler = PLATFORM_REGISTRY[platform];
-  if (!handler.isActive(settings, false)) return 'off';
+  if (!isPlatformBlocking(settings, platform, false)) return 'off';
   if (subscribed && platform === 'twitch') return 'subscribed';
-  if (handler.isWhitelisted(settings, channel)) return 'whitelisted';
+  if (isChannelAllowed(settings, platform, channel, badgeLists)) return 'whitelisted';
   if (parsePausedUntil(settings.pausedUntil[platform])) return 'paused';
   return blocking ? 'blocking' : 'ready';
-}
-
-// YouTube allows creators, which its video URLs do not name, so the page reports them.
-function allowListKey(
-  platform: PlatformId,
-  channel: string | undefined,
-  creatorId: unknown,
-): string | undefined {
-  if (platform !== 'youtube') return channel;
-  return isYouTubeCreatorId(creatorId) ? creatorId : undefined;
 }
 
 function planFor(settings: Settings) {
@@ -209,7 +201,7 @@ function settingsChange(previous: Settings, update: Settings | PopupChange) {
     if (update.type === 'channel') {
       const { key, allowed } = update;
       if (!canChangeChannel(previous, platform)) throw new Error('Invalid channel change');
-      if (handler.isWhitelisted(previous, key) === allowed) return;
+      if (isChannelAllowed(previous, platform, key, badgeLists) === allowed) return;
       const settings = setChannelAllowed(previous, platform, key, allowed);
       const list = allowList(settings, platform);
       if (list?.length) badgeLists.set(list, new Set(list));
@@ -280,10 +272,8 @@ const TOTALS_WRITE_MS = 1_000;
 const pendingDeltas = new Map<PlatformId, number>();
 const pendingSavedSec = new Map<PlatformId, number>();
 let storedStats: Promise<PlatformStats> | undefined;
-let blockedRev = 0;
-let savedBlockedRev = 0;
-let timeRev = 0;
-let savedTimeRev = 0;
+let blockedDirty = false;
+let timeDirty = false;
 let statsWriteChain = Promise.resolve();
 let totalsTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -310,30 +300,24 @@ async function writeTotals() {
     storedStats = undefined;
     return;
   }
-  if (pendingDeltas.size > 0) blockedRev += 1;
-  if (pendingSavedSec.size > 0) timeRev += 1;
+  blockedDirty ||= pendingDeltas.size > 0;
+  timeDirty ||= pendingSavedSec.size > 0;
   for (const [id, count] of pendingDeltas) stats.blocked[id] += count;
   for (const [id, seconds] of pendingSavedSec) {
     stats.timeSaved[id] = sanitizeDuration(stats.timeSaved[id] + seconds);
   }
   pendingDeltas.clear();
   pendingSavedSec.clear();
-  const targetBlockedRev = blockedRev;
-  const targetTimeRev = timeRev;
-  const writeBlocked = targetBlockedRev > savedBlockedRev;
-  const writeTime = targetTimeRev > savedTimeRev;
-  if (!writeBlocked && !writeTime) return;
-  // Snapshot before writing so concurrent deltas never mutate an in-flight payload.
-  const blockedSnapshot = writeBlocked ? { ...stats.blocked } : undefined;
-  const timeSnapshot = writeTime ? { ...stats.timeSaved } : undefined;
-  // After a failed write, the next one still sees the unsaved revision and retries.
-  await writePlatformStats(blockedSnapshot, timeSnapshot).then(
-    () => {
-      if (writeBlocked) savedBlockedRev = Math.max(savedBlockedRev, targetBlockedRev);
-      if (writeTime) savedTimeRev = Math.max(savedTimeRev, targetTimeRev);
-    },
-    () => {},
-  );
+  // Writes run in sequence. Keep both pending fields after a failed save.
+  try {
+    await writePlatformStats(
+      blockedDirty ? stats.blocked : undefined,
+      timeDirty ? stats.timeSaved : undefined,
+    );
+    blockedDirty = timeDirty = false;
+  } catch {
+    // Retry on the next delta.
+  }
 }
 
 /** Adds the styles to a page that was opened while they were off. */
@@ -358,11 +342,11 @@ async function syncBadgesForSettings(settings: Settings, handlers: readonly Plat
 
     const clears: Promise<void>[] = [];
     for (const [handler, tabs] of groups) {
-      const active = handler.isActive(settings, false);
+      const active = isPlatformBlocking(settings, handler.id, false);
       for (const { id: tabId, url } of tabs) {
         if (tabId === undefined) continue;
         const channel = channelFromUrl(handler.id, url ?? '');
-        if (!active || handler.isWhitelisted(settings, channel)) {
+        if (!active || isChannelAllowed(settings, handler.id, channel, badgeLists)) {
           tabBadgeGen.delete(tabId);
           clears.push(updateTabBadge(tabId, 0));
         } else {
@@ -398,18 +382,13 @@ function rememberTabCount(
   setBounded(lastTabCounts, tabId, { channel, blocked: sanitizeCount(blocked), creatorId }, 64);
 }
 
-interface Profile {
-  avatar?: string;
-  displayName?: string;
-}
-
 const PROFILE_TTL_MS = 10 * 60_000;
 
 function createProfileLookup(
-  load: (id: string, signal: AbortSignal) => Promise<Profile | undefined>,
-): (id: string, cachedOnly: boolean) => Promise<Profile | undefined> {
-  const cache = new Map<string, { profile: Profile; fetchedAt: number }>();
-  const pendingLookups = new Map<string, Promise<Profile | undefined>>();
+  load: (id: string, signal: AbortSignal) => Promise<ChannelProfile | undefined>,
+): (id: string, cachedOnly: boolean) => Promise<ChannelProfile | undefined> {
+  const cache = new Map<string, { profile: ChannelProfile; fetchedAt: number }>();
+  const pendingLookups = new Map<string, Promise<ChannelProfile | undefined>>();
 
   return async (id, cachedOnly) => {
     const cached = cache.get(id);
@@ -528,16 +507,8 @@ async function tabStatus(tabId: number, quick: boolean, gen: number): Promise<Ta
   if (platform === 'kick' && channel && !avatar) {
     const fallback = await fetchKickFallbackProfile(channel, quick);
     profilePending ||= quick && !fallback;
-    if (fallback?.avatar && handler.isTrustedAvatar(fallback.avatar)) {
-      avatar = fallback.avatar;
-    }
-    if (
-      !displayName &&
-      fallback?.displayName &&
-      fallback.displayName.length <= handler.maxNameLength
-    ) {
-      displayName = fallback.displayName;
-    }
+    avatar = fallback?.avatar;
+    displayName ||= fallback?.displayName;
   }
 
   // Fallback for YouTube tabs opened before extension reload or before DOM hydration so
@@ -545,11 +516,7 @@ async function tabStatus(tabId: number, quick: boolean, gen: number): Promise<Ta
   if (platform === 'youtube' && channel && !displayName) {
     const fallback = await fetchYouTubeFallbackProfile(channel, quick);
     profilePending ||= quick && !fallback;
-    if (fallback?.displayName && fallback.displayName.length <= handler.maxNameLength) {
-      displayName = fallback.displayName;
-    } else {
-      displayName = cleanYouTubeTabTitle(tab.title, handler.maxNameLength);
-    }
+    displayName = fallback?.displayName || cleanYouTubeTabTitle(tab.title);
   }
 
   if (tabBadgeGen.get(tabId) === gen) {
@@ -610,7 +577,7 @@ api.runtime.onMessage.addListener((message, sender, reply) => {
     const delta = sanitizeCount(message.delta);
     const savedSec = sanitizeSavedSec(message.savedSec);
     const blocking = message.state === 'blocking';
-    const subscribed = message.subscribed === true || message.state === 'subscribed';
+    const subscribed = message.state === 'subscribed';
     const url = sender.tab?.url ?? sender.url ?? '';
     const platform = platformFromUrl(url);
     if (!platform) return;

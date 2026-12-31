@@ -4,7 +4,9 @@
 .ta-ui {
   @include theme.light;
 
-  font: 14px/1.4 #{theme.$font-sans};
+  font:
+    14px/1.4 Onest,
+    #{theme.$font-sans};
   color: var(--ta-text);
   -webkit-font-smoothing: antialiased;
 

@@ -1,19 +1,18 @@
+import { untilAborted } from '../../../shared/abort.ts';
 import { addBounded } from '../../../shared/bounded.ts';
 import { formatResolution } from '../../../shared/format.ts';
 import type { Activity, AdType, BlockSource } from '../../../shared/types.ts';
-import { isHdQuality, untilAborted, type BackupPool, type BackupResult } from './backups.ts';
+import { isHdQuality, type BackupPool, type BackupResult } from './backups.ts';
 import {
-  alignLive,
-  archiveWindow,
   blankAdSegments,
   detectAds,
   isCleanBackup,
-  resolveMedia,
   stripAdMarkers,
   type AdDetection,
   type BlankUriRegistrar,
-  type Variant,
-} from './hls.ts';
+} from './hls/ads.ts';
+import type { Variant } from './hls/manifest.ts';
+import { alignLive, archiveWindow, resolveMedia } from './hls/rewrite.ts';
 
 const RECOVERY_DEADLINE_MS = 2800;
 const ALTERNATE_PROBE_DELAY_MS = 1000;
@@ -71,37 +70,23 @@ function adSegmentKey(uri: string, base: string): string {
 /** Merges [start, end] into sorted disjoint ranges and returns only the newly covered ms. */
 function claimTimeRange(ranges: Array<[number, number]>, start: number, end: number): number {
   if (!(end > start)) return 0;
-  let uncovered = 0;
-  let cursor = start;
-  let mergeStart = start;
-  let mergeEnd = end;
-  const next: Array<[number, number]> = [];
-  let inserted = false;
+  let first = 0;
+  while (first < ranges.length && ranges[first]![1] < start - 1) first++;
 
-  for (const [rStart, rEnd] of ranges) {
-    if (rEnd < start - 1) {
-      next.push([rStart, rEnd]);
-      continue;
-    }
-    if (rStart > end + 1) {
-      if (!inserted) {
-        next.push([mergeStart, mergeEnd]);
-        inserted = true;
-      }
-      next.push([rStart, rEnd]);
-      continue;
-    }
-    if (rStart > cursor) uncovered += Math.min(rStart, end) - cursor;
-    if (rEnd > cursor) cursor = Math.min(rEnd, end);
-    mergeStart = Math.min(mergeStart, rStart);
-    mergeEnd = Math.max(mergeEnd, rEnd);
+  let cursor = start;
+  let uncovered = 0;
+  let next = first;
+  const merged: [number, number] = [start, end];
+  while (next < ranges.length && ranges[next]![0] <= end + 1) {
+    const [from, to] = ranges[next++]!;
+    if (from > cursor) uncovered += Math.min(from, end) - cursor;
+    cursor = Math.min(end, Math.max(cursor, to));
+    merged[0] = Math.min(merged[0], from);
+    merged[1] = Math.max(merged[1], to);
   }
-  if (cursor < end) uncovered += end - cursor;
-  if (!inserted) next.push([mergeStart, mergeEnd]);
-  if (next.length > 64) next.splice(0, next.length - 64);
-  ranges.length = 0;
-  ranges.push(...next);
-  return uncovered;
+  ranges.splice(first, next - first, merged);
+  if (ranges.length > 64) ranges.shift();
+  return uncovered + (end - cursor);
 }
 
 export interface AdCreditLedger {
@@ -186,7 +171,6 @@ export function recovery({
   let seenLive = false;
   let breakAdType: AdType | undefined;
   let statedAdType: AdType | undefined;
-  let remainingSec: number | undefined;
   let lastSeq: number | undefined;
   let advancedAt = 0;
   let lastUpgradeAt = 0;
@@ -245,34 +229,26 @@ export function recovery({
     source: BlockSource,
   ): number {
     let total = 0;
-    if (detection.kind === 'ssai') {
-      for (const seg of detection.adMedia) {
-        let addedSec = 0;
-        if (seg.time !== undefined) {
-          addedSec =
-            claimTimeRange(ledger.creditedRanges, seg.time, seg.time + seg.duration * 1_000) /
-            1_000;
-        } else {
-          const key = adSegmentKey(seg.uri, playlistUrl);
-          if (!ledger.seenSegments.has(key)) {
-            addBounded(ledger.seenSegments, key, 1_024);
-            addedSec = seg.duration;
-          }
-        }
-        // Blank fallback does not deliver stream video during the break, so it saves no viewing time.
-        if (source !== 'blank' && addedSec > 0) total += addedSec;
+    for (const seg of detection.adMedia) {
+      if (seg.time !== undefined) {
+        total +=
+          claimTimeRange(ledger.creditedRanges, seg.time, seg.time + seg.duration * 1_000) / 1_000;
+      } else {
+        const key = adSegmentKey(seg.uri, playlistUrl);
+        if (ledger.seenSegments.has(key)) continue;
+        addBounded(ledger.seenSegments, key, 1_024);
+        total += seg.duration;
       }
-      return total;
     }
-    if (detection.kind === 'marked_live' && !detection.stitched && detection.activeMarker) {
-      for (const marker of detection.plannedAds) {
-        if (marker.start !== undefined && marker.end !== undefined) {
-          const addedSec = claimTimeRange(ledger.creditedRanges, marker.start, marker.end) / 1_000;
-          if (addedSec > 0) total += addedSec;
-        } else if (!ledger.seenPlannedIds.has(marker.id)) {
-          addBounded(ledger.seenPlannedIds, marker.id, 256);
-          total += marker.duration;
-        }
+    // Remember blanked segments for later polls, but no stream video was delivered.
+    if (source === 'blank') return 0;
+    if (detection.stitched) return total;
+    for (const marker of detection.plannedAds) {
+      if (marker.start !== undefined && marker.end !== undefined) {
+        total += claimTimeRange(ledger.creditedRanges, marker.start, marker.end) / 1_000;
+      } else if (!ledger.seenPlannedIds.has(marker.id)) {
+        addBounded(ledger.seenPlannedIds, marker.id, 256);
+        total += marker.duration;
       }
     }
     return total;
@@ -336,6 +312,7 @@ export function recovery({
       changed = true;
       if (latest.id <= ledger.idlePoll) return text;
       ledger.blocking = true;
+      const remainingSec = credit?.detection.remainingSec;
       const savedSec = credit ? consumeAdDurations(credit, source) : 0;
       onActivity?.({
         id: channel,
@@ -525,7 +502,6 @@ export function recovery({
     const detection = detectAds(body);
     const credit: AdCreditContext = { detection, playlistUrl };
     const now = Date.now();
-    remainingSec = detection.remainingSec;
 
     // A break can start and end on different renditions. Only consecutive clean
     // polls on one rendition after the channel's latest ad can end it.

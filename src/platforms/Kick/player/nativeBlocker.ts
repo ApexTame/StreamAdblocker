@@ -10,10 +10,6 @@ interface BannerErrorBoundary {
   forceUpdate: () => void;
 }
 
-type NativeAdPlacement =
-  | { kind: 'banners'; channel: string; boundary: BannerErrorBoundary }
-  | { kind: 'live' | 'vod' | 'endStream'; channel: string };
-
 const MAX_BANNER_TREE_DEPTH = 8;
 
 function findBannerSlotProps(node: unknown, depth = 0): Record<string, unknown> | undefined {
@@ -111,12 +107,8 @@ function hasFilledGptBanner(page: Window, slot: Record<string, unknown>): boolea
 }
 
 // Release Kick's native ad view SDK state without ever touching the content IVS player.
-function teardownNativeAdPlayer(
-  fiber: ReactFiber,
-  destroyManager: boolean,
-): { stopped: boolean; savedSec: number } {
+function teardownNativeAdPlayer(fiber: ReactFiber, destroyManager: boolean): number {
   let resetView: (() => void) | undefined;
-  let stopped = false;
   let savedSec = 0;
 
   for (let hook = fiber.memoizedState; hook; hook = hook.next) {
@@ -138,10 +130,7 @@ function teardownNativeAdPlayer(
           typeof remaining === 'number' && Number.isFinite(remaining) && remaining > 0;
         manager.destroy();
         state!.current = null;
-        if (isPlaying) {
-          stopped = true;
-          savedSec += Math.min(remaining, MAX_AD_DURATION_SEC);
-        }
+        if (isPlaying) savedSec += Math.min(remaining, MAX_AD_DURATION_SEC);
       } catch {
         // Ignore already-disposed SDK instances so remaining hooks still clean up.
       }
@@ -162,7 +151,7 @@ function teardownNativeAdPlayer(
     // Detached ad views must not prevent renderer restoration or sibling host cleanup.
   }
 
-  return { stopped, savedSec };
+  return savedSec;
 }
 
 export function startKickNativeBlocker(
@@ -172,10 +161,7 @@ export function startKickNativeBlocker(
 ): { dispose: () => void } {
   let active = true;
 
-  const stopPlayers = watchReactComponents<
-    Record<string, unknown>,
-    Extract<NativeAdPlacement, { kind: 'live' | 'vod' | 'endStream' }>
-  >({
+  const stopPlayers = watchReactComponents({
     document: page.document,
     identify: (fiber) => {
       if (typeof fiber.type !== 'function' || !fiber.memoizedProps) return null;
@@ -208,13 +194,13 @@ export function startKickNativeBlocker(
           },
       );
 
-      const teardown = teardownNativeAdPlayer(fiber, true);
-      if (teardown.stopped) {
+      const savedSec = teardownNativeAdPlayer(fiber, true);
+      if (savedSec > 0) {
         onBlocked(
           placement.kind,
           placement.channel,
           placement.kind === 'endStream' ? undefined : 'preroll',
-          teardown.savedSec > 0 ? teardown.savedSec : undefined,
+          savedSec,
         );
       }
 
@@ -225,10 +211,7 @@ export function startKickNativeBlocker(
     },
   });
 
-  const stopBanners = watchReactComponents<
-    Record<string, unknown>,
-    Extract<NativeAdPlacement, { kind: 'banners' }>
-  >({
+  const stopBanners = watchReactComponents({
     document: page.document,
     identify: (fiber) => {
       if (!fiber.memoizedProps) return null;
@@ -244,7 +227,7 @@ export function startKickNativeBlocker(
 
       return {
         key: `banner:${channel}`,
-        data: { kind: 'banners', channel, boundary: instance as unknown as BannerErrorBoundary },
+        data: { channel, boundary: instance as unknown as BannerErrorBoundary },
       };
     },
     hook: (_fiber, placement) => {

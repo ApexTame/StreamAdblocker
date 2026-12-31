@@ -2,7 +2,6 @@
 
 :host {
   all: initial;
-  display: block;
   position: absolute;
   pointer-events: none;
   user-select: none;
@@ -21,11 +20,9 @@
 
 // Sits on top of a video, so it is dark in every theme.
 .ta-badge {
-  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  width: max-content;
   padding: 4px 8px;
   border: 1px solid rgba(255, 255, 255, 0.11);
   border-radius: 6px;

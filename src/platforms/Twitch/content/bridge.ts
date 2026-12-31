@@ -1,4 +1,4 @@
-import { fetchTwitchChannelProfile } from '../../../api/Twitch/profile.ts';
+import { fetchTwitchChannelProfile, readTwitchProfile } from '../../../api/Twitch/profile.ts';
 import { addBounded } from '../../../shared/bounded.ts';
 import { createChannelProfiles, type ChannelProfile } from '../../../shared/channelProfiles.ts';
 import {
@@ -59,22 +59,18 @@ function clearPendingSaved(): void {
 }
 
 function reportBadge(delta = 0, savedDelta = 0): void {
-  const subscribed = isSubscribed(stats.channel);
   allowChannelRequests(channelAllowed());
   reportTabBadge({
-    blocked: subscribed ? 0 : stats.blocked,
-    delta: subscribed ? 0 : delta,
-    ...(!subscribed && savedDelta > 0 ? { savedSec: savedDelta } : {}),
-    state: subscribed ? 'subscribed' : stats.state,
-    subscribed,
+    blocked: stats.blocked,
+    delta,
+    ...(savedDelta > 0 ? { savedSec: savedDelta } : {}),
+    state: isSubscribed(stats.channel) ? 'subscribed' : stats.state,
   });
 }
 
 function flushSaved(delta = 0): void {
-  window.clearTimeout(flushTimer);
-  flushTimer = undefined;
   const saved = sanitizeSavedSec(pendingSavedSec);
-  pendingSavedSec = 0;
+  clearPendingSaved();
   reportBadge(delta, saved);
 }
 
@@ -88,8 +84,7 @@ function syncChannel(checkDom = false): string | undefined {
   const channel = channelFromUrl(location.href);
   const changed = stats.channel !== channel;
   if (changed) {
-    if (pendingSavedSec > 0 && !isSubscribed(stats.channel)) flushSaved(0);
-    else clearPendingSaved();
+    if (pendingSavedSec > 0) flushSaved(0);
     stats = fresh(channel);
     reportBadge(0);
   }
@@ -151,8 +146,7 @@ const settingsWatcher = createSettingsWatcher(
     window.postMessage(
       {
         twitchAdblockerSettings: {
-          paused,
-          stream: active && settings.stream,
+          paused: videoDisabled,
           indicator: active && settings.stream && settings.indicator,
           ...whitelistUpdate(settings.whitelist, includeList),
         },
@@ -183,13 +177,7 @@ window.addEventListener('message', (event) => {
   const profile = event.data.twitchAdblockerProfile;
   if (isRecord(profile) && isChannelName(profile.channel)) {
     const channel = profile.channel.toLowerCase();
-    const avatar =
-      typeof profile.avatar === 'string' && isTrustedAvatarUrl(profile.avatar)
-        ? profile.avatar
-        : undefined;
-    const trimmedName = typeof profile.displayName === 'string' ? profile.displayName.trim() : '';
-    const displayName =
-      trimmedName.length > 0 && trimmedName.length <= 50 ? trimmedName : undefined;
+    const { avatar, displayName } = readTwitchProfile(profile.avatar, profile.displayName);
     profiles.merge(channel, avatar, displayName);
     if (displayName && channel === stats.channel && channelFromUrl(location.href) === channel) {
       detectDomSubscribed(channel);
@@ -333,7 +321,6 @@ notifyStatus = serveStatus(
     );
     return {
       ...stats,
-      savedSec: subscribed ? 0 : stats.savedSec,
       kinds: { video: stats.blocked },
       adPlaying,
       subscribed,

@@ -73,7 +73,6 @@ for (const site of ['twitch', 'kick'] as const) {
       blocked: 0,
       delta: 0,
       state: 'subscribed',
-      subscribed: true,
     });
     const subscribed = messages.at(-1);
     heading = 'Other';
@@ -94,7 +93,6 @@ for (const site of ['twitch', 'kick'] as const) {
       blocked: 0,
       delta: 0,
       state: 'ready',
-      subscribed: false,
     });
     post({ twitchAdblockerProfile: { channel: 'waiting', displayName: heading } });
     assert.deepEqual(messages.at(-1), subscribed);
@@ -173,7 +171,6 @@ for (const site of ['youtube', 'peacock'] as const) {
       blocked: 1,
       savedSec: 5,
       kinds: { [source]: 1 },
-      adPlaying: false,
       ...(youtube ? { creatorId } : {}),
     });
     for (const quick of [true, false]) {

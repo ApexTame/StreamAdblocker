@@ -106,18 +106,10 @@ function installTwitchPage(): void {
             alreadyCredited,
         };
       }
-      if (
-        activity.savedSec &&
-        activity.savedSec > 0 &&
-        hermesOverlapDebt?.channel === activity.id &&
-        hermesOverlapDebt.sec > 0
-      ) {
+      if (activity.savedSec && hermesOverlapDebt?.channel === activity.id) {
         const overlap = Math.min(activity.savedSec, hermesOverlapDebt.sec);
         hermesOverlapDebt.sec -= overlap;
-        const remaining = activity.savedSec - overlap;
-        outgoing = { ...activity };
-        if (remaining > 0) outgoing.savedSec = remaining;
-        else delete outgoing.savedSec;
+        outgoing = { ...activity, savedSec: activity.savedSec - overlap };
       }
     } else if (activity.state === 'idle' && hermesOverlapDebt?.channel === activity.id) {
       hermesOverlapDebt = undefined;
@@ -321,7 +313,6 @@ function installTwitchPage(): void {
     { twitchAdblockerGetSettings: true },
     isChannelName,
     'indicator',
-    'stream',
   );
   window.addEventListener('message', (event) => {
     if (event.source !== window || event.origin !== location.origin || !isRecord(event.data))
@@ -340,7 +331,7 @@ function installTwitchPage(): void {
     const incoming = settings.read(event.data.twitchAdblockerSettings);
     if (!incoming) return;
 
-    paused = incoming.paused || !incoming.stream;
+    paused = incoming.paused;
     if (incoming.whitelist) {
       whitelist = new Set(incoming.whitelist.map((channel) => channel.toLowerCase()));
     }

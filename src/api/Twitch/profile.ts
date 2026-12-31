@@ -16,6 +16,14 @@ interface ChannelProfileLookupResponse {
   };
 }
 
+export function readTwitchProfile(avatar: unknown, name: unknown): ChannelProfile {
+  const profile: ChannelProfile = {};
+  if (typeof avatar === 'string' && isTrustedAvatarUrl(avatar)) profile.avatar = avatar;
+  const displayName = typeof name === 'string' ? name.trim() : '';
+  if (displayName && displayName.length <= 50) profile.displayName = displayName;
+  return profile;
+}
+
 export async function fetchTwitchChannelProfile(
   request: typeof fetch,
   channel: string,
@@ -30,18 +38,8 @@ export async function fetchTwitchChannelProfile(
   const user = answer?.data?.user;
   if (!user || typeof user !== 'object') return undefined;
 
-  const avatar =
-    typeof user.profileImageURL === 'string' && isTrustedAvatarUrl(user.profileImageURL)
-      ? user.profileImageURL
-      : undefined;
-  const rawName = typeof user.displayName === 'string' ? user.displayName.trim() : '';
-  const displayName = rawName.length > 0 && rawName.length <= 50 ? rawName : undefined;
-
-  if (!avatar && !displayName) return undefined;
-  return {
-    ...(avatar ? { avatar } : {}),
-    ...(displayName ? { displayName } : {}),
-  };
+  const profile = readTwitchProfile(user.profileImageURL, user.displayName);
+  if (profile.avatar || profile.displayName) return profile;
 }
 
 function mergeChannelInfo(
@@ -52,11 +50,7 @@ function mergeChannelInfo(
   const existing = map.get(channel) ?? { channel };
   if (patch.avatar && !existing.avatar) existing.avatar = patch.avatar;
   if (patch.displayName && !existing.displayName) existing.displayName = patch.displayName;
-  if (patch.subscribed === true) {
-    existing.subscribed = true;
-  } else if (patch.subscribed === false && existing.subscribed === undefined) {
-    existing.subscribed = false;
-  }
+  if (patch.subscribed !== undefined) existing.subscribed ||= patch.subscribed;
   map.set(channel, existing);
 }
 
@@ -93,17 +87,10 @@ function walkGqlNode(node: unknown, out: Map<string, GqlChannelInfo>, depth: num
 
   if (isChannelName(record.login)) {
     const channel = record.login.toLowerCase();
-    const patch: Partial<Omit<GqlChannelInfo, 'channel'>> = {};
-
-    if (typeof record.profileImageURL === 'string' && isTrustedAvatarUrl(record.profileImageURL)) {
-      patch.avatar = record.profileImageURL;
-    }
-    if (typeof record.displayName === 'string') {
-      const trimmed = record.displayName.trim();
-      if (trimmed.length > 0 && trimmed.length <= 50) {
-        patch.displayName = trimmed;
-      }
-    }
+    const patch: Partial<GqlChannelInfo> = readTwitchProfile(
+      record.profileImageURL,
+      record.displayName,
+    );
     if (record.self && typeof record.self === 'object' && 'subscriptionBenefit' in record.self) {
       const benefit = (record.self as { subscriptionBenefit?: unknown }).subscriptionBenefit;
       patch.subscribed = Boolean(benefit && typeof benefit === 'object');

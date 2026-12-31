@@ -88,7 +88,6 @@ serveStatus((badgeOnly) => {
   const asset = tracker.sync();
   return {
     ...tracker.current(),
-    adPlaying: false,
     ...(badgeOnly ? {} : readPeacockTitleInfo(asset)),
   };
 }, settingsWatcher.hooked);

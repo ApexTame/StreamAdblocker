@@ -1,7 +1,5 @@
 body {
   width: 340px;
-  scrollbar-width: thin;
-  scrollbar-color: var(--ta-control) transparent;
 }
 
 .ta-truncate {
@@ -11,7 +9,6 @@ body {
 }
 
 .ta-header {
-  flex: none;
   display: flex;
   align-items: center;
   gap: 9px;

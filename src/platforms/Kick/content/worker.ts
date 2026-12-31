@@ -207,10 +207,7 @@ if (initConfig) {
       const segmentKey = (segment: BlockedAdSegment): string => {
         if (!isVodPlaylist) return segment.id;
         // Rendition paths differ across VOD quality switches, so deduplicate by timeline position.
-        if (segment.offset !== undefined) {
-          return `vod:${Math.round(segment.offset)}:${Math.round(segment.duration)}`;
-        }
-        return segment.id.replace(/(\/production-kick-vod\/[^/]+\/)[^/]+(\/[^/]+)$/u, '$1*$2');
+        return `vod:${Math.round(segment.offset)}:${Math.round(segment.duration)}`;
       };
       const freshSegments = adResult.segments.filter(
         (segment) => !reportedIds.has(segmentKey(segment)),
@@ -218,11 +215,26 @@ if (initConfig) {
 
       if (freshSegments.length) {
         for (const segment of freshSegments) addBounded(reportedIds, segmentKey(segment), 4_096);
+        if (
+          freshSegments.length > 4_096 ||
+          freshSegments.some(
+            ({ id, offset }) =>
+              !id || id.length > 2_048 || /[?#]/u.test(id) || !Number.isFinite(offset),
+          )
+        )
+          return replacement;
+        // Live gaps and unreached VOD mid-rolls do not save viewing time.
+        const savedSec = isVodPlaylist
+          ? freshSegments.reduce(
+              (sum, segment) => sum + (segment.preroll ? segment.duration : 0),
+              0,
+            )
+          : 0;
         scope.postMessage({
           name: KICK_WORKER_PROTOCOL,
           kind: isVodPlaylist ? 'vod' : 'live',
           channel: settings.channel,
-          segments: freshSegments,
+          savedSec,
           ...(isVodPlaylist && areVodPrerolls(freshSegments) ? { preroll: true } : {}),
         });
       }

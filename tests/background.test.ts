@@ -924,7 +924,6 @@ test('a page skips unrelated lists on reads, saves and restores', async (t) => {
   let saved = { live: false, vod: true };
   const reads = t.mock.method(storage.local, 'get', async () => ({
     peacock: saved,
-    kick: unrelated,
   }));
   const updates: boolean[][] = [];
   const watcher = createSettingsWatcher(
@@ -1107,7 +1106,7 @@ test('badge reports batch blocked counts and validated time saved into storage',
     () => {},
   );
   receive(
-    { type: 'badge', blocked: 0, delta: 1, savedSec: 60, state: 'subscribed', subscribed: true },
+    { type: 'badge', blocked: 0, delta: 1, savedSec: 60, state: 'subscribed' },
     {
       ...sender,
       url: 'https://www.twitch.tv/demo',

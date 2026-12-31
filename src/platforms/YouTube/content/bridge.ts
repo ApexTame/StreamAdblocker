@@ -11,7 +11,7 @@ import {
 } from '../../../shared/bridge.ts';
 import { createWhitelistUpdate } from '../../../shared/pageSettings.ts';
 import { isRecord } from '../../../shared/record.ts';
-import { isActivity, sanitizeSavedSec } from '../../../shared/types.ts';
+import { isActivity } from '../../../shared/types.ts';
 import { isTrustedYouTubeAvatarUrl, isYouTubeCreatorId, youtubeIdFromUrl } from '../channel.ts';
 
 type OwnerSelector = [container: string, descendant: string];
@@ -129,7 +129,7 @@ window.addEventListener('message', (event) => {
     (timeSaved.source === 'video' || timeSaved.source === 'banners') &&
     timeSaved.id === (tracker.sync() ?? 'youtube')
   ) {
-    tracker.addSavedTime(sanitizeSavedSec(timeSaved.savedSec));
+    tracker.addSavedTime(timeSaved.savedSec);
     return;
   }
 
@@ -205,7 +205,6 @@ serveStatus((badgeOnly) => {
   return {
     ...tracker.current(),
     creatorId: currentCreator(),
-    adPlaying: false,
     ...(badgeOnly ? {} : readYouTubeChannelInfo(id)),
   };
 }, settingsWatcher.hooked);

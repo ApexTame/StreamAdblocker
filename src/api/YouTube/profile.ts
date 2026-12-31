@@ -75,7 +75,6 @@ export async function fetchYouTubeOembedProfile(
   const endpoint = `https://www.youtube.com/oembed?url=${encodeURIComponent(watchUrl)}&format=json`;
   const response = await fetcher(endpoint, {
     credentials: 'omit',
-    cache: 'default',
     ...(signal ? { signal } : {}),
   });
   if (!response.ok) return undefined;

@@ -17,7 +17,7 @@ export type WorkerTargetDecision =
   | { action: 'patch-url'; scriptUrl: string };
 
 export function isTwitchPlayerWorkerUrl(rawUrl: string, baseUrl = TWITCH_BASE_URL): boolean {
-  if (!rawUrl || !URL.canParse(rawUrl, baseUrl)) return false;
+  if (!URL.canParse(rawUrl, baseUrl)) return false;
   const parsed = new URL(rawUrl, baseUrl);
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
   return TWITCH_WORKER_HOST.test(parsed.hostname) && TWITCH_WORKER_PATH.test(parsed.pathname);
@@ -34,7 +34,6 @@ export function extractImportedUrls(source: string): string[] {
 }
 
 export function isTwitchPlayerWorkerSource(source: string, baseUrl = TWITCH_BASE_URL): boolean {
-  if (!source) return false;
   for (const imported of extractImportedUrls(source)) {
     if (isTwitchPlayerWorkerUrl(imported, baseUrl)) return true;
   }
@@ -44,15 +43,10 @@ export function isTwitchPlayerWorkerSource(source: string, baseUrl = TWITCH_BASE
 
 export function classifyWorkerTarget(
   rawUrl: string,
-  options?: WorkerOptions,
   sourceText?: string,
   baseUrl = TWITCH_BASE_URL,
   nestedSourceText?: string,
 ): WorkerTargetDecision {
-  // Twitch's Amazon IVS player worker is always a classic script; skip module workers (e.g. extensions).
-  if (options?.type === 'module') return { action: 'ignore' };
-  if (!rawUrl) return { action: 'ignore' };
-
   if (rawUrl.startsWith('blob:')) {
     if (
       !sourceText ||

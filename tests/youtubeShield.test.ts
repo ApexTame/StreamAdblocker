@@ -4,7 +4,6 @@ import { startYouTubePlayerShield } from '../src/platforms/YouTube/playback/play
 import type {
   YouTubeBlockEvent,
   YouTubeHookContext,
-  YouTubeRecoveryMode,
 } from '../src/platforms/YouTube/playback/types.ts';
 import { installGlobals } from './browser.ts';
 
@@ -46,7 +45,6 @@ function setup(
     error: false,
     innerError: false,
     captcha: false,
-    mode: undefined as YouTubeRecoveryMode | undefined,
   };
   const error = {
     style: { display: 'block' },
@@ -63,7 +61,7 @@ function setup(
       state.unavailable = false;
     },
   };
-  const load = (id: string, start?: number) => loads.push([id, start, state.mode]);
+  const load = (id: string, start?: number) => loads.push([id, start, ctx.recoveryMode]);
   const player = {
     contains: () => false,
     classList: { contains: (name: string) => name === 'ad-showing' && state.ad },
@@ -118,12 +116,8 @@ function setup(
     adFreeVideos: new Set(),
     onBlocked: (event) => events.push(event),
     onProfile() {},
-    getRecoveryMode: () => state.mode,
-    setRecoveryMode: (mode) => {
-      state.mode = mode;
-    },
-    getInitialAdVideoId: () => undefined,
-    setInitialAdVideoId() {},
+    recoveryMode: undefined,
+    initialAdVideoId: undefined,
   };
   return {
     state,
@@ -456,12 +450,12 @@ test('recovery reads compound URL times and prefers the player start when suppli
 });
 
 test('a late reload method still gets both recovery attempts and the requested start time', (t) => {
-  const { state, start, attachApi, loads, events, tick } = setup(t, refusedResponse());
+  const { state, ctx, start, attachApi, loads, events, tick } = setup(t, refusedResponse());
   state.video.paused = true;
   start();
   tick(400);
   assert.deepEqual(events, []);
-  assert.equal(state.mode, undefined);
+  assert.equal(ctx.recoveryMode, undefined);
   attachApi();
   tick(200);
   tick(1600);
@@ -471,7 +465,7 @@ test('a late reload method still gets both recovery attempts and the requested s
     ['demo', 12, 'plain'],
   ]);
   assert.deepEqual(events, [{ source: 'video' }, { source: 'video' }]);
-  assert.equal(state.mode, undefined);
+  assert.equal(ctx.recoveryMode, undefined);
 });
 
 test('a missing player API stops polling but can still recover on a later player event', (t) => {

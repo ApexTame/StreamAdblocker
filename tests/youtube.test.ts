@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { classifyYouTubeRequest } from '../src/api/YouTube/endpoints.ts';
-import { compilePruneRules, pruneCompiledRules } from '../src/api/YouTube/objectPrune.ts';
 import { withNoAdsRequest } from '../src/api/YouTube/playerRequest.ts';
 import {
   cleanYouTubeTabTitle,
@@ -98,30 +97,35 @@ test('YouTube initplayback rule and request hook only match an exact oad paramet
   assert.equal(filter.test('https://demo.googlevideo.com/videoplayback?oad=1'), false);
 });
 
-test('prune rules support dot, [], [-], required paths, and matchValue', () => {
+test('player ad counts distinguish empty arrays and absent flags from zero and empty strings', () => {
   const payload = {
-    marker: true,
-    items: [
-      { id: 'keep', flags: { ad: false }, secretAd: [1, 2] },
-      { id: 'drop', flags: { ad: true } },
-    ],
+    adPlacements: 0,
+    playerAds: '',
+    adSlots: undefined,
+    playerResponse: { adPlacements: false, playerAds: null, adSlots: [] },
   };
-  const prune = (...rules: Parameters<typeof compilePruneRules>[0]) =>
-    pruneCompiledRules(payload, compilePruneRules(rules));
+  assert.equal(pruneYouTubeDynamicObject(payload, videoOnly).prunedCount, 2);
+  assert.deepEqual(payload, { adSlots: undefined, playerResponse: {} });
+  assert.equal(rewriteYouTubeJsonText('{"playerAds":0}', WATCH_URL, videoOnly)?.text, '{}');
+});
 
-  const skipped = prune({ anyRequiredPaths: ['nonexistent'], paths: ['items.[-].flags.ad'] });
-  assert.equal(skipped.changed, false);
-
-  const pruned = prune(
-    {
-      anyRequiredPaths: ['marker'],
-      paths: ['items.[-].flags.ad'],
-      matchValue: (value) => value === true,
-    },
-    { paths: ['items.[].secretAd'] },
-  );
-  assert.deepEqual(pruned, { changed: true, prunedCount: 3 });
-  assert.deepEqual(payload.items, [{ id: 'keep', flags: { ad: false } }]);
+test('both Shorts lists keep their identities and require exact ad markers', () => {
+  const flag = (isAd: unknown) => ({
+    command: { reelWatchEndpoint: { adClientParams: { isAd } } },
+  });
+  const entries = [
+    flag('true'),
+    flag(true),
+    { adSlotRenderer: undefined },
+    { adSlotRenderer: null },
+  ];
+  const nested = [{ adSlotRenderer: false }, null, flag(true), flag(false)];
+  const payload = { entries, reelWatchSequenceResponse: { entries: nested } };
+  assert.equal(pruneYouTubeDynamicObject(payload, videoOnly).prunedCount, 4);
+  assert.equal(payload.entries, entries);
+  assert.equal(payload.reelWatchSequenceResponse.entries, nested);
+  assert.deepEqual(entries, [flag('true'), { adSlotRenderer: undefined }]);
+  assert.deepEqual(nested, [null, flag(false)]);
 });
 
 test('player pruning preserves heartbeat params and the signed enforcement message', () => {
@@ -259,7 +263,7 @@ test('banner filtering preserves player fields in mixed network and page-made pa
       assert.deepEqual(payload, expected);
     }
     const parsed = structuredClone([mixed]);
-    assert.equal(pruneYouTubeParsedText(parsed, { video: true, banners: true }).prunedCount, 2);
+    assert.equal(pruneYouTubeParsedText(parsed, { video: true, banners: true }), 2);
     assert.deepEqual(parsed, [expected]);
   }
 });
@@ -372,9 +376,7 @@ test('pruneYouTubeFeedPayload strips sponsored cards and ad engagement panels wh
     companionSlots: [{ id: 'c1' }],
   };
 
-  const result = pruneYouTubeFeedPayload(payload);
-  assert.equal(result.changed, true);
-  assert.equal(result.prunedCount, 4);
+  assert.equal(pruneYouTubeFeedPayload(payload), 4);
   assert.deepEqual(payload.contents, [
     { richItemRenderer: { content: { videoRenderer: { videoId: 'ok1' } } } },
   ]);
@@ -389,20 +391,20 @@ test('page-made JSON keeps player ad keys while renamed API responses are still 
   const player = { adPlacements: [{ id: 1 }], playerAds: [{ id: 2 }], adSlots: [{ id: 3 }] };
   for (const bait of [player, { playerResponse: player }, [{ playerResponse: player }]]) {
     const before = JSON.stringify(bait);
-    assert.equal(pruneYouTubeParsedText(bait, options).changed, false);
+    assert.equal(pruneYouTubeParsedText(bait, options), 0);
     assert.equal(JSON.stringify(bait), before);
   }
 
   const feed = { contents: [{ promotedVideoRenderer: {} }, { videoRenderer: {} }] };
-  assert.equal(pruneYouTubeParsedText(feed, { video: true, banners: false }).changed, false);
-  assert.equal(pruneYouTubeParsedText(feed, options).changed, true);
+  assert.equal(pruneYouTubeParsedText(feed, { video: true, banners: false }), 0);
+  assert.equal(pruneYouTubeParsedText(feed, options), 1);
   assert.deepEqual(feed.contents, [{ videoRenderer: {} }]);
 
   // YouTube reads search pages and the watch page's second half this way.
   for (const key of ['onResponseReceivedCommands', 'watchNextResponse', 'continuationContents']) {
     const results = [{ adSlotRenderer: {} }, { videoRenderer: {} }];
     const page = { [key]: { itemSectionRenderer: { contents: results } } };
-    assert.equal(pruneYouTubeParsedText(page, options).prunedCount, 1, key);
+    assert.equal(pruneYouTubeParsedText(page, options), 1, key);
     assert.deepEqual(results, [{ videoRenderer: {} }]);
   }
 

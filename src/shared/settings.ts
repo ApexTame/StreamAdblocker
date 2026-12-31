@@ -79,7 +79,7 @@ const defaults: Settings = {
   kick: DEFAULT_KICK,
   peacock: DEFAULT_PEACOCK,
   youtube: DEFAULT_YOUTUBE,
-  pausedUntil: parsePausedSites(undefined),
+  pausedUntil: platformNumbers(undefined, parsePausedUntil),
 };
 
 export type PlatformTotals = Record<PlatformId, number>;
@@ -104,180 +104,97 @@ export function sanitizeDuration(raw: unknown): number {
     : 0;
 }
 
-export function parsePlatformDurations(raw: unknown): PlatformTotals {
-  if (typeof raw === 'object' && raw !== null) {
-    const candidate = raw as Record<string, unknown>;
-    return {
-      twitch: sanitizeDuration(candidate.twitch),
-      kick: sanitizeDuration(candidate.kick),
-      peacock: sanitizeDuration(candidate.peacock),
-      youtube: sanitizeDuration(candidate.youtube),
-    };
-  }
-  return { twitch: 0, kick: 0, peacock: 0, youtube: 0 };
-}
-
-export function parsePlatformTotals(raw: unknown, legacyTotal?: unknown): PlatformTotals {
-  if (typeof raw === 'object' && raw !== null) {
-    const candidate = raw as Record<string, unknown>;
-    return {
-      twitch: sanitizeCount(candidate.twitch),
-      kick: sanitizeCount(candidate.kick),
-      peacock: sanitizeCount(candidate.peacock),
-      youtube: sanitizeCount(candidate.youtube),
-    };
-  }
-  // The legacy total has no per-site breakdown. Preserve it in the original Twitch counter.
+function platformNumbers(raw: unknown, read: (value: unknown) => number): PlatformTotals {
+  const values = typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : {};
   return {
-    twitch: sanitizeCount(legacyTotal),
-    kick: 0,
-    peacock: 0,
-    youtube: 0,
+    twitch: read(values.twitch),
+    kick: read(values.kick),
+    peacock: read(values.peacock),
+    youtube: read(values.youtube),
   };
 }
 
-function parsePlatforms(value: unknown): PlatformFlags | undefined {
-  if (value === undefined) return { ...DEFAULT_PLATFORMS };
-  if (typeof value !== 'object' || value === null) return;
-  const candidate = value as Record<string, unknown>;
-  const twitch = candidate.twitch ?? DEFAULT_PLATFORMS.twitch;
-  const kick = candidate.kick ?? DEFAULT_PLATFORMS.kick;
-  const peacock = candidate.peacock ?? DEFAULT_PLATFORMS.peacock;
-  const youtube = candidate.youtube ?? DEFAULT_PLATFORMS.youtube;
-  if (
-    typeof twitch !== 'boolean' ||
-    typeof kick !== 'boolean' ||
-    typeof peacock !== 'boolean' ||
-    typeof youtube !== 'boolean'
-  ) {
-    return;
-  }
-  return { twitch, kick, peacock, youtube };
+export function parsePlatformDurations(raw: unknown): PlatformTotals {
+  return platformNumbers(raw, sanitizeDuration);
+}
+
+export function parsePlatformTotals(raw: unknown, legacyTotal?: unknown): PlatformTotals {
+  // Older profiles have a single Twitch counter.
+  return platformNumbers(
+    typeof raw === 'object' && raw !== null ? raw : { twitch: legacyTotal },
+    sanitizeCount,
+  );
 }
 
 export type AllowListIndex = WeakMap<readonly string[], ReadonlySet<string>>;
 
-function uniqueList(values: string[], index?: AllowListIndex): string[] {
-  const members = new Set(values);
+function parseList(
+  raw: unknown,
+  site: 'twitch' | 'kick' | 'youtube',
+  index?: AllowListIndex,
+): string[] | undefined {
+  if (!Array.isArray(raw)) return;
+  const pattern = site === 'kick' ? /^[a-zA-Z0-9_-]{1,100}$/ : /^\w{1,25}$/;
+  const members = new Set<string>();
+  for (const name of raw) {
+    if (site === 'youtube') {
+      if (!isYouTubeCreatorId(name)) return;
+      members.add(name);
+    } else {
+      if (typeof name !== 'string' || !pattern.test(name)) return;
+      members.add(name.toLowerCase());
+    }
+  }
   const list = [...members];
   if (list.length) index?.set(list, members);
   return list;
 }
 
-function parseKickSettings(value: unknown, index?: AllowListIndex): KickSettings | undefined {
-  if (value === undefined) return { ...DEFAULT_KICK, whitelist: [] };
-  if (typeof value !== 'object' || value === null) return;
-  const candidate = value as Record<string, unknown>;
-  const live = candidate.live ?? DEFAULT_KICK.live;
-  const vod = candidate.vod ?? DEFAULT_KICK.vod;
-  const endStream = candidate.endStream ?? DEFAULT_KICK.endStream;
-  const banners = candidate.banners ?? DEFAULT_KICK.banners;
-  const indicator = candidate.indicator ?? DEFAULT_KICK.indicator;
-  const whitelist = candidate.whitelist ?? [];
-  if (
-    typeof live !== 'boolean' ||
-    typeof vod !== 'boolean' ||
-    typeof endStream !== 'boolean' ||
-    typeof banners !== 'boolean' ||
-    typeof indicator !== 'boolean' ||
-    !Array.isArray(whitelist) ||
-    !whitelist.every((name) => typeof name === 'string' && /^[a-zA-Z0-9_-]{1,100}$/.test(name))
-  ) {
-    return;
+function parseOptions<T extends Record<string, boolean | string[]>>(
+  raw: unknown = {},
+  defaults: T,
+  site?: 'kick' | 'youtube',
+  index?: AllowListIndex,
+): T | undefined {
+  if (typeof raw !== 'object' || raw === null) return;
+  const result = { ...defaults };
+  const fields: Record<string, boolean | string[]> = result;
+  for (const [key, fallback] of Object.entries(defaults)) {
+    const value = (raw as Record<string, unknown>)[key] ?? fallback;
+    if (typeof fallback === 'boolean') {
+      if (typeof value !== 'boolean') return;
+      fields[key] = value;
+    } else {
+      const list = site && parseList(value, site, index);
+      if (!list) return;
+      fields[key] = list;
+    }
   }
-  return {
-    live,
-    vod,
-    endStream,
-    banners,
-    indicator,
-    whitelist: uniqueList(
-      whitelist.map((name) => name.toLowerCase()),
-      index,
-    ),
-  };
-}
-
-function parsePeacockSettings(value: unknown): PeacockSettings | undefined {
-  if (value === undefined) return { ...DEFAULT_PEACOCK };
-  if (typeof value !== 'object' || value === null) return;
-  const candidate = value as Record<string, unknown>;
-  const vod = candidate.vod ?? DEFAULT_PEACOCK.vod;
-  const live = candidate.live ?? DEFAULT_PEACOCK.live;
-  const indicator = candidate.indicator ?? DEFAULT_PEACOCK.indicator;
-  if (typeof vod !== 'boolean' || typeof live !== 'boolean' || typeof indicator !== 'boolean') {
-    return;
-  }
-  return { vod, live, indicator };
-}
-
-function parseYouTubeSettings(value: unknown, index?: AllowListIndex): YouTubeSettings | undefined {
-  if (value === undefined) return { ...DEFAULT_YOUTUBE, whitelist: [] };
-  if (typeof value !== 'object' || value === null) return;
-  const candidate = value as Record<string, unknown>;
-  const video = candidate.video ?? DEFAULT_YOUTUBE.video;
-  const banners = candidate.banners ?? DEFAULT_YOUTUBE.banners;
-  const indicator = candidate.indicator ?? DEFAULT_YOUTUBE.indicator;
-  const whitelist = candidate.whitelist ?? [];
-  if (
-    typeof video !== 'boolean' ||
-    typeof banners !== 'boolean' ||
-    typeof indicator !== 'boolean' ||
-    !Array.isArray(whitelist) ||
-    !whitelist.every(isYouTubeCreatorId)
-  ) {
-    return;
-  }
-  return { video, banners, indicator, whitelist: uniqueList(whitelist, index) };
-}
-
-function parsePausedSites(value: unknown): Settings['pausedUntil'] {
-  const candidate = (typeof value === 'object' && value !== null ? value : {}) as Record<
-    string,
-    unknown
-  >;
-  return {
-    twitch: parsePausedUntil(candidate.twitch),
-    kick: parsePausedUntil(candidate.kick),
-    peacock: parsePausedUntil(candidate.peacock),
-    youtube: parsePausedUntil(candidate.youtube),
-  };
+  return result;
 }
 
 export function parseSettings(value: unknown, index?: AllowListIndex): Settings | undefined {
   if (typeof value !== 'object' || value === null) return;
   const candidate = value as Record<string, unknown>;
-  const { stream, display, indicator, whitelist } = candidate;
-  const platforms = parsePlatforms(candidate.platforms);
-  const kick = parseKickSettings(candidate.kick, index);
-  const peacock = parsePeacockSettings(candidate.peacock);
-  const youtube = parseYouTubeSettings(candidate.youtube, index);
-  if (
-    !platforms ||
-    !kick ||
-    !peacock ||
-    !youtube ||
-    typeof stream !== 'boolean' ||
-    typeof display !== 'boolean' ||
-    typeof indicator !== 'boolean' ||
-    !Array.isArray(whitelist) ||
-    !whitelist.every((name) => typeof name === 'string' && /^\w{1,25}$/.test(name))
-  ) {
+  const { stream, display, indicator } = candidate;
+  if (typeof stream !== 'boolean' || typeof display !== 'boolean' || typeof indicator !== 'boolean')
     return;
-  }
+  const whitelist = parseList(candidate.whitelist, 'twitch', index);
+  const platforms = parseOptions(candidate.platforms, DEFAULT_PLATFORMS);
+  const kick = parseOptions(candidate.kick, DEFAULT_KICK, 'kick', index);
+  const peacock = parseOptions(candidate.peacock, DEFAULT_PEACOCK);
+  const youtube = parseOptions(candidate.youtube, DEFAULT_YOUTUBE, 'youtube', index);
+  if (!whitelist || !platforms || !kick || !peacock || !youtube) return;
   return {
     platforms,
     stream,
     display,
     indicator,
-    whitelist: uniqueList(
-      whitelist.map((name) => name.toLowerCase()),
-      index,
-    ),
+    whitelist,
     kick,
     peacock,
     youtube,
-    pausedUntil: parsePausedSites(candidate.pausedUntil),
+    pausedUntil: platformNumbers(candidate.pausedUntil, parsePausedUntil),
   };
 }
 
@@ -299,13 +216,12 @@ export function parseSettingsChange(
 export function settingsKey(
   settings: Settings,
   id: PlatformId,
-  scope: 'page' | 'badge' | 'controls' = 'page',
+  scope: 'badge' | 'controls',
 ): string {
   const { platforms, pausedUntil, stream, display, indicator, whitelist } = settings;
   const own = id === 'twitch' ? { stream, display, indicator, whitelist } : settings[id];
-  let options: object = own;
-  if (scope === 'badge') options = { ...own, indicator: undefined };
-  if (scope === 'controls') options = { ...own, whitelist: undefined };
+  const options =
+    scope === 'badge' ? { ...own, indicator: undefined } : { ...own, whitelist: undefined };
   return JSON.stringify([platforms[id], pausedUntil[id], options]);
 }
 
@@ -323,11 +239,7 @@ export async function readSettings(
   index?: AllowListIndex,
 ): Promise<Settings> {
   const values = await api.storage.local.get(keys ?? defaults);
-  const candidate: Record<string, unknown> = { ...defaults };
-  for (const key of keys ?? Object.keys(defaults)) {
-    if (Object.hasOwn(values, key)) candidate[key] = values[key];
-  }
-  const settings = parseSettings(candidate, index);
+  const settings = parseSettings({ ...defaults, ...values }, index);
   if (settings) return settings;
   onInvalid?.();
   return structuredClone(defaults);

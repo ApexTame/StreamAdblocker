@@ -61,22 +61,19 @@ export function nextLiveBlocking(
   current: LiveBlocking | undefined,
   activity: Activity,
   now: number,
-): LiveBlocking | undefined {
-  if (activity.state !== 'blocking') return undefined;
-  const source = activity.source ?? current?.source;
-  const { adType } = activity;
-  let endsAt = source === 'banners' ? undefined : current?.endsAt;
-  if (activity.remainingSec !== undefined && source !== 'banners') {
+): LiveBlocking {
+  const { source, adType } = activity;
+  let endsAt = current?.endsAt;
+  if (activity.remainingSec !== undefined) {
     const nextEnd = Math.round(now + activity.remainingSec * 1_000);
     if (endsAt === undefined || Math.abs(nextEnd - endsAt) > LIVE_COUNTDOWN_DRIFT_MS) {
       endsAt = nextEnd;
     }
   }
   const streamResolution =
-    source === 'blank' || source === 'banners'
+    source === 'blank'
       ? undefined
       : (activity.resolution ?? (isResolution(activity.quality) ? activity.quality : undefined));
-  if (!source && !adType && !streamResolution && endsAt === undefined) return undefined;
   return {
     ...(source ? { source } : {}),
     ...(adType ? { adType } : {}),
@@ -86,12 +83,8 @@ export function nextLiveBlocking(
 }
 
 /** Prefers the actual decoded <video> resolution over stream-reported metadata. */
-export function resolveLiveBlocking(
-  live: LiveBlocking | undefined,
-  root: ParentNode = document,
-): LiveBlocking | undefined {
-  if (!live) return undefined;
-  if (live.source === 'blank' || live.source === 'banners') return live;
+export function resolveLiveBlocking(live: LiveBlocking, root: ParentNode = document): LiveBlocking {
+  if (live.source === 'blank') return live;
   const actual = readPlaybackResolution(root);
   return actual ? { ...live, resolution: actual } : live;
 }

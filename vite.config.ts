@@ -21,24 +21,14 @@ async function bundleIife(entry: string, define: Record<string, string> = {}): P
   const result = await build({
     configFile: false,
     logLevel: 'silent',
-    define: {
-      'process.env.NODE_ENV': '"production"',
-      ...define,
-    },
+    define,
     build: {
       write: false,
       target: browserVersions,
-      minify: true,
       lib: {
         entry: r(entry),
         formats: ['iife'],
         name: 'StreamAdblocker',
-        fileName: 'script',
-      },
-      rollupOptions: {
-        output: {
-          extend: true,
-        },
       },
     },
   });
@@ -129,7 +119,6 @@ export default defineConfig(({ mode }) => {
     plugins: [react(), extensionFilesPlugin(target)],
     build: {
       outDir: getOutDir(target),
-      emptyOutDir: true,
       target: browserVersions,
       cssCodeSplit: false,
       rollupOptions: {

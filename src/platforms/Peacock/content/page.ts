@@ -1,4 +1,4 @@
-import { savePageCache } from '../../../shared/pageCache.ts';
+import { readPageCache, savePageCache } from '../../../shared/pageCache.ts';
 import { readPauseHint } from '../../../shared/pause.ts';
 import { asRecord, isRecord } from '../../../shared/record.ts';
 import type { Activity } from '../../../shared/types.ts';
@@ -19,18 +19,9 @@ function readConfig(value: unknown): PeacockRuntimeConfig | undefined {
   return { vod: config.vod, live: config.live };
 }
 
-function readCachedConfig(): PeacockRuntimeConfig {
-  try {
-    const raw = window.localStorage.getItem(CONFIG_CACHE_KEY);
-    return raw ? (readConfig(JSON.parse(raw)) ?? DEFAULT_CONFIG) : DEFAULT_CONFIG;
-  } catch {
-    return DEFAULT_CONFIG;
-  }
-}
-
 function installPeacockPage(): void {
   const state = {
-    config: readCachedConfig(),
+    config: readConfig(readPageCache(CONFIG_CACHE_KEY)) ?? DEFAULT_CONFIG,
     paused: readPauseHint() > 0,
     lastTitle: '',
     lastReportedAt: { vod: -Infinity, live: -Infinity },

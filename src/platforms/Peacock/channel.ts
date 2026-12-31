@@ -21,10 +21,7 @@ export function peacockAssetFromUrl(value: string): string | undefined {
   const url = parsePeacockUrl(value);
   if (!url) return undefined;
 
-  const parts = url.pathname
-    .split('/')
-    .map((part) => part.trim())
-    .filter(Boolean);
+  const parts = url.pathname.split('/').filter(Boolean);
 
   if (parts[0]?.toLowerCase() !== 'watch') return undefined;
 

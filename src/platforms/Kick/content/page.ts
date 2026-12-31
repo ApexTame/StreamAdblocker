@@ -1,14 +1,9 @@
 import { isFreshLiveMaster } from '../../../api/Kick/liveSource.ts';
 import { createPlayerNotification } from '../../../shared/playerNotification.ts';
-import { savePageCache } from '../../../shared/pageCache.ts';
+import { readPageCache, savePageCache } from '../../../shared/pageCache.ts';
 import { readPauseHint } from '../../../shared/pause.ts';
 import { asRecord } from '../../../shared/record.ts';
-import {
-  MAX_AD_DURATION_SEC,
-  sanitizeSavedSec,
-  type Activity,
-  type AdType,
-} from '../../../shared/types.ts';
+import { sanitizeSavedSec, type Activity, type AdType } from '../../../shared/types.ts';
 import { getKickRoute, kickChannelFromUrl, normalizeKickChannelSlug } from '../channel.ts';
 import { installKickPlaybackInterceptor } from '../playback/playbackInterceptor.ts';
 import {
@@ -18,7 +13,6 @@ import {
   resolveKickPolicy,
   type KickAdKind,
   type KickPreferences,
-  type KickWorkerReport,
   type KickWorkerSettings,
 } from '../playback/types.ts';
 import { startKickNativeBlocker } from '../player/nativeBlocker.ts';
@@ -54,13 +48,8 @@ function normalizePreferences(value: Record<string, unknown>): KickPreferences {
 }
 
 function readCachedPreferences(): KickPreferences {
-  try {
-    const raw = window.localStorage.getItem(CACHE_KEY);
-    const parsed = raw && asRecord(JSON.parse(raw));
-    return parsed ? normalizePreferences(parsed) : defaultKickPreferences();
-  } catch {
-    return defaultKickPreferences();
-  }
+  const parsed = readPageCache(CACHE_KEY);
+  return parsed ? normalizePreferences(parsed) : defaultKickPreferences();
 }
 
 function blockingPreferencesEqual(left: KickPreferences, right: KickPreferences): boolean {
@@ -71,37 +60,6 @@ function blockingPreferencesEqual(left: KickPreferences, right: KickPreferences)
     left.banners === right.banners &&
     left.whitelist.length === right.whitelist.length &&
     left.whitelist.every((channel, index) => channel === right.whitelist[index])
-  );
-}
-
-function isValidWorkerReport(value: unknown): value is KickWorkerReport {
-  if (!value || typeof value !== 'object') return false;
-  const report = value as Partial<KickWorkerReport>;
-  return (
-    report.name === KICK_WORKER_PROTOCOL &&
-    (report.kind === 'vod' || report.kind === 'live') &&
-    (report.preroll === undefined || typeof report.preroll === 'boolean') &&
-    typeof report.channel === 'string' &&
-    report.channel.length <= 100 &&
-    Array.isArray(report.segments) &&
-    report.segments.length > 0 &&
-    report.segments.length <= 4_096 &&
-    report.segments.every(
-      (segment) =>
-        segment &&
-        typeof segment.id === 'string' &&
-        segment.id.length > 0 &&
-        segment.id.length <= 2_048 &&
-        !/[?#]/u.test(segment.id) &&
-        Number.isFinite(segment.duration) &&
-        segment.duration > 0 &&
-        segment.duration <= MAX_AD_DURATION_SEC &&
-        (segment.offset === undefined ||
-          (typeof segment.offset === 'number' &&
-            Number.isFinite(segment.offset) &&
-            segment.offset >= 0)) &&
-        (segment.preroll === undefined || typeof segment.preroll === 'boolean'),
-    )
   );
 }
 
@@ -185,7 +143,6 @@ function flushKickBlobRevokes(): void {
 }
 
 class KickPlayerWorker extends NativeWorker {
-  private active = false;
   private lastConfiguration = '';
   private lastPath = location.pathname;
 
@@ -209,14 +166,13 @@ class KickPlayerWorker extends NativeWorker {
       throw error;
     }
 
-    this.active = true;
     this.lastConfiguration = JSON.stringify(initial);
     workers.add(this);
     this.addEventListener('message', this.handleMessage);
   }
 
   synchronize(): void {
-    if (!this.active) return;
+    if (!workers.has(this)) return;
     const next = buildWorkerSettings();
     const serialized = JSON.stringify(next);
     const routeChanged = this.lastPath !== location.pathname;
@@ -238,22 +194,24 @@ class KickPlayerWorker extends NativeWorker {
 
     // A worker can keep playing after an uncaught error. Only a failed import ends startup.
     if (message.entryFailed === true) return this.release();
-    if (!this.active || !isValidWorkerReport(message)) return;
-    if (!policy(message.channel)[message.kind]) return;
-    // Live #EXT-X-GAP skips segments without replacing live video, and VOD mid-rolls may never be
-    // reached, so credit only leading VOD pre-rolls immediately skipped at startup.
-    const savedSec =
-      message.kind === 'vod'
-        ? message.segments.reduce(
-            (sum, segment) => sum + (segment.preroll ? segment.duration : 0),
-            0,
-          )
-        : 0;
-    reportBlocked(message.kind, message.channel, message.preroll ? 'preroll' : undefined, savedSec);
+    const { kind, channel, preroll, savedSec } = message;
+    if (
+      !workers.has(this) ||
+      (kind !== 'vod' && kind !== 'live') ||
+      typeof channel !== 'string' ||
+      channel.length > 100 ||
+      (preroll !== undefined && typeof preroll !== 'boolean') ||
+      typeof savedSec !== 'number' ||
+      !Number.isFinite(savedSec) ||
+      savedSec < 0 ||
+      (kind === 'live' && savedSec !== 0) ||
+      !policy(channel)[kind]
+    )
+      return;
+    reportBlocked(kind, channel, preroll ? 'preroll' : undefined, savedSec);
   };
 
   private readonly release = (): void => {
-    this.active = false;
     workers.delete(this);
     this.removeEventListener('message', this.handleMessage);
   };
@@ -285,7 +243,7 @@ function syncWorkers(): void {
 
 // Resynchronizes reused IVS workers whenever Kick mounts a new video player across SPA navigations.
 function watchPlayers(): () => void {
-  return watchReactComponents<Record<string, unknown>, null>({
+  return watchReactComponents({
     document: window.document,
     identify: (fiber) =>
       fiber.type === 'video' && fiber.memoizedProps?.id === 'video-player'
@@ -355,7 +313,6 @@ window.addEventListener('pagehide', (event) => {
   for (const restore of restoreHistory) restore();
   stopPageWatchers();
   flushKickBlobRevokes();
-  notification.clear();
 });
 
 window.addEventListener('message', (event) => {
@@ -379,6 +336,3 @@ window.addEventListener('message', (event) => {
 });
 
 window.postMessage({ kickAdblockerGetSettings: true }, location.origin);
-if (!hasKickBlockingEnabled(preferences)) {
-  preferences = { ...DISABLED_KICK_PREFERENCES };
-}
