@@ -41,7 +41,8 @@ export function installHermesObserver({
         id: channel,
         state: 'blocking',
         source: 'embed',
-        adType: 'commercial',
+        // Twitch sends the notice only to people already watching, so for them it is a mid-roll.
+        adType: 'midroll',
         quality: 'HD',
         remainingSec: Math.max(0, (endsAt - now) / 1_000),
         ...credit,

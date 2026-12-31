@@ -882,7 +882,7 @@ try {
     );
     ws.close();
   });
-  await badge.getByText('Blocking commercials').waitFor();
+  await badge.getByText('Blocking mid-roll ads').waitFor();
   assert.equal(await fallback.isVisible(), false);
   await badge.getByText('HD', { exact: true }).waitFor();
   // Twitch's commercial length turns the notification timer into a countdown.

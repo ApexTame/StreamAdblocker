@@ -100,7 +100,7 @@ test('a player notification names the ads it blocks and drops what a new break d
     [{ source: 'backup', adType: 'preroll' }, 'Blocking pre-roll ads'],
     [{ source: 'backup', adType: 'midroll' }, 'Blocking mid-roll ads'],
     [{ source: 'backup', adType: 'postroll' }, 'Blocking post-roll ads'],
-    [{ source: 'embed', adType: 'commercial' }, 'Blocking commercials'],
+    [{ source: 'embed', adType: 'midroll' }, 'Blocking mid-roll ads'],
     [{ source: 'backup' }, 'Blocking stream ads'],
     [{ source: 'live' }, 'Blocking live ads'],
     [{ source: 'vod' }, 'Blocking VOD ads'],
@@ -142,14 +142,14 @@ test('a commercial notice does not rename or retime a break the playlist reports
     id: 'demo',
     state: 'blocking',
     source: 'embed',
-    adType: 'commercial',
+    adType: 'midroll',
     remainingSec: 180,
   } as const;
   const playlist = {
     id: 'demo',
     state: 'blocking',
     source: 'backup',
-    adType: 'midroll',
+    adType: 'postroll',
     remainingSec: 60,
   } as const;
   const next = (current: Parameters<typeof nextOverlayActivity>[0], event: Activity, now: number) =>
@@ -157,12 +157,12 @@ test('a commercial notice does not rename or retime a break the playlist reports
   const known = next(undefined, playlist, 0);
   assert.deepEqual(next(known, notice, 5_000), known);
   // Repeated notices must not keep a break alive that the playlist no longer reports.
-  assert.equal(next(next(known, notice, 5_000), notice, 13_000).live?.adType, 'commercial');
+  assert.equal(next(next(known, notice, 5_000), notice, 13_000).live?.adType, 'midroll');
 
   const noticed = next(undefined, notice, 0);
-  assert.equal(noticed.live?.adType, 'commercial');
+  assert.equal(noticed.live?.adType, 'midroll');
   assert.equal(next(noticed, notice, 8_000).expires, 20_000);
-  assert.equal(next(noticed, playlist, 1_000).live?.adType, 'midroll');
+  assert.equal(next(noticed, playlist, 1_000).live?.adType, 'postroll');
 });
 
 test('parseSettings preserves legacy storage and validates multi-platform flags', () => {
@@ -262,7 +262,7 @@ test('activity reports reject unknown sources and invalid IDs', () => {
     assert.equal(isActivity({ ...event, source }), true);
   }
   assert.equal(isActivity({ ...event, source: 'other' }), false);
-  for (const adType of ['preroll', 'midroll', 'postroll', 'commercial', 'csai', 'ssai']) {
+  for (const adType of ['preroll', 'midroll', 'postroll', 'csai', 'ssai']) {
     assert.equal(isActivity({ ...event, adType, resolution: '1080p' }), true);
   }
   assert.equal(isActivity({ ...event, adType: 'unknown' }), false);

@@ -13,7 +13,6 @@ const AD_TYPE_LABELS: Record<AdType, string> = {
   preroll: 'pre-roll ads',
   midroll: 'mid-roll ads',
   postroll: 'post-roll ads',
-  commercial: 'commercials',
   csai: 'client-side ads',
   ssai: 'stitched ads',
 };
@@ -22,7 +21,6 @@ const SOURCE_LABELS: Partial<Record<BlockSource, string>> = {
   backup: 'stream ads',
   archive: 'stream ads',
   blank: 'stream ads',
-  embed: 'commercials',
   csai: 'client-side ads',
   live: 'live ads',
   vod: 'VOD ads',

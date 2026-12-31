@@ -446,6 +446,7 @@ test('Hermes commercial observer ignores duplicate notices and returns credited 
   // Full 30s break ignores a duplicate notice arriving at 20s and still credits 30s exact.
   sendCommercial(30);
   assert.equal(events.at(-1)?.state, 'blocking');
+  assert.equal(events.at(-1)?.adType, 'midroll');
   assert.equal(events.at(-1)?.savedSec, undefined);
   t.mock.timers.tick(20_000);
   sendCommercial(30);

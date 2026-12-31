@@ -7,6 +7,7 @@
 - Improved: Less background work while scrolling YouTube, watching busy Kick chats, playing Peacock videos, or keeping several tabs open.
 - Fixed: Twitch recovers more reliably after a connection drops during an ad break and returns to live HD sooner.
 - Fixed: Twitch no longer reports a blocked ad after a canceled playback request.
+- Fixed: The notification on the Twitch player now says "mid-roll ads" instead of "commercials" when a break is blocked before it starts.
 - Fixed: Kick live ads no longer slip through when a duplicate channel check stalls.
 - Fixed: Kick can retry a recording after an interrupted download without counting ads from an incomplete playlist.
 
