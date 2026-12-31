@@ -4,6 +4,7 @@ import {
   classifyPeacockAdUrl,
   classifyPeacockPlayoutUrl,
   isPeacockBrowserConfigUrl,
+  type PeacockPlayoutKind,
 } from '../src/api/Peacock/endpoints.ts';
 import { rewritePeacockBrowserConfig, rewritePeacockPlayout } from '../src/api/Peacock/playout.ts';
 import {
@@ -12,10 +13,7 @@ import {
   peacockAssetFromUrl,
 } from '../src/platforms/Peacock/channel.ts';
 import { patchPeacockCvsdk } from '../src/platforms/Peacock/playback/cvsdkHook.ts';
-import type {
-  PeacockBlockEvent,
-  PeacockRuntimeConfig,
-} from '../src/platforms/Peacock/playback/types.ts';
+import type { PeacockRuntimeConfig } from '../src/platforms/Peacock/playback/types.ts';
 
 test('Peacock endpoint classifiers match OVP playouts, browser-config, and ad servers precisely', () => {
   assert.equal(
@@ -182,7 +180,7 @@ test('Peacock URL and trusted artwork helpers parse watch URLs safely', () => {
 
 test('patchPeacockCvsdk enforces dynamic per-session adsDisabled.Browser and disables prefetch/init ads', async () => {
   let config: PeacockRuntimeConfig = { vod: true, live: false };
-  const events: PeacockBlockEvent[] = [];
+  const events: PeacockPlayoutKind[] = [];
 
   class FakeCoreVideoInternal {
     static propositionExtensions: Record<string, unknown> | undefined;
@@ -191,14 +189,12 @@ test('patchPeacockCvsdk enforces dynamic per-session adsDisabled.Browser and dis
     }
   }
   class FakeCoreVideoSdk extends FakeCoreVideoInternal {
-    static initArg: Record<string, unknown> | undefined;
-    static prefetchedItem: Record<string, unknown> | undefined;
     static async initialise(opts: Record<string, unknown>) {
-      this.initArg = opts;
       this.registerPropositionExtensions({ adsDisabled: {} });
+      return opts;
     }
     static prefetch(item: Record<string, unknown>) {
-      this.prefetchedItem = item;
+      return item;
     }
     static getPlayerController() {
       return {
@@ -211,12 +207,11 @@ test('patchPeacockCvsdk enforces dynamic per-session adsDisabled.Browser and dis
 
   patchPeacockCvsdk(
     { CoreVideoSdk: FakeCoreVideoSdk },
-    { getConfig: () => config, onBlocked: (event) => events.push(event) },
+    { getConfig: () => config, onBlocked: (source) => events.push(source) },
   );
 
   const initOpts = { sdkConfig: { addons: { adInsertion: { enabled: true } } } };
-  await FakeCoreVideoSdk.initialise(initOpts);
-  assert.equal(FakeCoreVideoSdk.initArg, initOpts);
+  assert.equal(await FakeCoreVideoSdk.initialise(initOpts), initOpts);
   assert.equal(initOpts.sdkConfig.addons.adInsertion.enabled, true);
 
   const adsDisabled = (
@@ -226,16 +221,15 @@ test('patchPeacockCvsdk enforces dynamic per-session adsDisabled.Browser and dis
   ).Browser;
   assert.equal(adsDisabled({ type: 'VOD' }), true);
   assert.equal(adsDisabled({ type: 'Live' }), false);
-  assert.deepEqual(events, [{ source: 'vod' }]);
+  assert.deepEqual(events, ['vod']);
 
   config = { vod: true, live: true };
   assert.equal(adsDisabled({ type: 'SingleLiveEvent' }), true);
-  assert.equal(events[1]?.source, 'live');
+  assert.equal(events[1], 'live');
 
   const prefetchItem: Record<string, unknown> = { type: 'VOD' };
-  FakeCoreVideoSdk.prefetch(prefetchItem);
-  assert.equal(FakeCoreVideoSdk.prefetchedItem, prefetchItem);
-  assert.deepEqual(FakeCoreVideoSdk.prefetchedItem, {
+  assert.equal(FakeCoreVideoSdk.prefetch(prefetchItem), prefetchItem);
+  assert.deepEqual(prefetchItem, {
     type: 'VOD',
     adInsertion: { disabled: true },
   });
@@ -244,10 +238,9 @@ test('patchPeacockCvsdk enforces dynamic per-session adsDisabled.Browser and dis
   assert.deepEqual(loaded.adInsertion, { disabled: true });
 
   const fullInitOpts = { sdkConfig: { addons: { adInsertion: { enabled: true } } } };
-  await FakeCoreVideoSdk.initialise(fullInitOpts);
-  assert.equal(FakeCoreVideoSdk.initArg, fullInitOpts);
-  assert.deepEqual(FakeCoreVideoSdk.initArg, {
+  assert.equal(await FakeCoreVideoSdk.initialise(fullInitOpts), fullInitOpts);
+  assert.deepEqual(fullInitOpts, {
     sdkConfig: { addons: { adInsertion: { enabled: false, forceDisableAdInsertion: true } } },
   });
-  assert.deepEqual(events, [{ source: 'vod' }, { source: 'live' }]);
+  assert.deepEqual(events, ['vod', 'live']);
 });

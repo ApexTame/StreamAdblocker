@@ -130,7 +130,7 @@ const readCsai = (tab) =>
     },
     csaiUrl,
   );
-let holdPage = Promise.withResolvers();
+const holdPage = Promise.withResolvers();
 let capturedPageTokenReq = null;
 let capturedSubTokenPlayerType = null;
 
@@ -405,15 +405,9 @@ await context.route('https://**/*', async (route) => {
       return userResponse({ videos: { edges: [] } });
     return tokenResponse('tok-' + (playerType || 'backup'), 'sig-backup');
   }
-  if (url.startsWith('https://usher.ttvnw.net/api/v2/channel/hls/silent.m3u8')) {
-    return serve(
-      '#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=1280x720,CODECS="avc1.1,mp4a.40.2"\n' +
-        cdn +
-        'native.m3u8',
-    );
-  }
-  if (url.startsWith('https://usher.ttvnw.net/api/v2/channel/hls/demo.m3u8')) {
-    const path = url.includes('sig=sig-backup') ? 'fresh' : 'native';
+  const primary = url.startsWith('https://usher.ttvnw.net/api/v2/channel/hls/demo.m3u8');
+  if (primary || url.startsWith('https://usher.ttvnw.net/api/v2/channel/hls/silent.m3u8')) {
+    const path = primary && url.includes('sig=sig-backup') ? 'fresh' : 'native';
     return serve(
       '#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=1280x720,CODECS="avc1.1,mp4a.40.2"\n' +
         cdn +
@@ -473,16 +467,10 @@ try {
       (tabId) => chrome.tabs.sendMessage(tabId, { type: 'counters' }, { frameId: 0 }),
       id,
     );
-  const readTotals = () =>
-    evaluate(
-      worker,
-      async () => (await chrome.storage.local.get('blockedByPlatform')).blockedByPlatform,
-    );
-  const readTimeSaved = () =>
-    evaluate(
-      worker,
-      async () => (await chrome.storage.local.get('timeSavedByPlatform')).timeSavedByPlatform,
-    );
+  const readStorage = (key) =>
+    evaluate(worker, async (key) => (await chrome.storage.local.get(key))[key], key);
+  const readTotals = () => readStorage('blockedByPlatform');
+  const readTimeSaved = () => readStorage('timeSavedByPlatform');
   await expectScripts();
 
   const matchedRules = await evaluate(worker, async () => {
@@ -596,8 +584,6 @@ try {
   const LIGHT = 'rgb(255, 255, 255)';
   const DARK = 'rgb(18, 22, 31)';
   const background = () => evaluate(popup, () => getComputedStyle(document.body).backgroundColor);
-  const savedTheme = () =>
-    evaluate(worker, async () => (await chrome.storage.local.get('theme')).theme);
   for (const [colorScheme, own, picked, theme] of [
     ['light', LIGHT, DARK, 'dark'],
     ['dark', DARK, LIGHT, 'light'],
@@ -615,7 +601,7 @@ try {
     await popup.getByRole('button', { name: `Use ${colorScheme} theme` }).click();
     assert.equal(await background(), own);
     await popup.waitForFunction(async () => !(await chrome.storage.local.get('theme')).theme);
-    assert.equal(await savedTheme(), undefined);
+    assert.equal(await readStorage('theme'), undefined);
   }
 
   // Home shows every platform enabled by default with separate local counts and known time saved.
@@ -679,10 +665,7 @@ try {
     await popup.waitForSelector('#kick-vod:enabled');
     await focused('#kick-vod');
     assert.equal(await popup.locator('#kick-vod').isChecked(), expected);
-    assert.equal(
-      await evaluate(worker, async () => (await chrome.storage.local.get('kick')).kick.vod),
-      expected,
-    );
+    assert.equal((await readStorage('kick')).vod, expected);
   }
   assert.deepEqual(
     await evaluate(worker, () => chrome.storage.local.get(['whitelist', 'platforms', 'youtube'])),
@@ -718,7 +701,6 @@ try {
   await banner.waitFor({ state: 'hidden' });
   // A synchronous request freezes the tab, so it cannot answer until the response is released.
   const freezeTab = async () => {
-    holdPage = Promise.withResolvers();
     const requested = page.waitForRequest('https://www.twitch.tv/hold');
     const frozen = evaluate(page, () => {
       const xhr = new XMLHttpRequest();
@@ -940,10 +922,12 @@ try {
   // Kick playback rewrite, IVS worker VOD ad trimming, and toolbar badge updates work on kick.com.
   const kickPage = await context.newPage();
   await kickPage.goto('https://kick.com/streamer');
-  const kickPlayback = await evaluate(kickPage, async () => {
-    const res = await fetch('https://web.kick.com/api/v1/stream/10/playback');
-    return res.json();
-  });
+  const readKickPlayback = (tab) =>
+    evaluate(tab, async () => {
+      const res = await fetch('https://web.kick.com/api/v1/stream/10/playback');
+      return res.json();
+    });
+  const kickPlayback = await readKickPlayback(kickPage);
   assert.equal(
     kickPlayback.playback_url.live,
     'https://test.us-west-2.playback.live-video.net/api/video/v1/streamer.m3u8',
@@ -1406,7 +1390,6 @@ try {
       },
       [key, patch],
     );
-  const saveYouTubeAllowList = (whitelist) => saveSetting('youtube', { whitelist });
   const creatorPage = await context.newPage();
   const openCreatorVideo = async () => {
     await creatorPage.goto('https://www.youtube.com/watch?v=creatorVid1');
@@ -1422,10 +1405,7 @@ try {
   await creatorPopup.getByRole('button', { name: 'Block ads here' }).click();
   await creatorPopup.getByRole('heading', { name: 'Blocking is off' }).waitFor();
   await creatorPopup.close();
-  const storedCreator = await evaluate(
-    worker,
-    async () => (await chrome.storage.local.get('youtube')).youtube,
-  );
+  const storedCreator = await readStorage('youtube');
   assert.deepEqual(storedCreator.whitelist, [creatorId]);
   assert.equal(storedCreator.indicator, true);
   assert.equal(await saveSetting('youtube', { indicator: false }), true);
@@ -1472,7 +1452,7 @@ try {
   await expectAllowance(youtubeDomains, creatorTabId);
   await creatorPage.locator('iframe').evaluate((frame) => frame.remove());
   await expectAllowance();
-  assert.equal(await saveYouTubeAllowList([]), true);
+  assert.equal(await saveSetting('youtube', { whitelist: [] }), true);
   assert.equal(await openCreatorVideo(), false);
   await expectAllowance();
   assert.equal(await readPageAd(creatorPage), '');
@@ -1635,13 +1615,7 @@ try {
   await pausePopup.getByText('Resumes in 20 min').waitFor();
   await choosePause('Off');
   await pausePopup.getByRole('heading', { name: 'Blocking is on' }).waitFor();
-  assert.equal(
-    await evaluate(
-      worker,
-      async () => (await chrome.storage.local.get('pausedUntil')).pausedUntil.peacock,
-    ),
-    Number.MAX_SAFE_INTEGER,
-  );
+  assert.equal((await readStorage('pausedUntil')).peacock, Number.MAX_SAFE_INTEGER);
   assert.equal(await pauseSite('peacock', 0), true);
   await choosePause('Until I turn it back on');
   await pausePopup.getByText('Until you turn it back on').waitFor();
@@ -1711,11 +1685,7 @@ try {
   const pausedKick = await context.newPage();
   await pausedKick.goto('https://kick.com/streamer');
   await pausedKick.waitForFunction(() => 'taPaused' in document.documentElement.dataset);
-  const readKickSource = () =>
-    evaluate(pausedKick, async () => {
-      const response = await fetch('https://web.kick.com/api/v1/stream/10/playback');
-      return (await response.json()).playback_url.live;
-    });
+  const readKickSource = async () => (await readKickPlayback(pausedKick)).playback_url.live;
   assert.equal(await readKickSource(), 'https://web.kick.com/api/v1/stream/manifest.m3u8?ads=1');
   await kickPauseBox.click();
   await pausePopup.getByRole('option', { name: 'Off' }).click();
@@ -1798,7 +1768,6 @@ try {
   await evaluate(pausedVideo, () => history.pushState({}, '', '/watch?v=lastVideo12'));
   await card.waitFor({ state: 'detached', timeout: 1_000 });
   await toggle('youtube-indicator');
-  await openOptions('Twitch');
   await pausedVideo.close();
 
   const shield = await context.newPage();

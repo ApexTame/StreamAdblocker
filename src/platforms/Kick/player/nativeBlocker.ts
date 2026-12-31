@@ -158,7 +158,7 @@ export function startKickNativeBlocker(
   page: Window,
   policy: (channel: string) => KickPolicy,
   onBlocked: (kind: KickAdKind, channel: string, adType?: AdType, savedSec?: number) => void,
-): { dispose: () => void } {
+): () => void {
   let active = true;
 
   const stopPlayers = watchReactComponents({
@@ -262,11 +262,9 @@ export function startKickNativeBlocker(
     },
   });
 
-  return {
-    dispose: () => {
-      active = false;
-      stopBanners();
-      stopPlayers();
-    },
+  return () => {
+    active = false;
+    stopBanners();
+    stopPlayers();
   };
 }

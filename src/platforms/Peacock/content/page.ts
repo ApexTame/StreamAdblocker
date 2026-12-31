@@ -1,3 +1,4 @@
+import type { PeacockPlayoutKind } from '../../../api/Peacock/endpoints.ts';
 import { readPageCache, savePageCache } from '../../../shared/pageCache.ts';
 import { readPauseHint } from '../../../shared/pause.ts';
 import { asRecord, isRecord } from '../../../shared/record.ts';
@@ -5,7 +6,7 @@ import type { Activity } from '../../../shared/types.ts';
 import { peacockAssetFromUrl } from '../channel.ts';
 import { installPeacockCvsdkHook } from '../playback/cvsdkHook.ts';
 import { installPeacockNetworkHook } from '../playback/networkHook.ts';
-import type { PeacockBlockEvent, PeacockRuntimeConfig } from '../playback/types.ts';
+import type { PeacockRuntimeConfig } from '../playback/types.ts';
 
 const PAGE_GUARD = Symbol.for('streamAdblocker.peacockPage.v1');
 const CONFIG_CACHE_KEY = 'ta_peacock_settings_cache';
@@ -13,8 +14,7 @@ const CONFIG_CACHE_KEY = 'ta_peacock_settings_cache';
 const DEFAULT_CONFIG = { vod: true, live: true };
 const PAUSED_CONFIG = { vod: false, live: false };
 
-function readConfig(value: unknown): PeacockRuntimeConfig | undefined {
-  const config = asRecord(value);
+function readConfig(config: Record<string, unknown> | undefined): PeacockRuntimeConfig | undefined {
   if (typeof config?.vod !== 'boolean' || typeof config.live !== 'boolean') return undefined;
   return { vod: config.vod, live: config.live };
 }
@@ -27,20 +27,20 @@ function installPeacockPage(): void {
     lastReportedAt: { vod: -Infinity, live: -Infinity },
   };
 
-  function reportBlocked(event: PeacockBlockEvent): void {
+  function reportBlocked(source: PeacockPlayoutKind): void {
     if (state.lastTitle !== location.pathname) {
       state.lastTitle = location.pathname;
       state.lastReportedAt = { vod: -Infinity, live: -Infinity };
     }
     const now = performance.now();
     // Deduplicate simultaneous OVP playout + CVSDK adsDisabled hits for the same playback start.
-    if (now - state.lastReportedAt[event.source] < 3_000) return;
-    state.lastReportedAt[event.source] = now;
+    if (now - state.lastReportedAt[source] < 3_000) return;
+    state.lastReportedAt[source] = now;
 
     const activity: Activity = {
       id: peacockAssetFromUrl(location.href) ?? 'peacock',
       state: 'blocking',
-      source: event.source,
+      source,
     };
     window.postMessage(
       { peacockAdblockerActivity: activity, path: location.pathname },

@@ -431,20 +431,12 @@ try {
     '1',
   );
 
-  const saveSettings = async (overrides = {}) => {
-    const saved = await inPopup(async (settings) => browser.runtime.sendMessage(settings), {
-      ...baseSettings,
-      ...overrides,
-    });
+  const save = async (update) => {
+    const saved = await inPopup((data) => browser.runtime.sendMessage(data), update);
     assert.equal(saved, true);
   };
-  const setPause = async (until) => {
-    const saved = await inPopup(
-      (until) => browser.runtime.sendMessage({ type: 'pause', platform: 'youtube', until }),
-      until,
-    );
-    assert.equal(saved, true);
-  };
+  const saveSettings = (overrides = {}) => save({ ...baseSettings, ...overrides });
+  const setPause = (until) => save({ type: 'pause', platform: 'youtube', until });
   const sessionRules = () =>
     inPopup(async () =>
       (await browser.declarativeNetRequest.getSessionRules()).map(
@@ -510,17 +502,7 @@ try {
   const twitch = await openTab(twitchUrl);
   await waitFor(() => readSlot(twitch), 'block');
   for (const display of [true, false, true]) {
-    const saved = await inPopup(
-      (checked) =>
-        browser.runtime.sendMessage({
-          type: 'toggle',
-          platform: 'twitch',
-          option: 'display',
-          checked,
-        }),
-      display,
-    );
-    assert.equal(saved, true);
+    await save({ type: 'toggle', platform: 'twitch', option: 'display', checked: display });
     await waitFor(() => readSlot(twitch), display ? 'none' : 'block');
   }
 

@@ -9,7 +9,7 @@ import {
 import type { BackupPool } from '../src/platforms/Twitch/playback/backups.ts';
 import { recovery } from '../src/platforms/Twitch/playback/recovery.ts';
 import type { Activity } from '../src/shared/types.ts';
-import { installGlobals } from './browser.ts';
+import { deferred, installGlobals } from './browser.ts';
 
 const cdn = 'https://test.playlist.ttvnw.net/';
 const variant = { url: cdn + 'source.m3u8', height: 1080, fps: 60, codec: 'avc', group: 'source' };
@@ -70,6 +70,56 @@ function setup() {
       poll(++nextPoll, body, cdn + 'native.m3u8', signal),
   };
 }
+
+test('idle releases both HD and fallback loads retained during the break', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 20_000 });
+  const { pool, poll, events } = setup();
+  const signals = new Map<string, AbortSignal>();
+  pool.fetchCleanBackup = async (_, __, options) => {
+    if (options?.tier && options.retainUntil) signals.set(options.tier, options.retainUntil);
+    return undefined;
+  };
+  await poll(windowAt(1, 1, true));
+  const aborted = () => [signals.get('hd')?.aborted, signals.get('fallback')?.aborted];
+  assert.deepEqual(aborted(), [false, false]);
+  t.mock.timers.tick(7000);
+  for (const n of [2, 3, 4]) await poll(windowAt(n, n));
+  assert.equal(events.at(-1)?.state, 'idle');
+  assert.deepEqual(aborted(), [true, true]);
+});
+
+test('an ad observed during blank registration interrupts the trailing clean streak', async () => {
+  const { pool, events } = setup();
+  const trailing =
+    windowAt(1, 2, true).replace('#EXTINF', '#EXT-X-KEY:METHOD=NONE\n#EXTINF') +
+    '\n#EXTINF:2,live\n' +
+    cdn +
+    'program.ts';
+  const marked = windowAt(2, 3) + '\n#EXT-X-CUE-OUT:15';
+  let nested: Promise<string> | undefined;
+  const poll = recovery({
+    request: async () => assert.fail('no backup request expected'),
+    channel: 'demo',
+    target: variant,
+    pool,
+    onBlankUri: () => {
+      nested ??= poll(2, marked, variant.url);
+    },
+    onActivity: (event) => events.push(event),
+  });
+  await poll(1, trailing, variant.url);
+  await nested;
+  await poll(3, trailing, variant.url);
+  assert.deepEqual(
+    events.map((event) => event.state),
+    ['blocking'],
+  );
+  await poll(4, trailing, variant.url);
+  assert.deepEqual(
+    events.map((event) => event.state),
+    ['blocking', 'idle'],
+  );
+});
 
 test('sequence numbers stay continuous across a break, a gap and a second ad', async () => {
   const { state, poll } = setup();
@@ -178,10 +228,7 @@ test('a late dirty active poll cannot invalidate a newer healthy rendition', asy
 test('overlapping pre-roll polls share the newest result and cancel obsolete lookup work', async () => {
   const { pool, state, poll, events } = setup();
   let superseded: AbortSignal | null | undefined;
-  let release!: () => void;
-  const pending = new Promise<void>((resolve) => {
-    release = resolve;
-  });
+  const { promise: pending, resolve: release } = deferred();
   pool.fetchCleanBackup = async (_, signal) => {
     if (!superseded) {
       superseded = signal;
@@ -204,10 +251,7 @@ test('an advancing archive probes fresh HD then live fallback without waiting fo
   t.mock.timers.enable({ apis: ['Date'], now: 20_000 });
   const { pool, poll, events } = setup();
   const tiers: string[] = [];
-  let release!: () => void;
-  const waiting = new Promise<void>((resolve) => {
-    release = resolve;
-  });
+  const { promise: waiting, resolve: release } = deferred();
   pool.fetchCleanBackup = async (_, __, options) => {
     if (!options?.forceFresh) return;
     tiers.push(options.tier!);
@@ -243,10 +287,15 @@ test('invalid segment and archive map hosts fall through to registered blanks', 
   assert.equal(events.at(-1)?.source, 'blank');
 });
 
+function setupWithoutLiveBackup() {
+  const fixture = setup();
+  fixture.pool.fetchCleanBackup = async () => undefined;
+  return fixture;
+}
+
 test('identical DVR polls still fetch, credit new ads and time out from the last advance', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 20_000 });
-  const { pool, poll, events } = setup();
-  pool.fetchCleanBackup = async () => undefined;
+  const { pool, poll, events } = setupWithoutLiveBackup();
   let resolutions = 0;
   installGlobals(t, {
     URL: class extends URL {
@@ -283,8 +332,7 @@ test('identical DVR polls still fetch, credit new ads and time out from the last
 });
 
 test('DVR revalidates a new base URL, same-length rewrites and a terminal playlist', async () => {
-  const { pool, poll, events } = setup();
-  pool.fetchCleanBackup = async () => undefined;
+  const { pool, poll, events } = setupWithoutLiveBackup();
   let url = cdn + 'a/index-dvr.m3u8';
   let body = '#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:10,\n0.ts';
   pool.fetchArchivePlaylist = async () => ({ url, body });
@@ -302,8 +350,7 @@ test('DVR revalidates a new base URL, same-length rewrites and a terminal playli
 });
 
 test('a DVR catch-up window shrinks on the next identical poll and cannot roll back', async () => {
-  const { pool, poll, events } = setup();
-  pool.fetchCleanBackup = async () => undefined;
+  const { pool, poll, events } = setupWithoutLiveBackup();
   const original = '#EXTM3U\n#EXTINF:10,\n0.ts';
   let body = original;
   pool.fetchArchivePlaylist = async () => ({ url: cdn + 'index-dvr.m3u8', body });
@@ -322,8 +369,7 @@ test('a DVR catch-up window shrinks on the next identical poll and cannot roll b
 });
 
 test('a late DVR repeat cannot replay old chunks after a seek back to live', async () => {
-  const { pool, poll, events } = setup();
-  pool.fetchCleanBackup = async () => undefined;
+  const { pool, poll, events } = setupWithoutLiveBackup();
   const dvr = { url: cdn + 'index-dvr.m3u8', body: '#EXTM3U\n#EXTINF:10,\n0.ts' };
   pool.fetchArchivePlaylist = async () => dvr;
   const ad = windowAt(12, 500, true);
@@ -373,8 +419,7 @@ test('a blank with a lower sequence cannot revive the same stalled DVR window', 
 
 test('only new DVR chunks resume after a stall even when native segments advance faster', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 20_000 });
-  const { pool, poll, events } = setup();
-  pool.fetchCleanBackup = async () => undefined;
+  const { pool, poll, events } = setupWithoutLiveBackup();
   let dvr = '#EXTM3U\n#EXTINF:10,\n0.ts\n#EXTINF:10,\n1.ts';
   pool.fetchArchivePlaylist = async () => ({ url: cdn + 'index-dvr.m3u8', body: dvr });
   await poll(windowAt(100, 500));
@@ -396,8 +441,7 @@ test('only new DVR chunks resume after a stall even when native segments advance
 
 test('a zero-based live session picks up after a pre-roll spent on the archive', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 20_000 });
-  const { pool, poll, events } = setup();
-  pool.fetchCleanBackup = async () => undefined;
+  const { pool, poll, events } = setupWithoutLiveBackup();
   let dvr = '#EXTM3U\n#EXTINF:10,\n0.ts\n#EXTINF:10,\n1.ts';
   pool.fetchArchivePlaylist = async () => ({ url: cdn + 'index-dvr.m3u8', body: dvr });
   const ad = windowAt(0, 500, true);
@@ -414,9 +458,8 @@ test('a zero-based live session picks up after a pre-roll spent on the archive',
 });
 
 test('joining a mid-roll at zero leaves the live timeline unseeded until video returns', async () => {
-  const { pool, poll } = setup();
+  const { poll } = setupWithoutLiveBackup();
   const marker = '#EXT-X-DATERANGE:ID="stitched-ad-1",X-TV-TWITCH-AD-ROLL-TYPE="MIDROLL"';
-  pool.fetchCleanBackup = async () => undefined;
   const ad = (i: number) => windowAt(i, 500 + i, true).replace('#EXTINF:', marker + '\n#EXTINF:');
   const first = poll(ad(0));
   const second = poll(ad(1));

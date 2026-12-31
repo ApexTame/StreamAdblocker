@@ -155,8 +155,7 @@ function isAdDaterange(line: string): boolean {
 function parseSegments(lines: string[]): ParsedSegment[] {
   const segments: ParsedSegment[] = [];
   let pendingStart = -1;
-  let pendingExtinf = -1;
-  let pendingTitle = '';
+  let pendingTitle: string | undefined;
   let pendingDuration = 0;
   let pendingTime: number | undefined;
   let currentMap: string | undefined;
@@ -188,13 +187,12 @@ function parseSegments(lines: string[]): ParsedSegment[] {
       if (pendingStart < 0) pendingStart = i;
       const rest = line.slice('#EXTINF:'.length);
       const comma = rest.indexOf(',');
-      pendingExtinf = i;
       pendingDuration = parseFloat(comma >= 0 ? rest.slice(0, comma) : rest) || 0;
       pendingTitle = comma >= 0 ? rest.slice(comma + 1).trim() : '';
       continue;
     }
 
-    if (!line.startsWith('#') && pendingExtinf >= 0) {
+    if (!line.startsWith('#') && pendingTitle !== undefined) {
       segments.push({
         startLine: pendingStart,
         uriLine: i,
@@ -210,9 +208,7 @@ function parseSegments(lines: string[]): ParsedSegment[] {
       }
 
       pendingStart = -1;
-      pendingExtinf = -1;
-      pendingTitle = '';
-      pendingDuration = 0;
+      pendingTitle = undefined;
     }
   }
 
@@ -458,16 +454,13 @@ export function blankAdSegments(
     const firstLiveIndex = detection.adSegments.length;
     const firstLive = segments[firstLiveIndex]!;
     const removedLines = new Set<number>();
-
-    for (const seg of segments.slice(0, firstLiveIndex)) {
+    let removedDiscontinuities = 0;
+    for (let i = 0; i < firstLiveIndex; i++) {
+      const seg = segments[i]!;
       for (let lineIndex = seg.startLine; lineIndex <= seg.uriLine; lineIndex++) {
         removedLines.add(lineIndex);
+        if (trimmed[lineIndex] === '#EXT-X-DISCONTINUITY') removedDiscontinuities++;
       }
-    }
-
-    let removedDiscontinuities = 0;
-    for (const lineIndex of removedLines) {
-      if (trimmed[lineIndex] === '#EXT-X-DISCONTINUITY') removedDiscontinuities++;
     }
 
     const output: string[] = [];

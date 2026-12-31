@@ -23,7 +23,7 @@ function patchPropositionExtensions(ext: unknown, ctx: PeacockHookContext): void
     const item = isRecord(sessionItem) ? sessionItem : undefined;
     const kind = playoutKindFromSessionType(item?.type);
     if (kind && config[kind]) {
-      ctx.onBlocked({ source: kind });
+      ctx.onBlocked(kind);
       return true;
     }
     return previousBrowser ? previousBrowser(sessionItem) : false;

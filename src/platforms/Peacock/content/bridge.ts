@@ -59,9 +59,7 @@ window.addEventListener('message', (event) => {
   tracker.record(activity);
 });
 
-function readPeacockTitleInfo(asset?: string): { avatar?: string; displayName?: string } {
-  if (!asset) return {};
-
+function readPeacockTitleInfo(): { avatar?: string; displayName?: string } {
   let displayName: string | undefined;
   const rawTitle = document.title.replace(/\s*[-|–]\s*Peacock\s*$/i, '').trim();
   if (rawTitle && rawTitle.toLowerCase() !== 'peacock' && rawTitle.length <= 100) {
@@ -88,6 +86,6 @@ serveStatus((badgeOnly) => {
   const asset = tracker.sync();
   return {
     ...tracker.current(),
-    ...(badgeOnly ? {} : readPeacockTitleInfo(asset)),
+    ...(badgeOnly || !asset ? {} : readPeacockTitleInfo()),
   };
 }, settingsWatcher.hooked);

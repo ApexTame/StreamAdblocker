@@ -101,13 +101,17 @@ function hasAdClass(player: Element | null): boolean {
 }
 
 // Watches attributes on these three elements only. YouTube toggles classes across the whole
-// page on every hover and seek, so a subtree-wide attribute filter is far too noisy.
+
+function resetActiveAd(state: ShieldState): void {
+  state.activeAd = undefined;
+  state.reportedAdKey = undefined;
+}
+
 function trackPlayerElements(state: ShieldState, observer: MutationObserver): void {
   const player = document.getElementById('movie_player') as YouTubePlayerElement | null;
   if (player !== state.player) {
     state.player = player;
-    state.activeAd = undefined;
-    state.reportedAdKey = undefined;
+    resetActiveAd(state);
     state.lastSsapCheckAt = Number.NEGATIVE_INFINITY;
     if (player) observer.observe(player, { attributeFilter: ['class'] });
   }
@@ -462,16 +466,6 @@ function recoverUnplayableResponse(
   return true;
 }
 
-function adInstanceKey(
-  video: HTMLVideoElement | null,
-  ssapAd: boolean,
-  adEnd: number | undefined,
-): string | undefined {
-  if (adEnd === undefined) return undefined;
-  const src = video?.currentSrc || video?.src || '';
-  return `${ssapAd ? 'ssap' : 'class'}:${src}:${Math.round(adEnd * 10)}`;
-}
-
 function skipActiveAd(
   player: YouTubePlayerElement,
   video: HTMLVideoElement | null,
@@ -507,8 +501,13 @@ function skipActiveAd(
   }
 
   player.querySelector<HTMLElement>(SKIP_BUTTON_SELECTOR)?.click();
+  let adKey: string | undefined;
+  if (video && adEnd !== undefined) {
+    const src = video.currentSrc || video.src || '';
+    adKey = `${ssapAd ? 'ssap' : 'class'}:${src}:${Math.round(adEnd * 10)}`;
+  }
   return {
-    adKey: adInstanceKey(video, ssapAd, adEnd),
+    adKey,
     savedSec: savedSec !== undefined && savedSec <= MAX_AD_DURATION_SEC ? savedSec : undefined,
   };
 }
@@ -523,8 +522,7 @@ function inspectPlayer(state: ShieldState, ctx: YouTubeHookContext): boolean {
   const checkEnforcement = (config.video || config.banners) && state.enforcementSearchDue;
   if (!config.video || !player) {
     restoreErrors(state);
-    state.activeAd = undefined;
-    state.reportedAdKey = undefined;
+    resetActiveAd(state);
     if (!checkEnforcement) return false;
   }
   const response = player && readPlayerResponse(player);
@@ -536,8 +534,7 @@ function inspectPlayer(state: ShieldState, ctx: YouTubeHookContext): boolean {
   ) {
     restoreErrors(state);
     state.enforcementSearchDue = false;
-    state.activeAd = undefined;
-    state.reportedAdKey = undefined;
+    resetActiveAd(state);
     ctx.recoveryMode = undefined;
     return false;
   }
@@ -552,8 +549,7 @@ function inspectPlayer(state: ShieldState, ctx: YouTubeHookContext): boolean {
   if (pendingCreator) return hasAdClass(player);
   if (allowed) {
     restoreErrors(state);
-    state.activeAd = undefined;
-    state.reportedAdKey = undefined;
+    resetActiveAd(state);
     ctx.recoveryMode = undefined;
     // The creator is only known once the video has loaded, so load it again with its ads.
     if (videoId && typeof player.loadVideoById === 'function' && ctx.adFreeVideos.delete(videoId)) {
@@ -589,8 +585,7 @@ function inspectPlayer(state: ShieldState, ctx: YouTubeHookContext): boolean {
     return true;
   }
 
-  state.activeAd = undefined;
-  state.reportedAdKey = undefined;
+  resetActiveAd(state);
   if (config.banners) {
     player.querySelector<HTMLElement>(OVERLAY_CLOSE_SELECTOR)?.click();
   }
@@ -684,8 +679,7 @@ export function startYouTubePlayerShield(ctx: YouTubeHookContext): {
   };
 
   const onNavigate = (): void => {
-    state.activeAd = undefined;
-    state.reportedAdKey = undefined;
+    resetActiveAd(state);
     state.lastSsapCheckAt = Number.NEGATIVE_INFINITY;
     state.flexy = null;
     invalidatePageTags(state);

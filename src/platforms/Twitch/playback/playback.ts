@@ -1,5 +1,6 @@
 import { setBounded } from '../../../shared/bounded.ts';
 import type { Activity } from '../../../shared/types.ts';
+import { createAdCreditLedger, type AdCreditLedger } from './adBreak.ts';
 import { createBackupPool, type BackupCandidate, type BackupPool } from './backups.ts';
 import { blankSegmentResponse, createBlankRegistry } from './blank.ts';
 import {
@@ -15,7 +16,7 @@ import {
   variants,
   type Variant,
 } from './hls/manifest.ts';
-import { createAdCreditLedger, recovery, type AdCreditLedger } from './recovery.ts';
+import { recovery } from './recovery.ts';
 
 function replaceBody(response: Response, text: string) {
   const headers = new Headers(response.headers);
@@ -138,7 +139,6 @@ export function filterPlaylists(
 
   function remember(key: string, track: TrackMeta) {
     setBounded(tracks, key, track, 160);
-    return track;
   }
 
   async function playlistBody(response: Response) {

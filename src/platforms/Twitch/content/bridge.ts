@@ -29,7 +29,6 @@ const fresh = (channel?: string): ChannelStats => ({
 });
 
 let stats: ChannelStats = fresh(channelFromUrl(location.href));
-let notifyStatus = (): void => {};
 // Mid-break ad durations are batched so playlist polls do not wake the background every 2s.
 const SAVED_FLUSH_MS = 15_000;
 let pendingSavedSec = 0;
@@ -72,10 +71,6 @@ function flushSaved(delta = 0): void {
   const saved = sanitizeSavedSec(pendingSavedSec);
   clearPendingSaved();
   reportBadge(delta, saved);
-}
-
-function scheduleSavedFlush(): void {
-  flushTimer ??= window.setTimeout(() => flushSaved(0), SAVED_FLUSH_MS);
 }
 
 reportBadge(0);
@@ -230,7 +225,7 @@ window.addEventListener('message', (event) => {
   if (stats.state === state) {
     if (savedDelta > 0) {
       if (pendingSavedSec >= 1_800) flushSaved(0);
-      else scheduleSavedFlush();
+      else flushTimer ??= window.setTimeout(flushSaved, SAVED_FLUSH_MS);
       notifyStatus();
     }
     return;
@@ -260,9 +255,6 @@ function readChannelProfile(channel?: string): ChannelProfile {
   }
 
   if (!avatar) {
-    const altMatches = new Set([channel]);
-    if (displayName) altMatches.add(displayName.toLowerCase());
-
     const selectors = [
       '[data-a-target="channel-info-content"] img[src*="jtvnw.net"]',
       '.channel-info-content img[src*="jtvnw.net"]',
@@ -283,11 +275,12 @@ function readChannelProfile(channel?: string): ChannelProfile {
     }
 
     if (!avatar) {
+      const display = displayName?.toLowerCase();
       for (const img of document.querySelectorAll<HTMLImageElement>(
         'main img.tw-image-avatar[src*="jtvnw.net"]',
       )) {
         const alt = img.alt?.trim().toLowerCase();
-        if (alt && altMatches.has(alt) && isTrustedAvatarUrl(img.src)) {
+        if (alt && (alt === channel || alt === display) && isTrustedAvatarUrl(img.src)) {
           avatar = img.src;
           break;
         }
@@ -308,7 +301,7 @@ function readChannelProfile(channel?: string): ChannelProfile {
   return profiles.merge(channel, avatar, displayName);
 }
 
-notifyStatus = serveStatus(
+const notifyStatus = serveStatus(
   (badgeOnly) => {
     const channel = syncChannel(true);
     const subscribed = isSubscribed(channel);

@@ -1,5 +1,6 @@
 import { isChannelName, isTrustedAvatarUrl } from '../../platforms/Twitch/channel.ts';
 import type { ChannelProfile } from '../../shared/channelProfiles.ts';
+import { isRecord } from '../../shared/record.ts';
 import { postGql } from './gql.ts';
 
 export interface GqlChannelInfo extends ChannelProfile {
@@ -62,37 +63,33 @@ function inspectTokenPayload(raw: unknown, out: Map<string, GqlChannelInfo>): vo
   } catch {
     return;
   }
-  if (!parsed || typeof parsed !== 'object') return;
-  const token = parsed as { channel?: unknown; hide_ads?: unknown };
-  if (!isChannelName(token.channel)) return;
+  if (!isRecord(parsed) || !isChannelName(parsed.channel)) return;
   // Only treat hide_ads: true as positive subscription proof; embed/PbP/anonymous tokens carry hide_ads: false.
-  if (token.hide_ads === true) {
-    mergeChannelInfo(out, token.channel.toLowerCase(), { subscribed: true });
+  if (parsed.hide_ads === true) {
+    mergeChannelInfo(out, parsed.channel.toLowerCase(), { subscribed: true });
   }
 }
 
 function walkGqlNode(node: unknown, out: Map<string, GqlChannelInfo>, depth: number): void {
-  if (depth > 6 || !node || typeof node !== 'object') return;
+  if (depth > 6) return;
   if (Array.isArray(node)) {
     for (const item of node) walkGqlNode(item, out, depth + 1);
     return;
   }
 
-  const record = node as Record<string, unknown>;
-
-  if (record.streamPlaybackAccessToken && typeof record.streamPlaybackAccessToken === 'object') {
-    const pat = record.streamPlaybackAccessToken as { value?: unknown };
-    inspectTokenPayload(pat.value, out);
+  if (!isRecord(node)) return;
+  if (isRecord(node.streamPlaybackAccessToken)) {
+    inspectTokenPayload(node.streamPlaybackAccessToken.value, out);
   }
 
-  if (isChannelName(record.login)) {
-    const channel = record.login.toLowerCase();
+  if (isChannelName(node.login)) {
+    const channel = node.login.toLowerCase();
     const patch: Partial<GqlChannelInfo> = readTwitchProfile(
-      record.profileImageURL,
-      record.displayName,
+      node.profileImageURL,
+      node.displayName,
     );
-    if (record.self && typeof record.self === 'object' && 'subscriptionBenefit' in record.self) {
-      const benefit = (record.self as { subscriptionBenefit?: unknown }).subscriptionBenefit;
+    if (node.self && typeof node.self === 'object' && 'subscriptionBenefit' in node.self) {
+      const benefit = node.self.subscriptionBenefit;
       patch.subscribed = Boolean(benefit && typeof benefit === 'object');
     }
 
@@ -115,8 +112,8 @@ function walkGqlNode(node: unknown, out: Map<string, GqlChannelInfo>, depth: num
     'video',
     'stream',
   ]) {
-    if (key in record) {
-      walkGqlNode(record[key], out, depth + 1);
+    if (key in node) {
+      walkGqlNode(node[key], out, depth + 1);
     }
   }
 }

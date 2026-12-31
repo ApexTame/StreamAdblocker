@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { installKickPlaybackInterceptor } from '../src/platforms/Kick/playback/playbackInterceptor.ts';
-import { installGlobals } from './browser.ts';
+import { deferred, installGlobals } from './browser.ts';
 
 const api = 'https://web.kick.com/api/v1/stream/42/playback';
 const manifest = 'https://web.kick.com/api/v1/stream/manifest.m3u8';
@@ -134,8 +134,7 @@ for (const source of ['navigation', 'history']) {
 }
 
 test('Kick VOD validates a complete URL before returning playback and waits for EOF to count', async () => {
-  let release!: (response: Response) => void;
-  const validation = new Promise<Response>((resolve) => (release = resolve));
+  const { promise: validation, resolve: release } = deferred<Response>();
   const vod = recording(() => validation);
   const playback = vod.read();
   let ready = false;
@@ -200,6 +199,7 @@ test('a broken Kick variant earns no credit and the next lookup can discover a f
     }
     await setImmediate();
     assert.deepEqual(vod.reports, [], fault);
+    if (fault === 'network') assert.equal(vod.cancelled(), false);
 
     const retry = vod.read();
     await setImmediate();
@@ -241,19 +241,10 @@ test('a dangling or invalid final Kick segment cannot confirm a pre-roll', async
   }
 });
 
-test('a dropped, invalid or stale Kick VOD inspection cannot claim a pre-roll', async (t) => {
+test('an invalid or stale Kick VOD inspection cannot claim a pre-roll', async (t) => {
   const timeout = new AbortController();
   t.mock.method(AbortSignal, 'timeout', () => timeout.signal);
-  for (const action of [
-    'complete',
-    'invalid',
-    'drop',
-    'route',
-    'pause',
-    'caller',
-    'active',
-    'timeout',
-  ]) {
+  for (const action of ['complete', 'invalid', 'route', 'pause', 'caller', 'active', 'timeout']) {
     const vod = recording();
     const playback = vod.read();
     await setImmediate();
@@ -261,8 +252,7 @@ test('a dropped, invalid or stale Kick VOD inspection cannot claim a pre-roll', 
     assert.equal((await (await playback).json()).playback_url.vod, clean);
     if (action === 'route') vod.location.pathname = '/demo/videos/next';
     if (action === 'pause') vod.policy.vod = false;
-    if (action === 'drop') vod.drop();
-    else if (action === 'caller') vod.caller.abort();
+    if (action === 'caller') vod.caller.abort();
     else if (action === 'active') vod.active.abort();
     else if (action === 'timeout') timeout.abort();
     else vod.close();

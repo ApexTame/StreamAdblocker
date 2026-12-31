@@ -383,6 +383,17 @@ function mockPlaybackDeadlines(t: TestContext) {
   });
 }
 
+function advanceClock(t: TestContext, ms: number) {
+  t.mock.timers.tick(ms);
+  return setImmediate();
+}
+
+async function waitForAbort(signal?: AbortSignal | null): Promise<never> {
+  assert.ok(signal);
+  if (!signal.aborted) await once(signal, 'abort');
+  throw signal.reason;
+}
+
 test('the HD deadline keeps a ready 720p stream while cancellation discards it', async (t) => {
   mockPlaybackDeadlines(t);
   for (const cancel of [false, true]) {
@@ -394,14 +405,12 @@ test('the HD deadline keeps a ready 720p stream while cancellation discards it',
         await new Promise<void>((resolve) => setTimeout(resolve, 1400));
         return windowAt(11);
       }
-      await once(signal!, 'abort');
-      throw signal!.reason;
+      return waitForAbort(signal);
     };
     const controller = new AbortController();
     const pending = fetch(media, { signal: controller.signal });
     await setImmediate();
-    t.mock.timers.tick(1400);
-    await setImmediate();
+    await advanceClock(t, 1400);
     assert.equal(events.length, 0);
     if (cancel) {
       controller.abort();
@@ -433,8 +442,7 @@ test('a hung active playlist leaves time for another HD stream in the same poll'
       return windowAt(12);
     }
     started.open();
-    await once(signal!, 'abort');
-    throw signal!.reason;
+    return waitForAbort(signal);
   };
   const pending = poll();
   await started.wait;
@@ -465,8 +473,7 @@ test('a hung backup gives way to the archive without duplicating or retrying the
   const pending = poll();
   await setImmediate();
   for (const ms of [1000, 1500, 300]) {
-    t.mock.timers.tick(ms);
-    await setImmediate();
+    await advanceClock(t, ms);
   }
   assert.equal(activeSignal?.aborted, true);
   assert.ok((await Promise.race([pending, setImmediate('still waiting')])).includes(cdn + '2.ts'));
@@ -1193,8 +1200,7 @@ test('slow refusals cannot keep the last HD backup out of every search', async (
         ...(upgrade && { forceFresh: true, newSessionUntil: Date.now() + 1800 }),
       });
       for (let ms = 0; ms < 3000; ms += 100) {
-        t.mock.timers.tick(100);
-        await setImmediate();
+        await advanceClock(t, 100);
       }
       winner = await search;
       if (upgrade) t.mock.timers.tick(7000);
@@ -1326,7 +1332,6 @@ function slowFixture(candidates = [hd], ignoreAbort = false) {
   const pool = createBackupPool({
     channel: 'demo',
     getHeaders: () => ({}),
-    hasSession: () => true,
     candidates,
     prewarmSignal: reset.signal,
     request,
@@ -1669,8 +1674,7 @@ test('a hung DVR step releases a waiting poll and retries only fresh access for 
 
   const stale = open.shift()!;
   const second = pool.fetchArchivePlaylist(target);
-  t.mock.timers.tick(1500);
-  await setImmediate();
+  await advanceClock(t, 1500);
   assert.equal(stale.signal.aborted, true);
   assert.deepEqual(sent, ['lookup', 'vod-token', 'vod-master', 'vod-token']);
   assert.deepEqual(recordingIds, ['999', '999']);
@@ -1783,8 +1787,7 @@ test('loads that finish after a break leave live video and the badge alone', asy
   await setImmediate();
   t.mock.timers.tick(1000);
   await answer('token');
-  t.mock.timers.tick(500);
-  await setImmediate();
+  await advanceClock(t, 500);
   t.mock.timers.tick(1300);
   await during;
   assert.equal(events.at(-1)?.source, 'blank');
@@ -2000,14 +2003,8 @@ test('a hung live fallback leaves a prepared recording available at the recovery
   const { fetch, state, events, poll } = pictureByPictureFixture([480]);
   mockPlaybackDeadlines(t);
   state.hdAnonDirty = true;
-  state.authBody = async (signal) => {
-    await once(signal!, 'abort');
-    throw signal!.reason;
-  };
-  state.beforePbp = async (signal) => {
-    await once(signal!, 'abort');
-    throw signal!.reason;
-  };
+  state.authBody = waitForAbort;
+  state.beforePbp = waitForAbort;
   state.beforeArchive = async (signal) => {
     await new Promise<void>((resolve) => setTimeout(resolve, 600));
     signal?.throwIfAborted();
@@ -2015,11 +2012,9 @@ test('a hung live fallback leaves a prepared recording available at the recovery
   await fetch(master);
   const pending = poll();
   await setImmediate();
-  t.mock.timers.tick(1500);
-  await setImmediate();
+  await advanceClock(t, 1500);
   assert.deepEqual(state.pbpRequests, [480]);
-  t.mock.timers.tick(1299);
-  await setImmediate();
+  await advanceClock(t, 1299);
   assert.equal(events.length, 0);
   t.mock.timers.tick(1);
   assert.ok((await pending).includes(cdn + '1.ts'));
@@ -2040,8 +2035,7 @@ test('a slow live fallback still wins over a ready recording and cancels further
   await fetch(master);
   const pending = poll();
   await setImmediate();
-  t.mock.timers.tick(1800);
-  await setImmediate();
+  await advanceClock(t, 1800);
   assert.equal(state.archiveRequests, 1);
   assert.equal(archiveSignal?.aborted, false);
   assert.equal(events.length, 0);
@@ -2096,8 +2090,7 @@ for (const timing of [
     const controller = new AbortController();
     const retry = fetch(media, { signal: controller.signal }).then((response) => response.text());
     await setImmediate();
-    t.mock.timers.tick(1500);
-    await setImmediate();
+    await advanceClock(t, 1500);
     assert.deepEqual(state.pbpRequests, [480]);
     masterReady.open();
     await setImmediate();
@@ -2164,12 +2157,7 @@ for (const winner of ['HD', '480p', 'archive', 'cancel']) {
     const pending: AbortSignal[] = [];
     const hang = async (signal?: AbortSignal | null): Promise<never> => {
       pending.push(signal!);
-      await once(signal!, 'abort');
-      throw signal!.reason;
-    };
-    const tick = async (ms: number) => {
-      t.mock.timers.tick(ms);
-      await setImmediate();
+      return waitForAbort(signal);
     };
     state.hdAnonDirty = true;
     state.authBody = state.beforePbp = state.beforeArchive = hang;
@@ -2178,8 +2166,8 @@ for (const winner of ['HD', '480p', 'archive', 'cancel']) {
       const first = poll();
       await setImmediate();
       assert.equal(state.pbpRequests.length, i, 'HD gets a head start on the first two polls');
-      await tick(1500);
-      await tick(1300);
+      await advanceClock(t, 1500);
+      await advanceClock(t, 1300);
       await first;
       assert.equal(events.at(-1)?.source, 'blank');
     }
@@ -2210,11 +2198,11 @@ for (const winner of ['HD', '480p', 'archive', 'cancel']) {
       return;
     }
 
-    await tick(1350);
-    await tick(150);
+    await advanceClock(t, 1350);
+    await advanceClock(t, 150);
     assert.equal(events.length, 2, 'a ready fallback must wait for HD');
-    await tick(200);
-    await tick(1100);
+    await advanceClock(t, 200);
+    await advanceClock(t, 1100);
     assert.equal(events.length, 3, 'the poll must finish by its deadline');
     const text = await (await retry).text();
     if (winner === 'archive') {
@@ -2297,12 +2285,18 @@ test('a 480p bridge finishes a slow HD load without reopening dirty sessions', a
   assert.equal(sessionCount(), dirtySessions);
 });
 
+async function startOn480p(extraHd = 0) {
+  const fixture = pictureByPictureFixture([480], extraHd);
+  fixture.state.hdAnonDirty = true;
+  await fixture.fetch(master);
+  assert.equal(await fixture.poll(), windowAt(11));
+  assert.equal(fixture.events.at(-1)?.quality, '480p');
+  return fixture;
+}
+
 test('a slow fresh HD session can finish while the player keeps polling 480p', async (t) => {
   mockPlaybackDeadlines(t);
-  const { fetch, state, events, poll, sessionCount } = pictureByPictureFixture([480]);
-  state.hdAnonDirty = true;
-  await fetch(master);
-  assert.equal(await poll(), windowAt(11));
+  const { state, events, poll, sessionCount } = await startOn480p();
   const dirtySessions = sessionCount();
   const ready = gate();
   state.beforeAuthMaster = () => ready.wait;
@@ -2323,10 +2317,7 @@ test('a slow fresh HD session can finish while the player keeps polling 480p', a
 
 test('a ready HD upgrade releases a hung 480p poll before it starts another search', async (t) => {
   mockPlaybackDeadlines(t);
-  const { fetch, state, events, poll, sessionCount } = pictureByPictureFixture([480]);
-  state.hdAnonDirty = true;
-  await fetch(master);
-  assert.equal(await poll(), windowAt(11));
+  const { state, events, poll, sessionCount } = await startOn480p();
 
   const ready = gate();
   state.beforeAuthMaster = () => ready.wait;
@@ -2334,8 +2325,7 @@ test('a ready HD upgrade releases a hung 480p poll before it starts another sear
   let bridgeSignal: AbortSignal | null | undefined;
   state.beforePbp = async (signal) => {
     bridgeSignal = signal;
-    await once(signal!, 'abort');
-    throw signal!.reason;
+    return waitForAbort(signal);
   };
   t.mock.timers.tick(10_000);
   const pending = poll();
@@ -2348,25 +2338,17 @@ test('a ready HD upgrade releases a hung 480p poll before it starts another sear
   assert.equal(bridgeSignal.aborted, true);
   assert.equal(await pending, windowAt(14));
   assert.equal(events.at(-1)?.resolution, '1080p');
-  t.mock.timers.tick(2000);
-  await setImmediate();
+  await advanceClock(t, 2000);
   assert.equal(sessionCount(), sessions);
   assert.equal(state.archiveRequests, 0);
 });
 
 test('after a slow live poll a short HD search can finish the first playlist', async (t) => {
   mockPlaybackDeadlines(t);
-  const { fetch, state, events, poll } = pictureByPictureFixture([480]);
-  state.hdAnonDirty = true;
-  await fetch(master);
-  assert.equal(await poll(), windowAt(11));
+  const { state, events, poll } = await startOn480p();
 
-  const tick = async (ms: number) => {
-    t.mock.timers.tick(ms);
-    await setImmediate();
-  };
   // The first upgrade already gets a longer search. Keep it dirty.
-  await tick(10_000);
+  await advanceClock(t, 10_000);
   state.pbpSeq++;
   assert.equal(await poll(), windowAt(12));
   await setImmediate();
@@ -2376,18 +2358,17 @@ test('after a slow live poll a short HD search can finish the first playlist', a
   state.pbpSeq++;
   const slow = poll();
   await setImmediate();
-  await tick(1100);
+  await advanceClock(t, 1100);
   current.open();
   assert.equal(await slow, windowAt(13));
 
-  await tick(8900);
+  await advanceClock(t, 8900);
   const masterReady = gate();
   state.beforeAuthMaster = () => masterReady.wait;
   let attempts = 0;
   state.authBody = async (signal) => {
     if (++attempts === 1) {
-      await once(signal!, 'abort');
-      throw signal!.reason;
+      return waitForAbort(signal);
     }
     await new Promise<void>((resolve) => setTimeout(resolve, 1200));
     signal?.throwIfAborted();
@@ -2395,11 +2376,11 @@ test('after a slow live poll a short HD search can finish the first playlist', a
   };
   state.pbpSeq++;
   assert.equal(await poll(), windowAt(14));
-  await tick(2500);
+  await advanceClock(t, 2500);
   masterReady.open();
   await setImmediate();
-  await tick(60);
-  await tick(1200);
+  await advanceClock(t, 60);
+  await advanceClock(t, 1200);
   assert.equal(await poll(), windowAt(15));
   assert.equal(events.at(-1)?.resolution, '1080p');
   assert.deepEqual(state.pbpRequests, [480, 480, 480, 480]);
@@ -2407,10 +2388,7 @@ test('after a slow live poll a short HD search can finish the first playlist', a
 
 test('a slow HD search reaches the last candidate while 480p keeps playing', async (t) => {
   mockPlaybackDeadlines(t);
-  const { fetch, state, events, poll } = pictureByPictureFixture([480], 9);
-  state.hdAnonDirty = true;
-  await fetch(master);
-  assert.equal(await poll(), windowAt(11));
+  const { state, events, poll } = await startOn480p(9);
 
   let calls = 0;
   state.beforeAuthMaster = () => new Promise((resolve) => setTimeout(resolve, 2400));
@@ -2421,8 +2399,7 @@ test('a slow HD search reaches the last candidate while 480p keeps playing', asy
     assert.equal(await poll(), windowAt(seq));
     assert.equal(events.at(-1)?.quality, '480p');
     await setImmediate();
-    t.mock.timers.tick(2400);
-    await setImmediate();
+    await advanceClock(t, 2400);
   }
   assert.equal(await poll(), windowAt(16));
   assert.equal(events.at(-1)?.resolution, '1080p');
@@ -2431,10 +2408,7 @@ test('a slow HD search reaches the last candidate while 480p keeps playing', asy
 
 test('hung playlists release HD slots, and only one search per minute goes further', async (t) => {
   mockPlaybackDeadlines(t);
-  const { fetch, state, poll } = pictureByPictureFixture([480], 9);
-  state.hdAnonDirty = true;
-  await fetch(master);
-  assert.equal(await poll(), windowAt(11));
+  const { fetch, state, poll } = await startOn480p(9);
 
   let starts = 0;
   let pending = 0;
@@ -2447,21 +2421,17 @@ test('hung playlists release HD slots, and only one search per minute goes furth
     pending--;
     throw signal!.reason;
   };
-  const tick = async (ms: number) => {
-    t.mock.timers.tick(ms);
-    await setImmediate();
-  };
   const origin = Date.now();
   const startAt = async (seconds: number) => {
-    await tick(origin + seconds * 1000 - Date.now());
+    await advanceClock(t, origin + seconds * 1000 - Date.now());
     assert.equal(pending, 0);
     starts = 0;
     state.pbpSeq++;
     assert.equal(await poll(), windowAt(state.pbpSeq));
     await setImmediate();
-    await tick(60);
+    await advanceClock(t, 60);
     assert.equal(pending, 4);
-    await tick(2800 - 60);
+    await advanceClock(t, 2800 - 60);
     return { masters: starts, pending };
   };
   assert.deepEqual(await startAt(10), { masters: 8, pending: 4 });
@@ -2469,9 +2439,9 @@ test('hung playlists release HD slots, and only one search per minute goes furth
   assert.deepEqual(await startAt(20), { masters: 0, pending: 0 });
   assert.deepEqual(await startAt(70), { masters: 8, pending: 4 });
   fetch.reset();
-  await tick(0);
+  await advanceClock(t, 0);
   assert.equal(pending, 0);
-  await tick(10_000);
+  await advanceClock(t, 10_000);
   assert.equal(starts, 8);
 });
 
@@ -2563,8 +2533,7 @@ for (const outcome of ['HD', 'reset']) {
     assert.equal(archiveSignal.aborted, true);
     assert.equal(await pending, outcome === 'reset' ? state.native : windowAt(20));
     archive.open();
-    t.mock.timers.tick(10_000);
-    await setImmediate();
+    await advanceClock(t, 10_000);
     assert.equal(starts, sessions);
     assert.deepEqual(
       events.map((e) => e.source),
@@ -2592,8 +2561,7 @@ test('a pending 480p bridge cannot preempt HD during a slow DVR poll', async (t)
   state.token = tokenResponse;
   state.hdAnonDirty = true;
   state.authBody = async () => windowAt(21);
-  t.mock.timers.tick(1500);
-  await setImmediate();
+  await advanceClock(t, 1500);
   archive.open();
   assert.equal(await pending, windowAt(21));
   assert.equal(events.at(-1)?.resolution, '1080p');
@@ -2612,8 +2580,7 @@ test('DVR keeps playing while a later HD session recovers from refused tokens', 
   t.mock.timers.tick(2000);
   const current = poll();
   await setImmediate();
-  t.mock.timers.tick(1000);
-  await setImmediate();
+  await advanceClock(t, 1000);
   assert.equal(starts, 0, 'an ordinary archive poll does not reopen refused sessions');
   t.mock.timers.tick(200);
   await current;
@@ -2624,11 +2591,9 @@ test('DVR keeps playing while a later HD session recovers from refused tokens', 
   t.mock.timers.tick(1200);
   await upgrade;
   assert.equal(events.at(-1)?.source, 'archive');
-  t.mock.timers.tick(900);
-  await setImmediate();
+  await advanceClock(t, 900);
   assert.equal(starts, 5);
-  t.mock.timers.tick(2100);
-  await setImmediate();
+  await advanceClock(t, 2100);
   assert.equal(await poll(), windowAt(20));
   assert.equal(events.at(-1)?.resolution, '1080p');
   assert.deepEqual(state.pbpRequests, []);
@@ -2637,29 +2602,21 @@ test('DVR keeps playing while a later HD session recovers from refused tokens', 
 test('a hung HD retry from DVR still leaves time for a slow live fallback', async (t) => {
   const { state, events, poll } = await refusedArchive(t);
   state.pbpSeq = 20;
-  state.authBody = async (signal) => {
-    await once(signal!, 'abort');
-    throw signal!.reason;
-  };
+  state.authBody = waitForAbort;
   state.beforePbp = async (signal) => {
     if (state.pbpRequests.length === 1) {
-      await once(signal!, 'abort');
-      throw signal!.reason;
+      return waitForAbort(signal);
     }
     await new Promise((resolve) => setTimeout(resolve, 1000));
   };
   t.mock.timers.tick(10_000);
   await poll();
   assert.equal(events.at(-1)?.source, 'archive');
-  t.mock.timers.tick(60);
-  await setImmediate();
-  t.mock.timers.tick(6140);
-  await setImmediate();
+  await advanceClock(t, 60);
+  await advanceClock(t, 6140);
   assert.deepEqual(state.pbpRequests, [480]);
-  t.mock.timers.tick(60);
-  await setImmediate();
-  t.mock.timers.tick(1000);
-  await setImmediate();
+  await advanceClock(t, 60);
+  await advanceClock(t, 1000);
   assert.equal(await poll(), windowAt(20));
   assert.equal(events.at(-1)?.source, 'backup');
   assert.equal(events.at(-1)?.quality, '480p');
@@ -2889,13 +2846,14 @@ test('stitched markers remain effective during a pod and when segment timing is 
   assert.equal(detect(marker, at(30), program.replace('1.ts', 'adsquared/1.ts')).kind, 'ssai');
 });
 
+const second = (sec: number) => new Date(Date.UTC(2026, 0, 1) + sec * 1000).toISOString();
+
 test('reports the time left in an ad break from Twitch pod metadata', async () => {
-  const at = (sec: number) => new Date(Date.UTC(2026, 0, 1) + sec * 1000).toISOString();
   const pod = (position: number, start: number, filled: number) =>
-    `#EXT-X-DATERANGE:ID="stitched-ad-${start}",CLASS="twitch-stitched-ad",START-DATE="${at(start)}",DURATION=30.235,` +
+    `#EXT-X-DATERANGE:ID="stitched-ad-${start}",CLASS="twitch-stitched-ad",START-DATE="${second(start)}",DURATION=30.235,` +
     `X-TV-TWITCH-AD-POD-FILLED-DURATION="${filled}",X-TV-TWITCH-AD-POD-POSITION="${position}"`;
   const segment = (start: number, title: string) =>
-    `#EXT-X-PROGRAM-DATE-TIME:${at(start)}\n#EXTINF:2.000,${title}\nhttps://a.ttvnw.net/${start}.ts`;
+    `#EXT-X-PROGRAM-DATE-TIME:${second(start)}\n#EXTINF:2.000,${title}\nhttps://a.ttvnw.net/${start}.ts`;
   const left = (...lines: string[]) => detectAds(['#EXTM3U', ...lines].join('\n')).remainingSec;
 
   // Announced ahead of the first ad segment, then counted against the playlist's newest segment.
@@ -2908,7 +2866,7 @@ test('reports the time left in an ad break from Twitch pod metadata', async () =
   assert.equal(left(pod(0, 100, 30), segment(130, 'live')), undefined);
   assert.equal(
     left(
-      `#EXT-X-DATERANGE:ID="slot",CLASS="twitch-maf-ad",START-DATE="${at(100)}",PLANNED-DURATION=60.000`,
+      `#EXT-X-DATERANGE:ID="slot",CLASS="twitch-maf-ad",START-DATE="${second(100)}",PLANNED-DURATION=60.000`,
       segment(100, 'live'),
     ),
     58,
@@ -2939,7 +2897,6 @@ test('reports the time left in an ad break from Twitch pod metadata', async () =
   assert.equal(detectAds(withRoll('MIDROLL')).rollType, 'midroll');
 });
 
-const second = (sec: number) => new Date(Date.UTC(2026, 0, 1) + sec * 1000).toISOString();
 const adMarker = (start: number, roll = '', extra = ',DURATION=30.235') =>
   `#EXT-X-DATERANGE:ID="stitched-ad-${start}",CLASS="twitch-stitched-ad",START-DATE="${second(start)}"` +
   extra +
@@ -2999,15 +2956,20 @@ test('reads every roll type Twitch can state, quoted or not', () => {
 const nativeWindow = (seq: number, ...lines: string[]) =>
   ['#EXTM3U', `#EXT-X-MEDIA-SEQUENCE:${seq}`, ...lines].join('\n');
 
-test('an ad without a stated type is only called a mid-roll after live video', async (t) => {
-  t.mock.timers.enable({ apis: ['Date'], now: 50_000 });
+async function adTypeFixture() {
   const { fetch, state, events, poll } = fixture();
+  await fetch(master);
   const typeOf = async (body: string) => {
     state.native = body;
     await poll();
     return events.at(-1)?.adType;
   };
-  await fetch(master);
+  return { events, typeOf };
+}
+
+test('an ad without a stated type is only called a mid-roll after live video', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 50_000 });
+  const { events, typeOf } = await adTypeFixture();
   // A session that starts at zero can also have joined during a mid-roll.
   assert.equal(await typeOf(nativeWindow(0, segmentAt(98, 'live'), adMarker(100))), 'ssai');
   assert.equal(await typeOf(nativeWindow(0, segmentAt(100))), 'ssai');
@@ -3022,13 +2984,7 @@ test('an ad without a stated type is only called a mid-roll after live video', a
 });
 
 test('a stated type does not outlive the live video that follows it', async () => {
-  const { fetch, state, events, poll } = fixture();
-  await fetch(master);
-  const typeOf = async (body: string) => {
-    state.native = body;
-    await poll();
-    return events.at(-1)?.adType;
-  };
+  const { events, typeOf } = await adTypeFixture();
   assert.equal(await typeOf(nativeWindow(1, adMarker(100, 'PREROLL'), segmentAt(102))), 'preroll');
   // One clean poll is too short to end the break.
   await typeOf(nativeWindow(20, segmentAt(140, 'live')));
@@ -3410,10 +3366,9 @@ test('Twitch recovery counts known SSAI segment and planned CSAI durations once 
   await fetch(master);
   await poll();
 
-  const at = (sec: number) => new Date(Date.UTC(2026, 0, 1) + sec * 1000).toISOString();
   const seg = (n: number, startSec: number, duration = 2, title = `Amazon|ad-${n}`) =>
-    `#EXT-X-PROGRAM-DATE-TIME:${at(startSec)}\n#EXTINF:${duration},${title}\nhttps://test.ttvnw.net/${n}.ts`;
-  const stitchedHeader = `#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:20\n#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="${at(40)}",DURATION=30,X-TV-TWITCH-AD-POD-FILLED-DURATION="30",X-TV-TWITCH-AD-POD-POSITION="0"`;
+    `#EXT-X-PROGRAM-DATE-TIME:${second(startSec)}\n#EXTINF:${duration},${title}\nhttps://test.ttvnw.net/${n}.ts`;
+  const stitchedHeader = `#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:20\n#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="${second(40)}",DURATION=30,X-TV-TWITCH-AD-POD-FILLED-DURATION="30",X-TV-TWITCH-AD-POD-POSITION="0"`;
 
   // Pre-announced stitched marker over live video does not double-count before SSAI segments arrive.
   state.native = `${stitchedHeader}\n${seg(19, 38, 2, 'live')}`;
@@ -3458,9 +3413,9 @@ test('Twitch recovery counts known SSAI segment and planned CSAI durations once 
   state.native = [
     '#EXTM3U',
     '#EXT-X-MEDIA-SEQUENCE:40',
-    `#EXT-X-DATERANGE:ID="maf-1",CLASS="twitch-maf-ad",START-DATE="${at(200)}",PLANNED-DURATION=60.000`,
-    `#EXT-X-DATERANGE:ID="maf-2",CLASS="twitch-maf-ad",START-DATE="${at(200)}",PLANNED-DURATION=60.000`,
-    `#EXT-X-DATERANGE:ID="maf-3",CLASS="twitch-maf-ad",START-DATE="${at(230)}",PLANNED-DURATION=60.000`,
+    `#EXT-X-DATERANGE:ID="maf-1",CLASS="twitch-maf-ad",START-DATE="${second(200)}",PLANNED-DURATION=60.000`,
+    `#EXT-X-DATERANGE:ID="maf-2",CLASS="twitch-maf-ad",START-DATE="${second(200)}",PLANNED-DURATION=60.000`,
+    `#EXT-X-DATERANGE:ID="maf-3",CLASS="twitch-maf-ad",START-DATE="${second(230)}",PLANNED-DURATION=60.000`,
     '#EXTINF:2,live',
     'https://test.ttvnw.net/40.ts',
   ].join('\n');
@@ -3473,7 +3428,7 @@ test('Twitch recovery counts known SSAI segment and planned CSAI durations once 
 
   // SSAI segments inside an already-credited planned range do not double-count.
   state.backupBody = () => windowAt(42);
-  state.native = `#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:41\n#EXT-X-PROGRAM-DATE-TIME:${at(210)}\n#EXTINF:2,Amazon|ad-41\nhttps://test.ttvnw.net/41.ts`;
+  state.native = `#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:41\n#EXT-X-PROGRAM-DATE-TIME:${second(210)}\n#EXTINF:2,Amazon|ad-41\nhttps://test.ttvnw.net/41.ts`;
   await poll();
   assert.equal(events.at(-1)?.source, 'backup');
   assert.equal(events.at(-1)?.savedSec, undefined);
@@ -3481,9 +3436,8 @@ test('Twitch recovery counts known SSAI segment and planned CSAI durations once 
 
 test('Twitch does not recount ad segments across quality switches, master reloads, or short clean gaps', async () => {
   const events: Activity[] = [];
-  const at = (sec: number) => new Date(Date.UTC(2026, 0, 1) + sec * 1000).toISOString();
   const seg = (n: number, quality: string, title = `Amazon|ad-${n}`) =>
-    `#EXT-X-PROGRAM-DATE-TIME:${at(n * 2)}\n#EXTINF:2,${title}\nhttps://test.ttvnw.net/${quality}/${n}.ts`;
+    `#EXT-X-PROGRAM-DATE-TIME:${second(n * 2)}\n#EXTINF:2,${title}\nhttps://test.ttvnw.net/${quality}/${n}.ts`;
   const multiMaster = [
     '#EXTM3U',
     '#EXT-X-STREAM-INF:RESOLUTION=1920x1080,CODECS="avc1.4d40",FRAME-RATE=60',

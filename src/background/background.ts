@@ -190,13 +190,17 @@ function settingsChange(previous: Settings, update: Settings | PopupChange) {
     }
     const { platform } = update;
     const handler = PLATFORM_REGISTRY[platform];
+    const change = (settings: Settings, badgeChanges = [handler]) => ({
+      settings,
+      values: changedValues(previous, settings),
+      badgeChanges,
+    });
     if (update.type === 'pause') {
       const { until } = update;
       if (parsePausedUntil(until) !== until || !isPlatformBlocking(previous, platform))
         throw new Error('Invalid pause');
       if (previous.pausedUntil[platform] === until) return;
-      const settings = setPause(previous, platform, until);
-      return { settings, values: { pausedUntil: settings.pausedUntil }, badgeChanges: [handler] };
+      return change(setPause(previous, platform, until));
     }
     if (update.type === 'channel') {
       const { key, allowed } = update;
@@ -205,22 +209,18 @@ function settingsChange(previous: Settings, update: Settings | PopupChange) {
       const settings = setChannelAllowed(previous, platform, key, allowed);
       const list = allowList(settings, platform);
       if (list?.length) badgeLists.set(list, new Set(list));
-      const field = platform === 'twitch' ? 'whitelist' : platform;
-      return { settings, values: { [field]: settings[field] }, badgeChanges: [handler] };
+      return change(settings);
     }
     const { option, checked } = update;
     if (option === 'enabled') {
       if (previous.platforms[platform] === checked) return;
-      const settings = setPlatformEnabled(previous, platform, checked);
-      return { settings, values: { platforms: settings.platforms }, badgeChanges: [handler] };
+      return change(setPlatformEnabled(previous, platform, checked));
     }
     const control = platformOptions(previous, platform).find(({ id }) => id === option);
     if (!control || control.disabled || !previous.platforms[platform])
       throw new Error('Invalid switch');
     if (control.checked === checked) return;
-    const settings = control.set(checked);
-    const values = changedValues(previous, settings);
-    return { settings, values, badgeChanges: control.notice ? [] : [handler] };
+    return change(control.set(checked), control.notice ? [] : [handler]);
   }
   const badgeChanges = PLATFORM_HANDLERS.filter(
     ({ id }) => settingsKey(update, id, 'badge') !== settingsKey(previous, id, 'badge'),
@@ -271,7 +271,7 @@ function refresh(update?: Settings | PopupChange) {
 const TOTALS_WRITE_MS = 1_000;
 const pendingDeltas = new Map<PlatformId, number>();
 const pendingSavedSec = new Map<PlatformId, number>();
-let storedStats: Promise<PlatformStats> | undefined;
+let storedStats: PlatformStats | undefined;
 let blockedDirty = false;
 let timeDirty = false;
 let statsWriteChain = Promise.resolve();
@@ -292,14 +292,12 @@ function addTotalBlocked(platform: PlatformId, delta: number, savedSec = 0) {
 }
 
 async function writeTotals() {
-  storedStats ??= readPlatformStats();
-  let stats: PlatformStats;
   try {
-    stats = await storedStats;
+    storedStats ??= await readPlatformStats();
   } catch {
-    storedStats = undefined;
     return;
   }
+  const stats = storedStats;
   blockedDirty ||= pendingDeltas.size > 0;
   timeDirty ||= pendingSavedSec.size > 0;
   for (const [id, count] of pendingDeltas) stats.blocked[id] += count;

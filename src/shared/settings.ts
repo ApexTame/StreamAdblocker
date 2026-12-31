@@ -41,44 +41,15 @@ export type Settings = {
   pausedUntil: Record<PlatformId, number>;
 };
 
-const DEFAULT_PLATFORMS: PlatformFlags = {
-  twitch: true,
-  kick: true,
-  peacock: true,
-  youtube: true,
-};
-
-const DEFAULT_KICK: KickSettings = {
-  live: true,
-  vod: true,
-  endStream: true,
-  banners: true,
-  indicator: false,
-  whitelist: [],
-};
-
-const DEFAULT_PEACOCK: PeacockSettings = {
-  vod: true,
-  live: true,
-  indicator: false,
-};
-
-const DEFAULT_YOUTUBE: YouTubeSettings = {
-  video: true,
-  banners: true,
-  indicator: false,
-  whitelist: [],
-};
-
 const defaults: Settings = {
-  platforms: DEFAULT_PLATFORMS,
+  platforms: { twitch: true, kick: true, peacock: true, youtube: true },
   stream: true,
   display: true,
   indicator: false,
   whitelist: [],
-  kick: DEFAULT_KICK,
-  peacock: DEFAULT_PEACOCK,
-  youtube: DEFAULT_YOUTUBE,
+  kick: { live: true, vod: true, endStream: true, banners: true, indicator: false, whitelist: [] },
+  peacock: { vod: true, live: true, indicator: false },
+  youtube: { video: true, banners: true, indicator: false, whitelist: [] },
   pausedUntil: platformNumbers(undefined, parsePausedUntil),
 };
 
@@ -180,10 +151,10 @@ export function parseSettings(value: unknown, index?: AllowListIndex): Settings 
   if (typeof stream !== 'boolean' || typeof display !== 'boolean' || typeof indicator !== 'boolean')
     return;
   const whitelist = parseList(candidate.whitelist, 'twitch', index);
-  const platforms = parseOptions(candidate.platforms, DEFAULT_PLATFORMS);
-  const kick = parseOptions(candidate.kick, DEFAULT_KICK, 'kick', index);
-  const peacock = parseOptions(candidate.peacock, DEFAULT_PEACOCK);
-  const youtube = parseOptions(candidate.youtube, DEFAULT_YOUTUBE, 'youtube', index);
+  const platforms = parseOptions(candidate.platforms, defaults.platforms);
+  const kick = parseOptions(candidate.kick, defaults.kick, 'kick', index);
+  const peacock = parseOptions(candidate.peacock, defaults.peacock);
+  const youtube = parseOptions(candidate.youtube, defaults.youtube, 'youtube', index);
   if (!whitelist || !platforms || !kick || !peacock || !youtube) return;
   return {
     platforms,

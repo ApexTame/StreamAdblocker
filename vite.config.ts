@@ -42,7 +42,7 @@ async function bundleIife(entry: string, define: Record<string, string> = {}): P
   throw new Error(`Failed to bundle ${entry}`);
 }
 
-async function bundleScripts(): Promise<Record<string, string>> {
+async function bundleScripts(mark: string): Promise<Record<string, string>> {
   const [twitchWorker, kickWorker] = await Promise.all([
     bundleIife('src/platforms/Twitch/content/worker.ts'),
     bundleIife('src/platforms/Kick/content/worker.ts'),
@@ -51,7 +51,6 @@ async function bundleScripts(): Promise<Record<string, string>> {
     PLAYER_HTML: JSON.stringify(renderToStaticMarkup(createElement(PlayerNotification))),
     PLAYER_CSS: JSON.stringify(compileScss('player-notification.scss')),
   };
-  const mark = await readFile(r('src/assets/icons/mark.svg'), 'utf8');
   const card = {
     CARD_HTML: JSON.stringify(renderToStaticMarkup(createElement(CardNotification, { mark }))),
     CARD_CSS: JSON.stringify(compileScss('card-notification.scss')),
@@ -89,7 +88,7 @@ function extensionFilesPlugin(target: BrowserTarget): Plugin {
       const manifest = createManifest(target);
       const iconSvg = await readFile(r('src/assets/icons/mark.svg'));
       const files: Record<string, string | Uint8Array> = {
-        ...(await bundleScripts()),
+        ...(await bundleScripts(iconSvg.toString('utf8'))),
         'manifest.json': JSON.stringify(manifest, null, 2) + '\n',
         'assets/twitch.css': compileScss('Twitch/display.scss'),
         'assets/youtube.css': compileScss('YouTube/display.scss'),

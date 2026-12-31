@@ -260,10 +260,10 @@ function syncPageWatchers(): void {
   stopPageWatchers();
   stopPageWatchers = () => {};
   if (!hasKickBlockingEnabled(preferences)) return;
-  const { dispose } = startKickNativeBlocker(window, policy, reportBlocked);
+  const stopNativeBlocker = startKickNativeBlocker(window, policy, reportBlocked);
   const stopPlayerSync = watchPlayers();
   stopPageWatchers = () => {
-    dispose();
+    stopNativeBlocker();
     stopPlayerSync();
   };
 }

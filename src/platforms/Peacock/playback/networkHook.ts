@@ -108,7 +108,7 @@ function intercept(ctx: PeacockHookContext, url: string): Rewrite | AdResponse |
       if (globalThis.location?.pathname !== pathname || !ctx.getConfig()[kind]) return;
       const result = rewritePeacockPlayout(decodePayload(raw, responseType));
       if (!result) return;
-      ctx.onBlocked({ source: kind });
+      ctx.onBlocked(kind);
       return result;
     };
   }
@@ -200,7 +200,7 @@ export function installPeacockNetworkHook(ctx: PeacockHookContext): void {
     if (!plan) return nativeFetch(input, init);
     if (typeof plan !== 'function') {
       const { spec, source } = plan;
-      if (source) ctx.onBlocked({ source });
+      if (source) ctx.onBlocked(source);
       return new Response(spec.status === 204 ? null : spec.body, {
         status: spec.status,
         statusText: spec.statusText,
@@ -274,7 +274,7 @@ export function installPeacockNetworkHook(ctx: PeacockHookContext): void {
     const complete = () => {
       if (requests.get(this) !== request) return;
       if (source && href === globalThis.location?.href && ctx.getConfig()[source]) {
-        ctx.onBlocked({ source });
+        ctx.onBlocked(source);
       }
       dispatchXhrEvents(this, () => requests.get(this) === request);
     };

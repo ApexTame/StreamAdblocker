@@ -5,13 +5,9 @@ export interface PeacockRuntimeConfig {
   live: boolean;
 }
 
-export interface PeacockBlockEvent {
-  source: PeacockPlayoutKind;
-}
-
 export interface PeacockHookContext {
   getConfig: () => PeacockRuntimeConfig;
-  onBlocked: (event: PeacockBlockEvent) => void;
+  onBlocked: (source: PeacockPlayoutKind) => void;
   session?: { href: string; kind: PeacockPlayoutKind };
 }
 

@@ -10,7 +10,7 @@ import {
 } from '../src/platforms/Kick/playback/types.ts';
 import { startKickNativeBlocker } from '../src/platforms/Kick/player/nativeBlocker.ts';
 import { watchReactComponents } from '../src/platforms/Kick/player/reactHook.ts';
-import { installGlobals, mockBridge } from './browser.ts';
+import { deferred, installGlobals, mockBridge } from './browser.ts';
 
 const vodMedia = 'https://stream.kick.com/media/hls/main.m3u8';
 const preRoll =
@@ -114,10 +114,7 @@ test('a paused live master resumes filtering without a reload and forgets tracks
 });
 
 test('clean IVS playlists pass through while channel verification is pending', async (t) => {
-  let confirm!: (response: Response) => void;
-  const lookup = new Promise<Response>((resolve) => {
-    confirm = resolve;
-  });
+  const { promise: lookup, resolve: confirm } = deferred<Response>();
   const { read, reports, count } = await startLiveWorker(t, () => lookup);
   assert.equal(await read(master), body);
   assert.equal(count(channelApi), 1);
@@ -129,10 +126,14 @@ test('clean IVS playlists pass through while channel verification is pending', a
   assert.equal(reports.length, 1);
 });
 
-test('late page verification releases waiting IVS media and cancels the duplicate lookup', async (t) => {
-  const load = createLiveAdSource(async (url) =>
+function liveResolver() {
+  return createLiveAdSource(async (url) =>
     String(url) === channelApi ? channelData() : new Response(body),
   );
+}
+
+test('late page verification releases waiting IVS media and cancels the duplicate lookup', async (t) => {
+  const load = liveResolver();
   const verifiedMaster = (await load(active.channel, new AbortController().signal))?.verification;
   assert.ok(verifiedMaster);
   const lookups: AbortSignal[] = [];
@@ -349,10 +350,7 @@ test('an existing IVS worker reuses verification while fetching its own query an
   const requested = master + '?session=two#player';
   const api = 'https://kick.com/api/v1/stream/42/playback';
   let lookups = 0;
-  let finish!: (response: Response) => void;
-  const pending = new Promise<Response>((resolve) => {
-    finish = resolve;
-  });
+  const { promise: pending, resolve: finish } = deferred<Response>();
   const { read, send } = await startWorker(
     t,
     async (input) => {
@@ -425,9 +423,7 @@ test('an existing IVS worker reuses verification while fetching its own query an
 test('a new worker reuses only a fresh exact master and checks again after expiry', async (t) => {
   let now = 1000;
   t.mock.method(Date, 'now', () => now);
-  const load = createLiveAdSource(async (url) =>
-    String(url) === channelApi ? channelData() : new Response(body),
-  );
+  const load = liveResolver();
   const signal = new AbortController().signal;
   const verifiedMaster = (await load(active.channel, signal))?.verification;
   assert.ok(verifiedMaster);
@@ -447,9 +443,7 @@ test('a new worker reuses only a fresh exact master and checks again after expir
 });
 
 test('the worker verifies mismatches, redirects, dirty masters and invalid settings independently', async (t) => {
-  const load = createLiveAdSource(async (url) =>
-    String(url) === channelApi ? channelData() : new Response(body),
-  );
+  const load = liveResolver();
   const hint = (await load(active.channel, new AbortController().signal))?.verification;
   assert.ok(hint);
   let lookups = 0;
@@ -509,8 +503,7 @@ test('Kick retries incomplete profiles and ignores late reports after navigation
   t.mock.method(Date, 'now', () => now);
   const { messages, location, read, post } = mockBridge(t, 'https://kick.com/demo');
   let lookups = 0;
-  let release!: () => void;
-  const pending = new Promise<void>((resolve) => (release = resolve));
+  const { promise: pending, resolve: release } = deferred();
   t.mock.method(globalThis, 'fetch', async (input: string) => {
     lookups++;
     await pending;
@@ -738,13 +731,13 @@ test('Kick VOD interceptor and native ad player report known ad durations withou
     requestAnimationFrame: (callback: FrameRequestCallback) => rafQueue.push(callback),
     cancelAnimationFrame() {},
   });
-  const blocker = startKickNativeBlocker(
+  const stopNativeBlocker = startKickNativeBlocker(
     nativePage,
     () => ({ live: true, vod: true, endStream: true, banners: true }),
     (kind, channel, adType, savedSec) => nativeReports.push([kind, channel, adType, savedSec]),
   );
   for (const callback of rafQueue.splice(0)) callback(0);
-  blocker.dispose();
+  stopNativeBlocker();
   assert.equal(destroyed, 2);
   assert.deepEqual(nativeReports, [['live', 'demo', 'preroll', 622.5]]);
 });

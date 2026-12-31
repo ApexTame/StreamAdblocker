@@ -44,8 +44,7 @@ export function createCardNotification(): {
   update: (blocked: number, delta: number) => void;
 } {
   let enabled = false;
-  let blocked = 0;
-  let due = false;
+  let pendingCount = 0;
   let card: ReturnType<typeof mountCard> | undefined;
   let timer: number | undefined;
 
@@ -63,18 +62,18 @@ export function createCardNotification(): {
   }
 
   function clear() {
-    due = false;
+    pendingCount = 0;
     hide();
   }
 
   // Ads can be blocked before the settings or the page are there, or while nobody looks at the
   // tab, and then the card waits.
   function show() {
-    if (!enabled || !due || document.hidden || !document.body) return;
+    if (!enabled || !pendingCount || document.hidden || !document.body) return;
     card ??= mountCard(location.hostname.replace(/^www\./, ''));
     // Another ad brings a card that is on its way out back in.
     card.setLeaving(false);
-    card.setCount(blocked);
+    card.setCount(pendingCount);
     window.clearTimeout(timer);
     timer = window.setTimeout(clear, SHOW_MS);
   }
@@ -83,7 +82,7 @@ export function createCardNotification(): {
     document.addEventListener('DOMContentLoaded', show, { once: true });
     document.addEventListener('visibilitychange', show);
     window.addEventListener('pagehide', () => {
-      due = false;
+      pendingCount = 0;
       remove();
     });
   }
@@ -97,10 +96,9 @@ export function createCardNotification(): {
       else hide();
     },
     update(total, delta) {
-      blocked = total;
       if (total === 0) clear();
       else if (delta > 0) {
-        due = true;
+        pendingCount = total;
         show();
       }
     },

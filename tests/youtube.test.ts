@@ -511,7 +511,7 @@ test('YouTube profile helpers extract creator names from player payloads, oEmbed
   assert.deepEqual(oembed, { displayName: 'Flix n Feels' });
 });
 
-function streamWatch(body: string, chunkSize: number): string[] {
+function streamWatch(body: string, chunkSize: number): string {
   const bytes = new TextEncoder().encode(body);
   const rewriter = createJsonObjectRewriter(
     (text) => rewriteYouTubeJsonText(text, WATCH_URL, { video: true, banners: true })?.text,
@@ -522,8 +522,7 @@ function streamWatch(body: string, chunkSize: number): string[] {
   }
   parts.push(...rewriter.flush());
   assert.ok(parts.every((part) => part.length > 0));
-  const decoder = new TextDecoder();
-  return parts.map((part) => decoder.decode(part, { stream: true }));
+  return Buffer.concat(parts).toString('utf8');
 }
 
 test('streamed get_watch objects are cleaned at every chunk boundary', () => {
@@ -533,7 +532,7 @@ test('streamed get_watch objects are cleaned at every chunk boundary', () => {
   const body = `[${player},\r\n${next}]\n`;
 
   for (const chunkSize of [1, 2, 3, 7, 64, 4096]) {
-    const output = streamWatch(body, chunkSize).join('');
+    const output = streamWatch(body, chunkSize);
     const [first, second] = JSON.parse(output) as [
       { playerResponse: Record<string, unknown> },
       unknown,
@@ -573,7 +572,7 @@ test('streamed get_watch bodies pass through unchanged without ads or when malfo
     '',
   ]) {
     for (const chunkSize of [1, 5, 4096]) {
-      assert.equal(streamWatch(body, chunkSize).join(''), body);
+      assert.equal(streamWatch(body, chunkSize), body);
     }
   }
 });
@@ -590,6 +589,18 @@ test('streamed get_watch objects are released before the next one arrives', () =
 });
 
 test('YouTube pruning extracts known ad durations once, ignoring offsets, skip timers, and prefetches', () => {
+  const adSlot = (instreamVideoAdRenderer: Record<string, unknown>, layoutId?: string) => ({
+    adSlotRenderer: {
+      fulfillmentContent: {
+        fulfilledLayout: {
+          playerBytesAdLayoutRenderer: {
+            ...(layoutId && { adLayoutMetadata: { layoutId } }),
+            renderingContent: { instreamVideoAdRenderer },
+          },
+        },
+      },
+    },
+  });
   const payload = {
     videoDetails: { videoId: 'content1234', lengthSeconds: '1200' },
     adPlacements: [
@@ -633,39 +644,14 @@ test('YouTube pruning extracts known ad durations once, ignoring offsets, skip t
     ],
     // Same adOne duplicated inside adSlots must not be counted twice.
     adSlots: [
-      {
-        adSlotRenderer: {
-          fulfillmentContent: {
-            fulfilledLayout: {
-              playerBytesAdLayoutRenderer: {
-                adLayoutMetadata: { layoutId: 'layout-1' },
-                renderingContent: {
-                  instreamVideoAdRenderer: {
-                    externalVideoId: 'adOne',
-                    playerResponse: { videoDetails: { videoId: 'adOne', lengthSeconds: '15' } },
-                  },
-                },
-              },
-            },
-          },
+      adSlot(
+        {
+          externalVideoId: 'adOne',
+          playerResponse: { videoDetails: { videoId: 'adOne', lengthSeconds: '15' } },
         },
-      },
-      {
-        adSlotRenderer: {
-          fulfillmentContent: {
-            fulfilledLayout: {
-              playerBytesAdLayoutRenderer: {
-                renderingContent: {
-                  instreamVideoAdRenderer: {
-                    externalVideoId: 'adThree',
-                    adDurationMs: 12_500,
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
+        'layout-1',
+      ),
+      adSlot({ externalVideoId: 'adThree', adDurationMs: 12_500 }),
     ],
   };
 

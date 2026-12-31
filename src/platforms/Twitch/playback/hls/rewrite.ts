@@ -47,11 +47,7 @@ export function alignLive(
     switching && previousEnd !== undefined
       ? Math.max(nativeOffset, previousEnd + 1 - Number(live[1]))
       : nativeOffset;
-  if (!switching) {
-    timeline.discontinuity = currentDisc;
-  } else {
-    timeline.discontinuity ??= currentDisc;
-  }
+  if (!switching || timeline.discontinuity === undefined) timeline.discontinuity = currentDisc;
 
   let output = body;
   let first = Number(media[1]);

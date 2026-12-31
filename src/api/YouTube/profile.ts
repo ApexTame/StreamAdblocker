@@ -9,24 +9,23 @@ export interface YouTubeVideoProfile {
 
 const MAX_DISPLAY_NAME = 100;
 
-function normalizeName(raw: unknown, maxLength = MAX_DISPLAY_NAME): string | undefined {
+function normalizeName(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
-  return trimmed.length <= maxLength ? trimmed : trimmed.slice(0, maxLength - 1).trimEnd() + '…';
+  return trimmed.length <= MAX_DISPLAY_NAME
+    ? trimmed
+    : trimmed.slice(0, MAX_DISPLAY_NAME - 1).trimEnd() + '…';
 }
 
-export function cleanYouTubeTabTitle(
-  rawTitle: string | undefined,
-  maxLength = MAX_DISPLAY_NAME,
-): string | undefined {
+export function cleanYouTubeTabTitle(rawTitle: string | undefined): string | undefined {
   if (!rawTitle) return undefined;
   const cleaned = rawTitle
     .replace(/^\(\d+\)\s*/, '')
     .replace(/\s*[-|–]\s*YouTube\s*$/i, '')
     .trim();
   if (!cleaned || cleaned.toLowerCase() === 'youtube') return undefined;
-  return normalizeName(cleaned, maxLength);
+  return normalizeName(cleaned);
 }
 
 export function mayHaveYouTubePlayerProfile(payload: unknown): boolean {

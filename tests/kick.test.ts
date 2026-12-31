@@ -309,7 +309,7 @@ test('rewriteKickAds marks CloudFront MediaTailor VOD ad segments while preservi
   assert.ok(result.playlist.includes(`#EXTINF:12.5,\n${content}`));
 });
 
-test('createVodAdSource derives clean master.m3u8 from VOD thumbnail, DVR, or MediaTailor manifest URLs', async () => {
+test('createVodAdSource derives a clean master from a VOD thumbnail or DVR URL', async () => {
   const media = 'https://stream.kick.com/ivs/v1/999/2026/media/';
   const derivedMaster = media + 'hls/master.m3u8';
   const resolveVod = createVodAdSource(async (input) => {
@@ -325,41 +325,6 @@ test('createVodAdSource derives clean master.m3u8 from VOD thumbnail, DVR, or Me
     const result = await resolveVod('demo', { video_id: id }, playback, id, signal);
     assert.equal(result?.address, derivedMaster);
   }
-
-  const manifestUrl = 'https://web.kick.com/api/v1/stream/manifest.m3u8?init=tok';
-  const variantUrl =
-    'https://d26yk4zpyhjeeq.cloudfront.net/v1/manifest/abc123/production-kick-vod/sess-1/0.m3u8';
-  const endedMaster = 'https://stream.kick.com/0ad6/ivs/v1/999/2026/media/hls/master.m3u8';
-  const resolveEndedVod = createVodAdSource(async (input) => {
-    const href = String(input);
-    if (href === manifestUrl) {
-      return new Response(`#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5000000\n${variantUrl}`);
-    }
-    if (href === variantUrl) {
-      return new Response(
-        [
-          '#EXTM3U',
-          '#EXT-X-VERSION:3',
-          '#EXTINF:2.0,',
-          '../../../../segment/abc123/production-kick-vod/sess-1/0/0',
-          '#EXTINF:12.5,',
-          'https://stream.kick.com/0ad6/ivs/v1/999/2026/media/hls/1080p60/0.ts',
-        ].join('\n'),
-      );
-    }
-    assert.equal(href, endedMaster);
-    return new Response(cleanMaster);
-  });
-
-  const endedResult = await resolveEndedVod(
-    'demo',
-    { video_id: 'vid-2' },
-    { thumbnail: '', vod: manifestUrl },
-    'vid-2',
-    signal,
-  );
-  assert.equal(endedResult?.address, endedMaster);
-  assert.equal((await endedResult?.inspection)?.length, 1);
 });
 
 test('Kick retries a temporarily unavailable thumbnail master rediscovered in the manifest', async () => {
@@ -390,15 +355,19 @@ test('Kick retries a temporarily unavailable thumbnail master rediscovered in th
 });
 
 test('Kick VOD follows trusted playlist redirects and caches only unsigned masters', async () => {
-  const manifest = 'https://web.kick.com/recording.m3u8';
+  const manifest = 'https://web.kick.com/api/v1/stream/manifest.m3u8?init=tok';
   const base = 'https://example.cloudfront.net/v1/manifest/abc/production-kick-vod/session/';
   const root = 'https://stream.kick.com/recording/media/hls/';
   const foreign = 'https://kick.com.example/recording.m3u8';
   const redirect = (body: string, url: string) =>
     Object.defineProperty(new Response(body), 'url', { value: url });
-  for (const mode of ['manifest', 'variant', 'unsigned', 'signed', 'single']) {
+  for (const mode of ['manifest', 'variant', 'unsigned', 'signed', 'single', 'ended']) {
     const query = mode === 'signed' ? '?v=2' : '';
-    const video = '#EXTM3U\n#EXTINF:12,\n' + root + '0.ts' + query;
+    const leading =
+      mode === 'ended'
+        ? '#EXTINF:2,\n../../../../segment/abc/production-kick-vod/session/0/0\n'
+        : '';
+    const video = '#EXTM3U\n' + leading + '#EXTINF:12,\n' + root + '0.ts' + query;
     const calls: string[] = [];
     const resolve = createVodAdSource(async (input) => {
       const url = String(input);
@@ -414,7 +383,13 @@ test('Kick VOD follows trusted playlist redirects and caches only unsigned maste
       return new Response(cleanMaster);
     });
     const load = () =>
-      resolve('demo', { video_id: 'vid' }, { vod: manifest }, 'vid', new AbortController().signal);
+      resolve(
+        'demo',
+        { video_id: 'vid' },
+        { thumbnail: '', vod: manifest },
+        'vid',
+        new AbortController().signal,
+      );
     const first = await load();
     if (mode === 'manifest' || mode === 'variant') {
       assert.equal(first, undefined);
@@ -423,7 +398,19 @@ test('Kick VOD follows trusted playlist redirects and caches only unsigned maste
     }
     const expected = root + 'master.m3u8' + query;
     assert.equal(first?.address, expected);
-    assert.deepEqual(await first?.inspection, []);
+    assert.deepEqual(
+      await first?.inspection,
+      mode === 'ended'
+        ? [
+            {
+              id: 'example.cloudfront.net/v1/segment/abc/production-kick-vod/session/0/0',
+              duration: 2,
+              offset: 0,
+              preroll: true,
+            },
+          ]
+        : [],
+    );
     assert.equal((await load())?.address, expected);
     const lookup = mode === 'single' ? [manifest, expected] : [manifest, base + '0.m3u8', expected];
     assert.deepEqual(calls, mode === 'signed' ? [...lookup, ...lookup] : lookup);

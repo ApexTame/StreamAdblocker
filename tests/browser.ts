@@ -1,6 +1,14 @@
 import type { TestContext } from 'node:test';
 import type { TabStatus } from '../src/shared/types.ts';
 
+export function deferred<T = void>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 export function installGlobals(t: TestContext, globals: Record<string, unknown>): void {
   for (const [key, value] of Object.entries(globals)) {
     const original = Object.getOwnPropertyDescriptor(globalThis, key);

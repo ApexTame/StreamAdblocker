@@ -4,7 +4,7 @@
     "jsx": "react-jsx",
     "module": "NodeNext",
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
-    "types": ["node", "chrome"],
+    "types": ["node", "chrome", "vite/client"],
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "exactOptionalPropertyTypes": true,

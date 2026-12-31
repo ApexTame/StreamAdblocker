@@ -25,22 +25,12 @@ export function peacockAssetFromUrl(value: string): string | undefined {
 
   if (parts[0]?.toLowerCase() !== 'watch') return undefined;
 
-  // /watch/asset/tv/law-and-order-special-victims-unit/7323295882704556112
-  if (parts[1]?.toLowerCase() === 'asset') {
-    const candidate = parts[2] && ASSET_SLUGS.has(parts[2].toLowerCase()) ? parts[3] : parts[2];
-    if (candidate && /^[a-zA-Z0-9_-]{1,100}$/.test(candidate)) {
-      return candidate.toLowerCase();
-    }
-  }
+  const section = parts[1]?.toLowerCase();
+  if (section !== 'asset' && section !== 'playback') return undefined;
 
-  // /watch/playback/vod/... or /watch/playback/live/...
-  if (parts[1]?.toLowerCase() === 'playback') {
-    const id = parts[3] ?? parts[2];
-    if (id && /^[a-zA-Z0-9_-]{1,100}$/.test(id)) {
-      return id.toLowerCase();
-    }
-    return 'playback';
-  }
-
-  return undefined;
+  let id = parts[2];
+  if (section === 'playback') id = parts[3] ?? id;
+  else if (id && ASSET_SLUGS.has(id.toLowerCase())) id = parts[3];
+  if (id && /^[a-zA-Z0-9_-]{1,100}$/.test(id)) return id.toLowerCase();
+  return section === 'playback' ? 'playback' : undefined;
 }

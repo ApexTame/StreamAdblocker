@@ -1,12 +1,10 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { installGlobals, mockBridge, MockXhr } from './browser.ts';
+import type { PeacockPlayoutKind } from '../src/api/Peacock/endpoints.ts';
 import { patchPeacockCvsdk } from '../src/platforms/Peacock/playback/cvsdkHook.ts';
 import { installPeacockNetworkHook } from '../src/platforms/Peacock/playback/networkHook.ts';
-import type {
-  PeacockBlockEvent,
-  PeacockHookContext,
-} from '../src/platforms/Peacock/playback/types.ts';
+import type { PeacockHookContext } from '../src/platforms/Peacock/playback/types.ts';
 
 const PLAYOUT = 'https://play.ovp.peacocktv.com/video/playouts/vod';
 const CONFIG = 'https://pconfig-prd.cdn.peacocktv.com/peacock/browser/browser-config.json';
@@ -18,11 +16,11 @@ const CLEAN = { dai_PreRollEnabled: 'false', dai_MidRollEnabled: 'false' };
 function fixture(t: TestContext) {
   const calls: string[] = [];
   const messages: unknown[] = [];
-  const events: PeacockBlockEvent[] = [];
+  const events: PeacockPlayoutKind[] = [];
   const config = { live: true, vod: true };
   const ctx: PeacockHookContext = {
     getConfig: () => config,
-    onBlocked: (event) => events.push(event),
+    onBlocked: (source) => events.push(source),
   };
   const location = new URL(TITLE);
   const page = Object.assign(new EventTarget(), {
@@ -93,7 +91,7 @@ test('Peacock skips query hints on origin media but still catches normalized DAI
   await Promise.resolve();
   assert.equal(xhr.status, 204);
   assert.deepEqual(calls, [segment, manifest]);
-  assert.deepEqual(events, [{ source: 'vod' }, { source: 'vod' }]);
+  assert.deepEqual(events, ['vod', 'vod']);
 });
 
 test('Peacock generic ad servers require a matching session in selective mode and never guess a count', async (t) => {
@@ -122,7 +120,7 @@ test('Peacock generic ad servers require a matching session in selective mode an
   xhr.send();
   await Promise.resolve();
   assert.equal(xhr.status, 204);
-  assert.deepEqual(events, [{ source: 'live' }, { source: 'live' }]);
+  assert.deepEqual(events, ['live', 'live']);
 
   location.href = TITLE + '2';
   assert.equal((await page.fetch(AD)).status, 200);
@@ -131,7 +129,7 @@ test('Peacock generic ad servers require a matching session in selective mode an
   assert.equal(events.length, 2);
   location.pathname = '/watch/playback/vod/PVD_1';
   assert.equal((await page.fetch(AD)).status, 204);
-  assert.deepEqual(events.at(-1), { source: 'vod' });
+  assert.equal(events.at(-1), 'vod');
   config.vod = false;
   assert.equal((await page.fetch(AD)).status, 200);
   assert.equal(await (await page.fetch(PLAYOUT)).text(), RAW);
@@ -171,7 +169,7 @@ test('Peacock keeps the same playout across query and hash navigation', async (t
   xhr.send();
   location.hash = '#player';
   assert.deepEqual(JSON.parse(xhr.responseText).adInstructions, CLEAN);
-  assert.deepEqual(events, [{ source: 'vod' }, { source: 'vod' }]);
+  assert.deepEqual(events, ['vod', 'vod']);
 });
 
 test('Peacock rewritten fetch and clone retain metadata and drop stale representation headers', async (t) => {
@@ -214,7 +212,7 @@ test('Peacock rewritten fetch and clone retain metadata and drop stale represent
     for (const name of stale) assert.equal(result.headers.has(name), false);
     assert.deepEqual(JSON.parse(await result.text()).adInstructions, CLEAN);
   }
-  assert.deepEqual(events, [{ source: 'vod' }]);
+  assert.deepEqual(events, ['vod']);
 });
 
 test('Peacock XHR caches decoded results, reports once and releases overrides on reuse', (t) => {
@@ -240,10 +238,7 @@ test('Peacock XHR caches decoded results, reports once and releases overrides on
   xhr.send();
   assert.equal(xhr.response, RAW);
   assert.equal(xhr.responseText, RAW);
-  assert.deepEqual(
-    events,
-    Array.from({ length: 3 }, () => ({ source: 'vod' })),
-  );
+  assert.deepEqual(events, ['vod', 'vod', 'vod']);
 });
 
 test('Peacock JSON XHR shares the native timeline and replaces only the ad policy once complete', (t) => {
@@ -271,7 +266,7 @@ test('Peacock JSON XHR shares the native timeline and replaces only the ad polic
   assert.equal(result.asset, original.asset);
   assert.deepEqual(result.adInstructions, { ...CLEAN, other: 'keep' });
   assert.deepEqual(original.adInstructions, playout.adInstructions);
-  assert.deepEqual(events, [{ source: 'vod' }]);
+  assert.deepEqual(events, ['vod']);
 });
 
 test('Peacock leaves aborted, failed and clean JSON requests alone on a reused XHR', (t) => {
@@ -376,7 +371,7 @@ test('Peacock cancels stale synthetic XHR events on abort, reopen and reentrant 
   await Promise.resolve();
   assert.deepEqual(received, ['readystatechange', 'load']);
   assert.equal(xhr.readyState, 1);
-  assert.deepEqual(events, [{ source: 'live' }]);
+  assert.deepEqual(events, ['live']);
 });
 
 test('Peacock page respects saved settings, ignores malformed updates and coalesces SDK and network hits', async (t) => {
